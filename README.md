@@ -34,11 +34,18 @@ per 100 ms poll, stale-guarded at 10 s, status.json rewritten on dirty,
 edge-state gate — `enabled`/`gap` — rewritten with it for screen-edge click
 strips). No BSP, no sideviews, no opacity, no borders.
 
-Prefer plain Super+Left/Right for Cinnamon's own window snapping? The
-companion [mac-keys](https://github.com/shironoY6/mac-keys) extension
-registers the strip actions (focus, swap, grow/shrink, toggles) on modifier
-variants instead. Its installer offers to switch this engine keyless —
-Cinnamon gives one owner per hotkey combo and drops duplicates silently.
+Cinnamon 6 already binds plain Super+Left/Right to its own window tiling
+(`push-tile-left/right` in `org.cinnamon.desktop.keybindings.wm`). Only one
+owner per hotkey combo survives — later registrations are dropped silently —
+and Cinnamon's keys are in place before extensions load, so on a fresh
+Cinnamon the engine's Super+Left/Right transition hotkeys quietly lose to
+the snap keys. Options: clear `push-tile-left/right` (or rebind the
+engine's transition hotkeys in the extension settings), or install the
+companion [mac-keys](https://github.com/shironoY6/mac-keys), which
+registers the strip actions (focus, swap, grow/shrink, toggles) on
+modifier variants instead and leaves plain Super+arrows to Cinnamon. The
+mac-keys installer offers to switch this engine keyless, making mac-keys
+the hotkey owner.
 
 Actions accepted in command.json: focus-neighbor, focus-edge (dir W/E +
 monitorX, for screen-edge click strips), swap-neighbor, resize-step,
