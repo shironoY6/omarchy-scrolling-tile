@@ -1,0 +1,162 @@
+# Japanese translation for omarchy-scrolling-tile.
+# Copyright (C) 2026 shirono
+# This file is distributed under the same license as the omarchy-scrolling-tile package.
+# shirono, 2026.
+#
+msgid ""
+msgstr ""
+"Project-Id-Version: omarchy-scrolling-tile@shirono 0.719\n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-12-16 12:30+0000\n"
+"PO-Revision-Date: 2026-12-16 12:30+0000\n"
+"Last-Translator: shirono\n"
+"Language-Team: Japanese\n"
+"Language: ja\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+# metadata.json->description
+msgid ""
+"Scrolling-strip tiling engine (derived from hyprmon). Focus rule: zero "
+"motion when the focused window shows its whole area, otherwise snap it to "
+"the edge it came from; resize pushes neighbours. Optional hotkeys "
+"(enableHotkeys, macOS-style Super keys) dispatch straight into the command "
+"dispatcher; file IPC stays for external tools."
+msgstr ""
+"スクロールするストリップのタイリングエンジン(hyprmon から派生)。フォーカス"
+"ルール:フォーカス中のウィンドウが全体の領域を表示できていれば動かさない。"
+"そうでなければ、来た側の画面端へスナップし、他のウィンドウはその新しい位置"
+"に基づいて配置される。リサイズはとなりのウィンドウを押す。任意のホットキー"
+"(enableHotkeys、macOS 風の Super キー)はコマンドディスパッチャへ直接実行され、"
+"外部ツール向けにファイル IPC も維持される。"
+
+# settings-schema.json->tilingDefaultEnabled->description
+msgid "New workspaces start with tiling enabled (per-workspace toggles persist in tiling-state.json)"
+msgstr "新規ワークスペースはタイリングを有効にして開始(ワークスペース別の切り替えは tiling-state.json に保存)"
+
+# settings-schema.json->scrollingDefaultEnabled->description
+msgid "New monitors start in scrolling-strip mode (per-monitor toggles persist in tiling-state.json)"
+msgstr "新規モニターはスクロールストリップモードで開始(モニター別の切り替えは tiling-state.json に保存)"
+
+# settings-schema.json->scrollingVisibleColumns->description
+msgid "Scrolling mode: visible columns"
+msgstr "スクロールモード:表示する列数"
+
+# settings-schema.json->revealEdgeMaxShrinkPx->description
+msgid "Scrolling strip: reveal-edge shrink limit (px)"
+msgstr "スクロールストリップ:画面外のウィンドウの端を見せるための縮小上限(px)"
+
+# settings-schema.json->snapPeekPx->description
+msgid "Activation sliver (px)"
+msgstr "アクティベーション時に残すスリバー幅(px)"
+
+# settings-schema.json->outerGap->description
+msgid "Outer gap (px) — distance from screen edge"
+msgstr "外側ギャップ(px) — 画面端からの距離"
+
+# settings-schema.json->innerGap->description
+msgid "Inner gap (px) — distance between tiled windows"
+msgstr "内側ギャップ(px) — タイル状ウィンドウ同士の距離"
+
+# settings-schema.json->resizeStepPx->description
+msgid "Keyboard resize step (px)"
+msgstr "キーボードでのリサイズ幅(px)"
+
+# settings-schema.json->minTileSizePx->description
+msgid "Minimum tile size (px)"
+msgstr "最小タイルサイズ(px)"
+
+# settings-schema.json->terminalCommand->description
+msgid "Command launched by the open-terminal action"
+msgstr "open-terminal アクションで起動するコマンド"
+
+# settings-schema.json->forceFloatingRules->description
+msgid "Force floating windows (optional rules)"
+msgstr "フローティングを強制するルール(任意)"
+
+# settings-schema.json->minimizeOffscreenWindows->description
+msgid "Minimize strip windows that hang off the work area (hyprland-like)"
+msgstr "作業領域からはみ出したストリップのウィンドウを最小化(hyprland 風)"
+
+# settings-schema.json->debugRetileLog->description
+msgid "Log strip layout inputs and outputs on every re-tile"
+msgstr "再タイリングのたびにレイアウトの入力と出力をログに記録する"
+
+# settings-schema.json->enableHotkeys->description
+msgid "Register the strip hotkeys (macOS-style Super keys)"
+msgstr "ストリップのホットキーを登録する(macOS 風の Super キー)"
+
+# settings-schema.json->focusLeftHotkey->description
+msgid "Focus strip window to the left"
+msgstr "左のストリップウィンドウへフォーカス"
+
+# settings-schema.json->focusRightHotkey->description
+msgid "Focus strip window to the right"
+msgstr "右のストリップウィンドウへフォーカス"
+
+# settings-schema.json->transitionLeftHotkey->description
+msgid "Transition into the window to the left (focus + pointer warp)"
+msgstr "左のウィンドウへ遷移(フォーカス + ポインター移動)"
+
+# settings-schema.json->transitionRightHotkey->description
+msgid "Transition into the window to the right (focus + pointer warp)"
+msgstr "右のウィンドウへ遷移(フォーカス + ポインター移動)"
+
+# settings-schema.json->swapLeftHotkey->description
+msgid "Swap strip order with the window to the left"
+msgstr "左のウィンドウとストリップ上の順番を入れ替える"
+
+# settings-schema.json->swapRightHotkey->description
+msgid "Swap strip order with the window to the right"
+msgstr "右のウィンドウとストリップ上の順番を入れ替える"
+
+# settings-schema.json->growLeftHotkey->description
+# settings-schema.json->growRightHotkey->description
+msgid "Grow focused window width (neighbours are pushed away)"
+msgstr "フォーカス中のウィンドウの幅を広げる(隣は押し出される)"
+
+# settings-schema.json->shrinkLeftHotkey->description
+# settings-schema.json->shrinkRightHotkey->description
+msgid "Shrink focused window width (neighbours follow)"
+msgstr "フォーカス中のウィンドウの幅を縮める(隣は追随する)"
+
+# settings-schema.json->scrollingToggleHotkey->description
+msgid "Toggle scrolling strip layout for the focused window's monitor"
+msgstr "フォーカス中のウィンドウのモニターのスクロールストリップを切り替え"
+
+# settings-schema.json->revealEdgeHotkey->description
+msgid "Shrink the visible windows by the smallest amount that reveals the off-view window's band at the edge"
+msgstr "画面外のウィンドウの端が見える最小の縮小量で、表示中のウィンドウを縮める"
+
+# settings-schema.json->openTerminalHotkey->description
+msgid "Open a new terminal on the focused monitor and tile it into the strip"
+msgstr "フォーカス中のモニターで新しいターミナルを開き、ストリップに組み込む"
+
+# settings-schema.json->tilingToggleHotkey->description
+msgid "Toggle engine tiling on the current workspace"
+msgstr "現在のワークスペースのエンジン・タイリングを切り替え"
+
+# settings-schema.json->gapsToggleHotkey->description
+msgid "Toggle gaps on/off on the current workspace (tiling-enabled only)"
+msgstr "現在のワークスペースのギャップを ON/OFF(タイリング時のみ)"
+
+# settings-schema.json->retileHotkey->description
+msgid "Force re-tile the strip on the current workspace"
+msgstr "現在のワークスペースのストリップを強制的に再タイリング"
+
+# settings-schema.json->resetHotkey->description
+msgid "Reset strip order and widths on the current workspace"
+msgstr "現在のワークスペースのストリップの順番と幅をリセット"
+
+# settings-schema.json->floatToggleHotkey->description
+msgid "Toggle floating for the focused window"
+msgstr "フォーカス中のウィンドウのフローティングを切り替え"
+
+# settings-schema.json->defloatAllHotkey->description
+msgid "Drop all engine-floating windows back into the strip"
+msgstr "フローティング中のすべてのウィンドウをストリップに戻す"
+
+# settings-schema.json->showStatusHotkey->description
+msgid "Show the engine status for the current workspace (notification)"
+msgstr "現在のワークスペースのエンジンの状態を表示(通知)"

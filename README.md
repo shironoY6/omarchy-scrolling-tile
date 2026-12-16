@@ -1,0 +1,59 @@
+# omarchy-scrolling-tile
+
+The scrolling-strip tiling engine — the tiling half of the hyprmon split.
+
+Focus rule (spec): if the whole window area is visible, no movement. If the
+activated window lacks its whole area, it snaps to the work-area edge it came
+from and the other windows are placed in strip order around it.
+Reveal rule (spec): fill as it is, then shrink only (within the limit), never
+grow — one press per call.
+Push-on-resize: the window under a live resize grab keeps the position the grab
+left it at; the neighbours are placed end-to-end around it, so its new width
+pushes them away (earlier windows left, later windows right). A live MOVE grab
+skips the retile; the drop settles order (insert) and the layout.
+
+Hotkeys are optional (`enableHotkeys`, default on, macOS-style Super keys):
+hotkeys.js dispatches presses straight into the same
+command dispatcher the file IPC uses — no command.json round-trip for
+keypresses. Off = keyless engine. The file IPC stays for external tools:
+`~/.config/omarchy-scrolling-tile@shirono/hooks/` (command.json consumed once
+per 100 ms poll, stale-guarded at 10 s, status.json rewritten on dirty).
+No BSP, no sideviews, no opacity, no borders.
+
+Actions accepted in command.json: focus-neighbor, swap-neighbor, resize-step,
+toggle-scrolling, reveal-edge, open-terminal, toggle-tiling, toggle-gaps,
+retile (arg=force), reset-layout, toggle-float, defloat-all, show-status,
+notify, dump-geometry, dump-stats, perf-reset, perf-ab.
+
+Pure model modules are reused verbatim from hyprmon (scrolling-layout.js,
+window-utils.js, tiling-state-io.js, window-grabs.js, forced-float-rules.js);
+`scroll-overflow.test.js` runs them (the one side-state test is dropped: the
+engine keeps that state inline in engine.js).
+
+Install: `./install.sh` (copy by default, `--symlink` for dev mode,
+`--no-hotkeys` seeds enableHotkeys off, `--remove` uninstalls), or symlink
+this folder as `~/.local/share/cinnamon/extensions/omarchy-scrolling-tile@shirono`
+and enable it in Expansion Settings. CLI companion: `./tile-hookctl.sh status`
+/ `send <action> key=value`.
+
+## Translations
+
+The settings GUI is translated through Cinnamon's per-extension gettext
+domain (the uuid). `po/` holds the template
+(`po/omarchy-scrolling-tile@shirono.pot`, regenerate with
+`cinnamon-xlet-makepot .`) and translations — Japanese ships as
+`po/ja.po`. `./install.sh` compiles every `po/*.po` into
+`~/.local/share/locale/<lang>/LC_MESSAGES/<uuid>.mo` (the same mechanism as
+`cinnamon-xlet-makepot --install`; the official spice install does this
+too). Which language the Configure dialog shows follows your session
+locale — e.g. `LANGUAGE=ja_JP.UTF-8` for Japanese. Other languages
+welcome: add a `po/<lang>.po` based on the template.
+
+## License & attribution
+
+GPL-3.0 — see [LICENSE](LICENSE). Based on
+[hyprmon](https://github.com/og-yona/hyprmon) by og-yona. The scrolling-strip
+engine, the hotkey front-end and everything else here are derivative works,
+modified and extended by shirono, 2026: focus rule, push-on-resize,
+reveal-edge shrink, minimize + static ghost previews, hover-focus
+integration, and the optional hotkey front-end.

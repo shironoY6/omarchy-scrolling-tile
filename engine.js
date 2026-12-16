@@ -1,0 +1,1768 @@
+/* engine.js */
+// omarchy-scrolling-tile — the scrolling-strip half of the hyprmon split.
+//
+// Focus rule (spec): if the whole window area is visible, no movement. If the
+// activated window lacks its whole area, snap it to the work-area edge it came
+// from (side by its realized center vs the monitor center) and place every
+// other window by its cumulative offset in strip ORDER.
+// Reveal rule (spec): fill as it is, then shrink only, one press, within the
+// limit. Shrinks land as width overrides; the anchor is held so the freed band
+// region stays at the edge.
+// Push-on-resize (v0.704): the window under a live resize grab keeps the
+// position the grab left it at; the rest of the strip is placed end-to-end in
+// strip order around it, so the width it gains pushes the neighbours away from
+// it (earlier windows left, later windows right) until they leave the screen.
+// A live MOVE grab skips the retile entirely — the pointer owns the window; the
+// release (drop-insert order + force retile) settles it.
+//
+// Hotkeys are optional (enableHotkeys setting, default on): hotkeys.js
+// dispatches presses straight into the same
+// command dispatcher the file IPC uses (ExternalHooks.execute), so a keypress
+// takes one code path whether it came from a hotkey, tile-hookctl.sh, or any
+// external script. Off = keyless engine.
+// No BSP, no sideviews, no opacity, no borders.
+
+const Main = imports.ui.main;
+const Meta = imports.gi.Meta;
+const Clutter = imports.gi.Clutter;
+const Mainloop = imports.mainloop;
+const GLib = imports.gi.GLib;
+const Settings = imports.ui.settings;
+
+const { computeScrollLayout, realizedStripOverlaps, computeRevealEdgeShrink, compareWindowsByPosition } = require('./scrolling-layout');
+const wu = require('./window-utils');
+const { TilingStateIO } = require('./tiling-state-io');
+const { connectWindowGrabs } = require('./window-grabs');
+const { compileForcedFloatRules } = require('./forced-float-rules');
+const { ExternalHooks } = require('./external-hooks');
+const { Hotkeys } = require('./hotkeys');
+const { GhostPreview, intersectRect } = require('./ghost-preview');
+
+const EPS = 1;
+const DEBOUNCE_MS = 150;   // reflow debounce per workspace
+const PTR_TRANSITION_DELAY_MS = 350; // pointer warp for focus-neighbor-pointer:
+// lands after the focus retile (edge snap / restore pan) has settled
+const SUPPRESS_MS = 350;   // ignore geometry signals caused by our own applies
+
+// Settings that (re)configure the optional hotkey front-end; any change
+// re-syncs the registered keybindings.
+const HOTKEY_SETTING_KEYS = [
+    'enableHotkeys',
+    'focusLeftHotkey', 'focusRightHotkey',
+    'transitionLeftHotkey', 'transitionRightHotkey',
+    'swapLeftHotkey', 'swapRightHotkey',
+    'growLeftHotkey', 'growRightHotkey',
+    'shrinkLeftHotkey', 'shrinkRightHotkey',
+    'scrollingToggleHotkey', 'revealEdgeHotkey', 'openTerminalHotkey',
+    'tilingToggleHotkey', 'gapsToggleHotkey',
+    'retileHotkey', 'resetHotkey',
+    'floatToggleHotkey', 'defloatAllHotkey',
+    'showStatusHotkey',
+];
+
+class Engine {
+    #uuid;
+    #settings;
+    #stateIO;
+    #state;
+
+    #lastLayout = Object.create(null);    // wsKey -> monKey -> { keysInOrder, offset, offscreenKeys }
+    #scrollOffsets = Object.create(null); // wsKey -> monKey -> prev offset
+    #movingWindowKeys = new Set();
+    #resizingWindowKeys = new Set();
+    #suppressGeomUntilByKey = Object.create(null);
+    #forcedFloatRules = null;
+    #winIdByMeta = new WeakMap();
+    #nextWinId = 1;
+    #schedTimers = Object.create(null);   // wsKey -> Mainloop source id
+    #connected = [];                       // [target, handlerId] pairs to disconnect
+    #hooks = null;
+    #hotkeys = null;   // optional hotkey front-end (enableHotkeys setting)
+    // Minimize + ghost preview (hyprland-like off-screen handling). A strip
+    // window whose tile is not fully inside the work area is minimized by the
+    // engine (never by itself the focused one) and a static ghost — a clipped
+    // clone with decorations — marks its spot on global.overlay_group. The
+    // ghost is a click target that hands the key back for the pan-reveal
+    // ("transit into"). Keys here are engine-minimized ONLY: user-minimized
+    // windows drop out of the strip entirely and get no ghost.
+    #ghosts = null;
+    #engineMinimizedKeys = new Set();
+
+    #perfStats = {
+        retiles: 0, focusRetiles: 0, retileScheduled: 0,
+        gateBlesses: 0, gateOverlapDeclines: 0, gateForced: 0,
+        snapBranch: 0, grabSkips: 0, pushRetiles: 0, revealApplies: 0,
+    };
+
+    constructor(uuid) {
+        this.#uuid = String(uuid || '');
+        this.#settings = new Settings.ExtensionSettings(this, this.#uuid);
+        this.#stateIO = new TilingStateIO(this.#uuid);
+        this.#state = this.#stateIO.loadState() || { version: 2, workspaces: Object.create(null), windowFlags: Object.create(null) };
+        if (!this.#state.windowFlags || typeof this.#state.windowFlags !== 'object')
+            this.#state.windowFlags = Object.create(null);
+
+        // Session-scoped learned state. Window keys are get_stable_sequence()
+        // values, and Muffin REASSIGNS them on every cinnamon --replace: a
+        // width recorded for yesterday's key 4 lands on today's unrelated key 4
+        // (observed: Brave's sticky 1887px was applied to YouTube on the next
+        // session, shrinking it to a 1878px frame). So drop the per-window-key
+        // maps at startup — order, learned widths and float flags only carry
+        // meaning inside one session. Layout-level state (scrolling toggle,
+        // gaps) is not window-keyed and survives.
+        this.#state.windowFlags = Object.create(null);
+        if (this.#state.workspaces && typeof this.#state.workspaces === 'object') {
+            for (const wsSt of Object.values(this.#state.workspaces)) {
+                if (!wsSt || !wsSt.sides || typeof wsSt.sides !== 'object') continue;
+                for (const sd of Object.values(wsSt.sides)) {
+                    if (!sd || !sd.monitors || typeof sd.monitors !== 'object') continue;
+                    for (const monSt of Object.values(sd.monitors)) {
+                        if (!monSt || typeof monSt !== 'object') continue;
+                        monSt.order = null;
+                        monSt.widths = Object.create(null);
+                    }
+                }
+            }
+        }
+        this.#save('session-reset');
+
+        for (const k of [
+            'scrollingVisibleColumns', 'innerGap', 'outerGap', 'minTileSizePx',
+            'revealEdgeMaxShrinkPx', 'resizeStepPx', 'tilingDefaultEnabled',
+            'scrollingDefaultEnabled', 'minimizeOffscreenWindows', 'snapPeekPx',
+        ]) {
+            this.#settings.bindProperty(Settings.BindingDirection.IN, k, k, () => this.#onSettingsChanged(k));
+        }
+        this.#settings.bindProperty(Settings.BindingDirection.IN, 'forceFloatingRules', 'forceFloatingRules', () => this.#compileRules());
+        this.#settings.bindProperty(Settings.BindingDirection.IN, 'terminalCommand', 'terminalCommand', null);
+        for (const k of HOTKEY_SETTING_KEYS) {
+            this.#settings.bindProperty(Settings.BindingDirection.IN, k, k, () => this.#syncHotkeys());
+        }
+        this.#compileRules();
+
+        const display = global.display;
+        const wm = global.workspace_manager;
+
+        // Muffin's MetaDisplay emits 'window-created' (not Shell's 'window-added').
+        this.#connect(display, 'window-created', (d, window) => {
+            this.#connectWindowSignals(window);
+            const ws = this.#wsIndex(window);
+            if (ws !== null) this.#scheduleRetile(ws, 'window-created');
+        });
+        // Muffin's MetaDisplay has no 'window-removed' signal either; cleanup
+        // lives in the per-window 'unmanaged' handler (as in hyprmon).
+        // Activation. A grabbed focus cannot honour the focus rule, so the
+        // retile is not scheduled while the pointer owns the window; the
+        // grab-end handlers settle it. Activation bookkeeping stays live
+        // because focusIndex is read at retile time.
+        const onFocusChanged = () => {
+            const fw = this.#focusWindow();
+            if (!fw) return;
+            const k = String(this.#windowKey(fw));
+            if (this.#movingWindowKeys.has(k) || this.#resizingWindowKeys.has(k)) return;
+            const ws = this.#wsIndex(fw);
+            if (ws === null) return;
+            const mon = this.#monIndex(fw);
+            if (mon === null) return;
+            if (!this.#isTilingEnabled(ws) || !this.#isScrolling(ws, mon)) return;
+            this.#perfStats.focusRetiles++;
+            this.#scheduleRetile(ws, 'focus');
+        };
+        // Muffin exposes focus as the focus-window GObject property (notify::) and
+        // as the plain signal in some builds; connect both so activation reaches
+        // the rule whichever way this build emits it.
+        this.#connect(display, 'notify::focus-window', onFocusChanged);
+        this.#connect(display, 'focus-window', onFocusChanged);
+        this.#connect(wm, 'active-workspace-changed', () => {
+            this.#scheduleRetile(this.#activeWsIndex(), 'workspace-switched');
+        });
+
+        const grabSignalManager = {
+            connect: (target, name, cb) => this.#connect(target, name, cb),
+        };
+        connectWindowGrabs(grabSignalManager, {
+            onResizeBegin: (w) => { this.#resizingWindowKeys.add(String(this.#windowKey(w))); },
+            onResizeEnd: (w) => {
+                const k = String(this.#windowKey(w));
+                this.#resizingWindowKeys.delete(k);
+                const ws = this.#wsIndex(w);
+                const mon = this.#monIndex(w);
+                if (ws === null || mon === null || !this.#isTilingEnabled(ws) || !this.#isScrolling(ws, mon)) return;
+                this.#recordWidthOverride(ws, mon, k, w);
+                // Settle with the PUSH anchor: the resized window keeps the
+                // position the grab left it at; neighbours follow in order.
+                this.#retileWorkspaceNow(ws, { forceRecompute: true, pushKey: k });
+            },
+            onMoveBegin: (w) => { this.#movingWindowKeys.add(String(this.#windowKey(w))); },
+            onMoveEnd: (w) => {
+                const k = String(this.#windowKey(w));
+                this.#movingWindowKeys.delete(k);
+                const ws = this.#wsIndex(w);
+                const mon = this.#monIndex(w);
+                if (ws === null || mon === null || !this.#isTilingEnabled(ws) || !this.#isScrolling(ws, mon)) return;
+                this.#dropInsertOrder(ws, mon, k, w);
+                this.#retileWorkspaceNow(ws, { forceRecompute: true });
+            },
+        });
+
+        for (const w of wu.listAllMetaWindows()) this.#connectWindowSignals(w);
+
+        this.#hooks = new ExternalHooks(this.#uuid, {
+            getSettingsData: () => this.#settings?.settingsData || Object.create(null),
+            getStatusSnapshot: () => this.#buildStatusSnapshot(),
+            getActiveWorkspaceIndex: () => this.#activeWsIndex(),
+            toggleTilingForWorkspace: (ws) => this.#toggleTiling(ws, true),
+            toggleGapsForWorkspace: (ws) => this.#toggleGaps(ws, true),
+            toggleScrollingForWorkspace: (ws, mon) => this.#toggleScrolling(ws, mon, true),
+            retileWorkspace: (ws, force) => this.#retileWorkspaceNow(ws, force ? { forceRecompute: true } : {}),
+            revealEdgeOnFocusedMonitor: (ws, mon) => this.#revealEdge(ws, this.#hookMonitor(mon)),
+            focusNeighbor: (ws, mon, dir) => this.#focusNeighbor(ws, this.#hookMonitor(mon), dir),
+            focusNeighborPointer: (ws, mon, dir) => this.#focusNeighborPointer(ws, this.#hookMonitor(mon), dir),
+            swapNeighbor: (ws, mon, dir) => this.#swapNeighbor(ws, this.#hookMonitor(mon), dir),
+            resizeStep: (ws, mon, sign) => this.#resizeStep(ws, this.#hookMonitor(mon), sign),
+            openTerminal: () => this.#openTerminal(),
+            toggleFloatFocused: () => this.#toggleFloatFocused(),
+            defloatAllWindows: () => this.#defloatAllWindows(),
+            resetLayout: (ws) => this.#resetLayout(ws),
+            dumpGeometry: () => this.#dumpGeometryDebug(),
+            dumpStats: () => this.#dumpStats(),
+            perfReset: () => this.#perfReset(),
+            perfAB: (off) => wu.setPerfAB(!!off),
+            showActiveStatusHud: () => this.#notify(`WS ${this.#activeWsIndex() + 1} — ${JSON.stringify(this.#buildStatusSnapshot().active)}`),
+            notify: (msg) => this.#notify(msg),
+        });
+
+        this.#ghosts = new GhostPreview();
+        this.#ghosts.onActivate = (key) => this.#onGhostActivate(key);
+
+        // v0.717: undo last session's ghosts before any window is planned.
+        // Engine-minimized (ghosted) windows stay HIDDEN in Muffin across
+        // cinnamon --replace, so the fresh session's first retile sees a
+        // REDUCED strip: with one live window park mode makes it full work
+        // area width, and when the hidden windows map again that full-width
+        // geometry is learned as their realized widths — the whole strip
+        // freezes into a full-width stack (observed after restarts). The
+        // persisted orderIdent (v0.713) names the strip windows, so restore
+        // any minimized window whose identity is in it: it comes back with
+        // its pre-minimize geometry and the first plan is full-count.
+        this.#restoreStartupGhosts();
+
+        // Register the optional hotkeys now: bindProperty callbacks fire on
+        // settings-file CHANGES only, never on the initial load.
+        this.#syncHotkeys();
+
+        this.#scheduleRetile(this.#activeWsIndex(), 'startup');
+    }
+
+    destroy() {
+        for (const [target, id] of this.#connected) {
+            try { target.disconnect(id); } catch (e) {}
+        }
+        this.#connected = [];
+        for (const key in this.#schedTimers) {
+            try { Mainloop.source_remove(this.#schedTimers[key]); } catch (e) {}
+        }
+        this.#schedTimers = Object.create(null);
+        if (this.#ghosts) { this.#ghosts.destroyAll(); this.#ghosts = null; }
+        this.#engineMinimizedKeys.clear();
+        if (this.#hotkeys) { this.#hotkeys.disable(); this.#hotkeys = null; }
+        if (this.#hooks) this.#hooks.destroy();
+    }
+
+    // ---------------------------------------------------------------- settings
+
+    #sdNum(key, fallback) {
+        const v = Number(this.#settings?.settingsData?.[key]?.value);
+        return Number.isFinite(v) ? v : fallback;
+    }
+
+    #sdBool(key, fallback) {
+        const v = this.#settings?.settingsData?.[key]?.value;
+        if (typeof v === 'boolean') return v;
+        return fallback;
+    }
+
+    // (Re)sync the optional hotkey front-end from settings. Runs on every
+    // hotkey-related setting change (initial load included). enableHotkeys
+    // off leaves the engine keyless (pre-merge behavior) while the file IPC
+    // keeps working for external tools.
+    #syncHotkeys() {
+        if (this.#sdBool('enableHotkeys', true)) {
+            if (!this.#hotkeys) {
+                this.#hotkeys = new Hotkeys(
+                    () => this.#settings?.settingsData || Object.create(null),
+                    (action, extra) => {
+                        if (!this.#hooks) return;
+                        this.#hooks.execute({ action, ...extra });
+                    },
+                );
+            }
+            this.#hotkeys.enable();
+        } else if (this.#hotkeys) {
+            this.#hotkeys.disable();
+        }
+    }
+
+    #sdStr(key, fallback) {
+        const v = String(this.#settings?.settingsData?.[key]?.value ?? fallback ?? '');
+        return v.trim();
+    }
+
+    #onSettingsChanged(key) {
+        if (key === 'forceFloatingRules') this.#compileRules();
+        this.#scheduleRetile(this.#activeWsIndex(), `settings:${key}`);
+    }
+
+    #compileRules() {
+        this.#forcedFloatRules = compileForcedFloatRules(this.#settings?.settingsData?.forceFloatingRules?.value || '');
+    }
+
+    // ---------------------------------------------------------------- state
+
+    #wsState(ws, create) {
+        if (!this.#state.workspaces || typeof this.#state.workspaces !== 'object')
+            this.#state.workspaces = Object.create(null);
+        const key = String(ws);
+        let wsSt = this.#state.workspaces[key];
+        if (!wsSt && create) {
+            wsSt = { enabled: this.#sdBool('tilingDefaultEnabled', true), gapsDisabled: false, sides: Object.create(null) };
+            wsSt.sides['0'] = { monitors: Object.create(null) };
+            this.#state.workspaces[key] = wsSt;
+        }
+        if (!wsSt) return null;
+        if (wsSt.sides === undefined) wsSt.sides = Object.create(null);
+        if (!wsSt.sides['0'] || typeof wsSt.sides['0'] !== 'object') wsSt.sides['0'] = { monitors: Object.create(null) };
+        return wsSt;
+    }
+
+    #monState(ws, mon, create) {
+        const wsSt = this.#wsState(ws, create);
+        if (!wsSt) return null;
+        const side = wsSt.sides['0'];
+        if (!side.monitors || typeof side.monitors !== 'object') side.monitors = Object.create(null);
+        let monSt = side.monitors[String(mon)];
+        if (!monSt && create) {
+            monSt = { scrolling: this.#sdBool('scrollingDefaultEnabled', true), widths: Object.create(null), order: null, orderIdent: null };
+            side.monitors[String(mon)] = monSt;
+        }
+        if (monSt) {
+            if (monSt.scrolling === undefined) monSt.scrolling = this.#sdBool('scrollingDefaultEnabled', true);
+            if (!monSt.widths || typeof monSt.widths !== 'object') monSt.widths = Object.create(null);
+            if (monSt.order === undefined) monSt.order = null;
+            else if (!Array.isArray(monSt.order)) monSt.order = null;
+            else monSt.order = monSt.order.filter(k => typeof k === 'string' && k);
+            // v0.713: the strip order persisted under pid+WM_CLASS identity.
+            // Unlike stable-sequence keys these survive a cinnamon --replace,
+            // so the strip order itself (not the physical rects, which park
+            // stale and lie) is what resumes across restarts. Deliberately
+            // NOT cleared at startup (that is the point); reset-layout clears.
+            if (monSt.orderIdent === undefined) monSt.orderIdent = null;
+            else if (!Array.isArray(monSt.orderIdent)) monSt.orderIdent = null;
+            else monSt.orderIdent = monSt.orderIdent.filter(k => typeof k === 'string' && k);
+        }
+        return monSt || null;
+    }
+
+    #save(reason) {
+        this.#stateIO.saveState(this.#state);
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    #windowKey(w) {
+        try {
+            const s = w.get_stable_sequence ? w.get_stable_sequence() : 0;
+            if (s) return String(s);
+        } catch (e) {}
+        if (!this.#winIdByMeta.has(w)) this.#winIdByMeta.set(w, this.#nextWinId++);
+        return String(this.#winIdByMeta.get(w));
+    }
+
+    // v0.713: cross-WM-restart window identity. Muffin 6.6 exposes no X window
+    // id (no MetaWindowX11; get_id() is the Clutter actor id, reassigned every
+    // session), but the apps keep running across cinnamon --replace, so
+    // pid + WM_CLASS is stable and unique per app. Used only to persist the
+    // strip order.
+    #windowIdent(w) {
+        try {
+            const pid = w.get_client_pid ? w.get_client_pid() : 0;
+            const cls = w.get_wm_class ? (w.get_wm_class() || '') : '';
+            if (!pid || !cls) return null;
+            return pid + ':' + cls;
+        } catch (e) { return null; }
+    }
+
+    #wsIndex(w) {
+        try {
+            const ws = w.get_workspace();
+            // Muffin exposes the workspace index as a method (ws.index()); Shell-style
+            // property access returned null here, which silently killed activation.
+            if (!ws) return null;
+            if (typeof ws.index === 'function') return ws.index();
+            if (Number.isFinite(ws.index)) return ws.index;
+            const wm = global.workspace_manager;
+            if (wm && typeof wm.get_workspace_index === 'function') return wm.get_workspace_index(ws);
+            return null;
+        } catch (e) { return null; }
+    }
+
+    #monIndex(w) {
+        return this.#monitorOfWindow(w);
+    }
+
+    // Cross-monitor landing. At grab-op-end Muffin has NOT yet re-assigned the
+    // window's monitor (that happens in done_move, after the release event), so
+    // get_monitor() is stale and a plain retile snaps the window back into the
+    // ORIGINAL monitor's strip. The rule is the user's: the window belongs to
+    // the monitor it landed cleanly on — the monitor holding MOST of its area
+    // at the moment of release. Only a strict majority counts; an even
+    // straddle keeps Muffin's assignment.
+    #monitorOfWindow(w) {
+        if (!w) return null;
+        try {
+            const fr = w.get_frame_rect();
+            if (!fr) return w.get_monitor();
+            const n = global.display.get_n_monitors();
+            let best = -1;
+            let bestArea = 0;
+            const total = Math.max(1, fr.width * fr.height);
+            for (let i = 0; i < n; i++) {
+                const g = global.display.get_monitor_geometry(i);
+                if (!g) continue;
+                const ox = Math.max(0, Math.min(fr.x + fr.width, g.x + g.width) - Math.max(fr.x, g.x));
+                const oy = Math.max(0, Math.min(fr.y + fr.height, g.y + g.height) - Math.max(fr.y, g.y));
+                const a = ox * oy;
+                if (a > bestArea) { bestArea = a; best = i; }
+            }
+            if (best >= 0 && bestArea > total / 2) return best;
+            return w.get_monitor();
+        } catch (e) {
+            try { return w.get_monitor(); } catch (e2) { return null; }
+        }
+    }
+
+    #activeWsIndex() {
+        try { return global.workspace_manager.get_active_workspace_index(); } catch (e) { return 0; }
+    }
+
+    // Muffin's focus lookup: MetaDisplay.get_focus_window(). MetaWorkspace has no
+    // get_focus_window() in Muffin, so the Shell-style call returned null here and
+    // activation never reached the focus rule — the engine looked frozen.
+    #focusWindow() {
+        try {
+            if (global.display && typeof global.display.get_focus_window === 'function') {
+                return global.display.get_focus_window();
+            }
+        } catch (e) {}
+        try {
+            if (global.display && global.display.focus_window) return global.display.focus_window;
+        } catch (e) {}
+        try {
+            const ws = global.workspace_manager.get_active_workspace();
+            return ws ? ws.get_focus_window() : null;
+        } catch (e) { return null; }
+    }
+
+    #hookMonitor(mon) {
+        // Number(null) is 0, so a null/absent monitor must be excluded from
+        // the finite check — otherwise every monitor-less hotkey command
+        // silently resolves to monitor 0 and the focus-based fallback below
+        // is dead code (focus-neighbor etc. no-op on any other monitor).
+        if (mon !== null && mon !== undefined && Number.isFinite(Number(mon))) return Math.floor(Number(mon));
+        const fw = this.#focusWindow();
+        const m = fw ? this.#monIndex(fw) : null;
+        return (m === null) ? 0 : m;
+    }
+
+    #windowByKey(ws, key) {
+        for (const w of wu.listAllMetaWindows()) {
+            if (String(this.#windowKey(w)) === String(key) && this.#wsIndex(w) === ws) return w;
+        }
+        return null;
+    }
+
+    #isUserFloating(w) {
+        const wf = this.#state.windowFlags[String(this.#windowKey(w))];
+        return !!(wf && wf.floating);
+    }
+
+    #matchesRule(w) {
+        if (!this.#forcedFloatRules || !this.#forcedFloatRules.length) return false;
+        let cls = '';
+        let title = '';
+        try {
+            cls = w.get_wm_class ? String(w.get_wm_class() || '') : '';
+            title = w.get_title ? String(w.get_title() || '') : '';
+        } catch (e) {}
+        for (const r of this.#forcedFloatRules) {
+            if (r.kind === 'class' && r.re.test(cls)) return true;
+            if (r.kind === 'title' && r.re.test(title)) return true;
+            if (r.kind === 'any' && (r.re.test(cls) || r.re.test(title))) return true;
+        }
+        return false;
+    }
+
+    #isTilingEnabled(ws) {
+        const wsSt = this.#wsState(ws, false);
+        if (!wsSt) return this.#sdBool('tilingDefaultEnabled', true);
+        return typeof wsSt.enabled === 'boolean' ? wsSt.enabled : this.#sdBool('tilingDefaultEnabled', true);
+    }
+
+    #isGapsDisabled(ws) {
+        const wsSt = this.#wsState(ws, false);
+        return !!(wsSt && wsSt.gapsDisabled);
+    }
+
+    #isScrolling(ws, mon) {
+        const st = this.#monState(ws, mon, false);
+        return st ? !!st.scrolling : this.#sdBool('scrollingDefaultEnabled', true);
+    }
+
+    #effectiveGaps(ws) {
+        if (this.#isGapsDisabled(ws)) return { innerGap: 0, outerGap: 0 };
+        return {
+            innerGap: Math.max(0, Math.floor(this.#sdNum('innerGap', 18))),
+            outerGap: Math.max(0, Math.floor(this.#sdNum('outerGap', 18))),
+        };
+    }
+
+    #getScrollingColumns() {
+        return Math.max(1, Math.min(8, Math.floor(this.#sdNum('scrollingVisibleColumns', 2))));
+    }
+
+    #getMinTileSizePx() {
+        return Math.max(40, Math.floor(this.#sdNum('minTileSizePx', 120)));
+    }
+
+    #monitorBounds(mon) {
+        const g = global.display.get_monitor_geometry(mon);
+        return g ? { x: g.x, y: g.y, width: g.width, height: g.height, right: g.x + g.width, bottom: g.y + g.height } : null;
+    }
+
+    // X screen bounds = union of all monitor geometries (the pane slack lives
+    // between the cut edge and the real screen edge, not the inset work area).
+    #screenBounds() {
+        const n = global.display.get_n_monitors();
+        let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+        for (let i = 0; i < n; i++) {
+            const g = global.display.get_monitor_geometry(i);
+            if (!g) continue;
+            x0 = Math.min(x0, g.x); y0 = Math.min(y0, g.y);
+            x1 = Math.max(x1, g.x + g.width); y1 = Math.max(y1, g.y + g.height);
+        }
+        if (x0 === Infinity) return null;
+        return { x: x0, y: y0, width: x1 - x0, height: y1 - y0, right: x1, bottom: y1 };
+    }
+
+    // Protrusion is only safe on sides without a neighboring monitor — a
+    // window placed over another monitor's area gets reassigned by Muffin.
+    #overflowSides(mon) {
+        const sides = { parkLeft: true, parkRight: true };
+        try {
+            const n = global.display.get_n_monitors();
+            if (!Number.isFinite(n) || n <= 0) return sides;
+            if (n === 1) { sides.parkLeft = false; sides.parkRight = false; return sides; }
+            const g = global.display.get_monitor_geometry(mon);
+            if (!g) return sides;
+            for (let i = 0; i < n; i++) {
+                if (i === mon) continue;
+                const o = global.display.get_monitor_geometry(i);
+                if (!o) continue;
+                const yOverlap = Math.min(g.y + g.height, o.y + o.height) - Math.max(g.y, o.y);
+                if (yOverlap <= 0) continue;
+                const eps = 2;
+                if (Math.abs((o.x + o.width) - g.x) <= eps) sides.parkLeft = true;
+                else if (Math.abs(o.x - (g.x + g.width)) <= eps) sides.parkRight = true;
+            }
+        } catch (e) {}
+        return sides;
+    }
+
+    // Strip membership: live candidates, in the persisted order when one
+    // exists, otherwise the stable (stable-sequence) order with new windows
+    // appended.
+    #stripSnapshot(ws, mon) {
+        const monSt = this.#monState(ws, mon, false);
+        const eg = this.#effectiveGaps(ws);
+        const workArea = wu.getTilingWorkArea(mon, eg.outerGap);
+        if (!workArea || workArea.width < 50 || workArea.height < 50) return null;
+
+        // Membership by the landing rule, not by Muffin's stored assignment
+        // (which is stale until done_move runs after the release). Engine-
+        // minimized windows STAY in the strip (their ghost marks the slot);
+        // user-minimized windows drop out until restored.
+        let wins = (wu.listAllMetaWindows() || []).filter(w => {
+            if (!wu.isWindowTileableExcludingMinimized(w)) return false;
+            if (wu.isMinimized(w) && !this.#engineMinimizedKeys.has(String(this.#windowKey(w)))) return false;
+            return this.#wsIndex(w) === ws;
+        });
+        wins = wins.filter(w => !this.#isUserFloating(w) && !this.#matchesRule(w) && this.#monitorOfWindow(w) === mon);
+        if (!wins.length) return null;
+
+        // No explicit strip order (the session reset clears it on every restart):
+        // recover the user's arrangement from physical x positions, which DO
+        // survive a cinnamon --replace. Sorting by stable-sequence keys is
+        // arbitrary — the keys are reassigned each restart — so a restored window
+        // used to land mid-strip instead of back in its arranged slot. The
+        // comparator is pure (scrolling-layout.compareWindowsByPosition) so it is
+        // covered by regression tests.
+        wins.sort((a, b) => {
+            let ra = null;
+            let rb = null;
+            try { ra = a.get_frame_rect(); } catch (e) {}
+            try { rb = b.get_frame_rect(); } catch (e) {}
+            return compareWindowsByPosition(
+                { rect: ra, key: this.#windowKey(a) },
+                { rect: rb, key: this.#windowKey(b) });
+        });
+        const winKeys = wins.map(w => String(this.#windowKey(w)));
+
+        // v0.712/0.713: a returning window (one that briefly left the strip
+        // and came back — a ghost-click restore unmaps it for a moment, an X
+        // orphan restores a beat late) must NOT be appended at the END of the
+        // preserved order: the neighbour would jump to the far end (observed:
+        // Nemo's ghost click turned [Nemo, Terminal, Brave] into [Terminal,
+        // Brave, Nemo]). Rank returning keys by the persisted identity order
+        // when available (physical rects park stale and lie about position),
+        // falling back to their physical x-rank among the preserved ones.
+        const identRank = Object.create(null);
+        if (monSt && Array.isArray(monSt.orderIdent) && monSt.orderIdent.length) {
+            const queues = Object.create(null);
+            for (const w of wins) { // wins are x-sorted just above
+                const idt = this.#windowIdent(w);
+                const k = String(this.#windowKey(w));
+                if (!idt) continue;
+                if (!queues[idt]) queues[idt] = [];
+                queues[idt].push(k);
+            }
+            let rk = 0;
+            for (const idt of monSt.orderIdent) {
+                const q = queues[idt];
+                if (!q) continue;
+                while (q.length) { identRank[q.shift()] = rk; rk++; }
+            }
+        }
+        const mergeReturning = (base, rest) => {
+            for (const k of rest) {
+                const xi = winKeys.indexOf(k);
+                let pos = base.length;
+                const rk = identRank[k];
+                if (rk !== undefined) {
+                    for (let i = 0; i < base.length; i++) {
+                        const bk = identRank[base[i]];
+                        if (bk !== undefined && bk > rk) { pos = i; break; }
+                    }
+                } else {
+                    for (let i = 0; i < base.length; i++) {
+                        if (winKeys.indexOf(base[i]) > xi) { pos = i; break; }
+                    }
+                }
+                base.splice(pos, 0, k);
+            }
+            return base;
+        };
+
+        let stripKeys = winKeys.slice();
+        if (monSt && Array.isArray(monSt.order) && monSt.order.length) {
+            const have = new Set(winKeys);
+            const ordered = monSt.order.filter(k => have.has(k));
+            const rest = winKeys.filter(k => ordered.indexOf(k) < 0);
+            stripKeys = mergeReturning(ordered, rest);
+        } else {
+            // v0.710: freeze the in-session order from the last applied layout.
+            // The x-sort above reads LIVE frame rects, and for engine-minimized
+            // windows those are parked slot rects. A focus-snap pan moves the
+            // slots, a parked rect can then cross a neighbour's slot x, and the
+            // next retile re-sorts into a flipped order (observed: a menu switch
+            // flipped [Nemo, Terminal, Brave] into [Terminal, Nemo, Brave] and
+            // put Nemo on the right). Once the order is established, keep it for
+            // the session; drop-insert still overrides via monSt.order, and
+            // reset-layout clears lastLayout, so the x-sort stays the source of
+            // truth on a cold start.
+            const prevL = this.#lastLayout[String(ws)] && this.#lastLayout[String(ws)][String(mon)];
+            const prevOrder = prevL && Array.isArray(prevL.keysInOrder) ? prevL.keysInOrder : null;
+            if (prevOrder && prevOrder.length) {
+                const have = new Set(winKeys);
+                const ordered = prevOrder.filter(k => have.has(k));
+                const rest = winKeys.filter(k => ordered.indexOf(k) < 0);
+                stripKeys = mergeReturning(ordered, rest);
+            } else if (monSt && Array.isArray(monSt.orderIdent) && monSt.orderIdent.length) {
+                // v0.713: cold start — RESUME the strip order persisted under
+                // pid+WM_CLASS identity. The x-sort fallback reads physical
+                // frame rects, but those are whatever the PREVIOUS session
+                // ended with (parked slot rects, last focus-snap placement),
+                // which is usually NOT the arranged order (observed: session
+                // ended with Brave live at the left edge, x-sort replayed
+                // [Brave, Terminal, Nemo], the v0.710 freeze locked it in).
+                // Identities survive cinnamon --replace because the apps do.
+                // A repeated identity (several windows of one app) fills its
+                // slots in x-rank order; after an app restart the window just
+                // rejoins as 'rest' by x-rank.
+                const keysByIdent = Object.create(null);
+                for (const w of wins) {
+                    const idt = this.#windowIdent(w);
+                    if (!idt) continue;
+                    if (!keysByIdent[idt]) keysByIdent[idt] = [];
+                    keysByIdent[idt].push(String(this.#windowKey(w)));
+                }
+                const used = new Set();
+                const ordered = [];
+                for (const idt of monSt.orderIdent) {
+                    const arr = keysByIdent[idt];
+                    if (!arr) continue;
+                    const k = arr.find(x => !used.has(x));
+                    if (k) { used.add(k); ordered.push(k); }
+                }
+                if (ordered.length) {
+                    const rest = winKeys.filter(k => ordered.indexOf(k) < 0);
+                    stripKeys = mergeReturning(ordered, rest);
+                }
+            }
+        }
+
+        // v0.713: persist the (final) strip order under pid+WM_CLASS identity
+        // so it resumes across WM restarts; save only when it changed. A pure
+        // SHRINK (every current id in the same relative order, just fewer —
+        // one window briefly unmapped during a ghost restore, or an orphan
+        // X window restored a beat after startup) must NOT clobber the saved
+        // order: the missing window would lose its slot and rejoin by x-rank
+        // against stale rects (observed: Brave missing from the first two
+        // snapshots rewrote [Nemo, Terminal, Brave] into [Nemo, Terminal],
+        // then into [Brave, Nemo, Terminal]). Stale entries are harmless on
+        // resume (they simply match no window). Permutations (drop-insert)
+        // and new windows still overwrite.
+        if (monSt) {
+            const identOrder = [];
+            let ok = stripKeys.length > 0;
+            for (const k of stripKeys) {
+                let idt = null;
+                for (const w of wins) {
+                    if (String(this.#windowKey(w)) === k) { idt = this.#windowIdent(w); break; }
+                }
+                if (!idt) { ok = false; break; }
+                identOrder.push(idt);
+            }
+            const prevIdent = monSt.orderIdent || [];
+            let isShrink = false;
+            if (ok && identOrder.length < prevIdent.length) {
+                let i = 0;
+                for (const x of prevIdent) {
+                    if (i < identOrder.length && identOrder[i] === x) i++;
+                }
+                isShrink = i === identOrder.length;
+            }
+            if (ok && !isShrink && JSON.stringify(identOrder) !== JSON.stringify(prevIdent)) {
+                monSt.orderIdent = identOrder;
+                this.#save('strip-order-ident');
+            }
+        }
+
+        const realizedByKey = Object.create(null);
+        for (const w of wins) {
+            const r = w.get_frame_rect();
+            realizedByKey[String(this.#windowKey(w))] = { x: r.x, y: r.y, width: r.width, height: r.height };
+        }
+
+        const fw = this.#focusWindow();
+        let focusIndex = null;
+        if (fw && this.#wsIndex(fw) === ws && this.#monIndex(fw) === mon) {
+            focusIndex = stripKeys.indexOf(String(this.#windowKey(fw)));
+            if (focusIndex < 0) focusIndex = null;
+        }
+
+        const winByKey = Object.create(null);
+        for (const w of wins) winByKey[String(this.#windowKey(w))] = w;
+
+        return {
+            ws, mon, wins, winByKey,
+            monSt, workArea, innerGap: eg.innerGap,
+            stripKeys, winKeys, realizedByKey, focusIndex,
+            widthOverrides: (monSt && monSt.widths) || null,
+            prevOffset: ((this.#scrollOffsets[String(ws)] && this.#scrollOffsets[String(ws)][String(mon)]) || 0),
+        };
+    }
+
+    // ---------------------------------------------------------------- retile
+
+    #scheduleRetile(ws, reason) {
+        this.#perfStats.retileScheduled++;
+        const key = String(ws);
+        if (this.#schedTimers[key]) return;
+        this.#schedTimers[key] = Mainloop.timeout_add(DEBOUNCE_MS, () => {
+            this.#schedTimers[key] = 0;
+            this.#retileWorkspaceNow(ws, {});
+            return false;
+        });
+    }
+
+    #retileWorkspaceNow(ws, opts) {
+        this.#perfStats.retiles++;
+        if (!this.#isTilingEnabled(ws)) return;
+
+        const nMon = global.display.get_n_monitors();
+        for (let mon = 0; mon < nMon; mon++) {
+            if (!this.#isScrolling(ws, mon)) continue;
+            const snap = this.#stripSnapshot(ws, mon);
+            if (!snap) continue;
+
+            const stripKeys = snap.stripKeys;
+            const realizedByKey = snap.realizedByKey;
+
+            // Grab-safe retile. A grabbed window cannot be moved by the engine,
+            // so the focus rule cannot be honoured for it. A live MOVE grab
+            // skips the whole strip (the pointer owns the window); a live RESIZE
+            // grab makes the grabbed window the PUSH anchor, and the neighbours
+            // follow it — applying the snap around a position the grabbed window
+            // could never reach is what produced the position swap.
+            const grabKey = stripKeys.find(k => this.#movingWindowKeys.has(k) || this.#resizingWindowKeys.has(k));
+            let pushKey = (opts && opts.pushKey) ? String(opts.pushKey) : null;
+            let skipApplyKey = null;
+            if (grabKey && this.#movingWindowKeys.has(grabKey)) {
+                this.#perfStats.grabSkips++;
+                continue;
+            }
+            if (!pushKey && grabKey && this.#resizingWindowKeys.has(grabKey)) {
+                pushKey = grabKey;
+                skipApplyKey = grabKey;
+            }
+
+            const wsKey = String(ws);
+            const monKey = String(mon);
+            const prevLayout = (this.#lastLayout[wsKey] && this.#lastLayout[wsKey][monKey]) || null;
+
+            // Membership stable: same window set as the remembered layout, or
+            // the live strip matching the persisted order (fresh load).
+            let membershipStable = false;
+            if (prevLayout && prevLayout.scroll === true
+                && Array.isArray(prevLayout.keysInOrder)
+                && prevLayout.keysInOrder.length === stripKeys.length) {
+                const prevSet = new Set(prevLayout.keysInOrder.map(String));
+                membershipStable = stripKeys.every(k => prevSet.has(String(k)));
+            }
+            if (!membershipStable && !prevLayout && snap.monSt && Array.isArray(snap.monSt.order)
+                && snap.monSt.order.length === stripKeys.length) {
+                membershipStable = stripKeys.every((k, i) => String(snap.monSt.order[i]) === String(k));
+            }
+
+            // v0.719: A CLOSE must not leave a hole. The overflow plan prefers
+            // REALIZED widths, and the removed window's share belongs to nobody,
+            // so the survivors keep their sizes and the freed area stays
+            // wallpaper (observed: open + close a terminal, everything froze in
+            // place). When the strip lost windows since the remembered layout,
+            // rebuild widths from even shares for this retile — pass an empty
+            // realized table to the planner; user-resize width overrides still
+            // win. An ADDED window keeps the realized preference (neighbours do
+            // not change size when one arrives).
+            let membershipShrank = false;
+            if (prevLayout && Array.isArray(prevLayout.keysInOrder))
+                membershipShrank = prevLayout.keysInOrder.length > stripKeys.length;
+
+            // Zero-motion gate: the ACTIVATION rule. An eligible arrangement is
+            // in strip order, overlap-free, and the focus shows its whole area.
+            const focusKey = snap.focusIndex !== null ? stripKeys[snap.focusIndex] : null;
+            const frFocus = focusKey ? realizedByKey[focusKey] : null;
+            // Hyprmon measures the focus against the MONITOR bounds (x only): a window
+            // hanging slightly into the panel band still counts as fully shown, so the
+            // snap does not fire for it. Only sub-grid rounding gets grace.
+            const monB = this.#monitorBounds(mon) || snap.workArea;
+            const focusFullyVisible = !!(frFocus && Number.isFinite(frFocus.x) && Number.isFinite(frFocus.width)
+                && frFocus.x >= monB.x - EPS && frFocus.x + frFocus.width <= (monB.right || (monB.x + monB.width)) + EPS
+                && frFocus.y >= snap.workArea.y - EPS && frFocus.y + frFocus.height <= snap.workArea.y + snap.workArea.height + EPS);
+
+            const realizedInOrder = focusFullyVisible && membershipStable
+                && stripKeys.every(k => realizedByKey[k])
+                && stripKeys.every((k, i) => i === 0 || realizedByKey[stripKeys[i - 1]].x <= realizedByKey[k].x);
+
+            const viewLeft = snap.workArea.x;
+            const viewRight = snap.workArea.x + snap.workArea.width;
+            const visibleKeys = stripKeys.filter(k => {
+                const r = realizedByKey[k];
+                return r && r.x + r.width > viewLeft && r.x < viewRight;
+            });
+
+            // A push retile is a user layout change too, not an activation: the
+            // gate would freeze the arrangement and neighbours would stop
+            // following the grabbed window.
+            const gateAllowed = !(opts && opts.forceRecompute) && !pushKey;
+            // NOTE: engine-minimized slots do NOT disqualify the gate. A bless
+            // freezes the arrangement, and freezing is exactly right for a
+            // minimized slot whose strip rect has not changed: it stays minimized
+            // at its crossing/off-view spot. Every path that could change its
+            // slot (resize/move end, focus snap, membership change, ghost click,
+            // focus-neighbor) forces a recompute, and that is where the restore
+            // pass in #applyRects runs. A blanket guard here instead forced a
+            // full re-tile on every hover while a ghost was up — which re-scaled
+            // unfixed windows and made the strip move under the pointer.
+            const gateEligible = focusFullyVisible && membershipStable && realizedInOrder
+                && stripKeys.every(k => realizedByKey[k]);
+            if (gateEligible && !gateAllowed) this.#perfStats.gateForced++;
+            else if (gateEligible && realizedStripOverlaps(stripKeys, realizedByKey, { tol: 8, viewLeft, viewRight, parkedKeys: (prevLayout && prevLayout.offscreenKeys) || [] })) {
+                this.#perfStats.gateOverlapDeclines++;
+            } else if (gateEligible) {
+                this.#perfStats.gateBlesses++;
+                if (this.#sdBool('debugRetileLog', false)) {
+                    global.log(`tile-DBG gate-bless mon=${mon} ws=${ws} strip=[${stripKeys}] fi=${snap.focusIndex}`);
+                }
+                const offscreenKeys = stripKeys.filter(k => !visibleKeys.includes(k));
+                this.#lastLayout[wsKey] = this.#lastLayout[wsKey] || Object.create(null);
+                this.#lastLayout[wsKey][monKey] = {
+                    keysInOrder: stripKeys.slice(),
+                    offset: snap.prevOffset,
+                    offscreenKeys,
+                    scroll: true,
+                };
+                continue;
+            }
+
+            // Focus rule: the activation lacks its whole area => snap it flush
+            // to the work-area edge on the side it came from.
+            // v0.711: an engine-minimized (ghosted) window is NOT on screen at
+            // all — its realized frame rect is the stale park spot, and a
+            // minimize-in-place keeps that spot fully inside the monitor, so
+            // focusFullyVisible reads TRUE and the snap never fires (observed:
+            // [Nemo, Terminal, Brave], Brave -> Terminal activation panned the
+            // terminal exactly flush to the left edge, pushing Nemo out with no
+            // sliver). A ghosted activation IS a cropped activation: snap it.
+            let snapSide = null;
+            const focusGhosted = focusKey !== null && this.#engineMinimizedKeys.has(focusKey);
+            if (!opts.holdAnchor && !pushKey && (focusFullyVisible === false || focusGhosted)
+                && membershipStable && frFocus
+                && Number.isFinite(frFocus.x) && Number.isFinite(frFocus.width)) {
+                const monB = this.#monitorBounds(mon) || snap.workArea;
+                const centerX = frFocus.x + frFocus.width / 2;
+                snapSide = (centerX < (monB.x + (monB.right || (monB.x + monB.width))) / 2) ? 'left' : 'right';
+                this.#perfStats.snapBranch++;
+            } else if (pushKey) {
+                this.#perfStats.pushRetiles++;
+            }
+
+            const sides = this.#overflowSides(mon);
+            const peekSlicePx = Math.min(192, Math.max(40, Math.floor(snap.workArea.width * 0.08)));
+
+            const strip = computeScrollLayout({
+                winKeys: stripKeys,
+                workArea: snap.workArea,
+                columns: this.#getScrollingColumns(),
+                focusIndex: snap.focusIndex,
+                prevOffset: snap.prevOffset,
+                innerGap: snap.innerGap,
+                widthOverrides: snap.widthOverrides,
+                minWidth: this.#getMinTileSizePx(),
+                mode: snapSide ? 'snap' : 'overflow',
+                snapSide,
+                pushKey: pushKey || null,
+                holdAnchor: !!opts.holdAnchor,
+                realizedByKey: membershipShrank ? Object.create(null) : realizedByKey,
+                parkLeft: sides.parkLeft,
+                parkRight: sides.parkRight,
+                screen: this.#screenBounds(),
+                monitor: this.#monitorBounds(mon),
+                focusRealized: frFocus ? { x: frFocus.x, width: frFocus.width } : null,
+                peekPx: peekSlicePx,
+                minSlicePx: peekSlicePx,
+                // v0.708: cropped-activation sliver — the activation snap moves
+                // inland by this many px so the cropped-side neighbour keeps a
+                // clickable ghost sliver (0 = the old flush snap).
+                // v0.709: default 36 -> 72. A 36px sliver (+ the outerGap band)
+                // was too thin to recognise or click reliably and cut the
+                // neighbour's decoration mid-element; 72 doubles the usable
+                // strip while keeping the inland shift modest.
+                snapPeekPx: Math.max(0, Math.floor(this.#sdNum('snapPeekPx', 72))),
+                minimizeOffscreen: this.#sdBool('minimizeOffscreenWindows', true),
+            });
+
+            this.#scrollOffsets[wsKey] = this.#scrollOffsets[wsKey] || Object.create(null);
+            this.#scrollOffsets[wsKey][monKey] = strip.offset;
+            if (this.#sdBool('debugRetileLog', false)) {
+                const rk = Object.keys(strip.rectByKey)
+                    .map(k => `${k}@${Math.round(strip.rectByKey[k].x)},${Math.round(strip.rectByKey[k].width)}`).join(' ');
+                const rz = Object.keys(snap.realizedByKey)
+                    .map(k => `${k}@${Math.round(snap.realizedByKey[k].x)},${Math.round(snap.realizedByKey[k].width)}`).join(' ');
+                global.log(`tile-DBG mon=${mon} ws=${ws} strip=[${stripKeys}] fi=${snap.focusIndex} prevOff=${snap.prevOffset} ` +
+                    `snapSide=${snapSide} -> off=${strip.offset} offscreen=[${strip.offscreenKeys}] crossing=[${strip.crossingKeys}] ` +
+                    `rects {${rk}} realized {${rz}} ovw=${JSON.stringify(snap.widthOverrides || {})}`);
+            }
+            this.#lastLayout[wsKey] = this.#lastLayout[wsKey] || Object.create(null);
+            this.#lastLayout[wsKey][monKey] = {
+                keysInOrder: strip.keysInOrder.slice(),
+                offset: strip.offset,
+                offscreenKeys: strip.offscreenKeys.slice(),
+                scroll: true,
+            };
+
+            this.#applyRects(snap, strip, skipApplyKey);
+            this.#markStatusDirty();
+        }
+        this.#reconcileEngineMinimized();
+    }
+
+    #applyRects(snap, strip, skipApplyKey) {
+        const minimizeOn = this.#sdBool('minimizeOffscreenWindows', true);
+        const wa = snap.workArea;
+        // Ghost slices clip to the MONITOR rect, not the tiling work area: an
+        // overhanging window's on-screen portion runs to the screen edge, and
+        // clipping at the work-area edge leaves an outerGap-wide wallpaper band.
+        const clip = snap.monitor || wa;
+        const focusKey = (snap.focusIndex !== null && strip.keysInOrder[snap.focusIndex]) || null;
+        // Not-fully-on-screen slots: crossing (in view, rect reaches past the
+        // work area) and offscreen (out of the viewport — parked ones copy the
+        // edge window's rect, which is a fake position; they have no true
+        // visible slice). These are the minimize candidates.
+        const offscreenSet = new Set(strip.offscreenKeys.map(String));
+        const crossingSet = new Set(strip.crossingKeys.map(String));
+
+        for (const k in strip.rectByKey) {
+            // The window under a live resize grab keeps where the pointer left
+            // it: the model already treats its live position as the push anchor.
+            if (skipApplyKey && k === skipApplyKey) continue;
+            const w = snap.winByKey[k];
+            if (!w) continue;
+            const rect = strip.rectByKey[k];
+            if (!rect) continue;
+
+            const isFocus = (focusKey === k);
+            const isOffscreen = offscreenSet.has(k);
+            const needsMinimize = minimizeOn && !isFocus && (isOffscreen || crossingSet.has(k));
+            const engineMin = this.#engineMinimizedKeys.has(k);
+
+            // Engine-minimized window whose slot is fully on screen again:
+            // restore it (ghost destroyed) and let the apply below place it.
+            if (engineMin && !needsMinimize) {
+                this.#restoreEngineMinimized(k, w);
+            } else if (engineMin && needsMinimize) {
+                // Still hanging: stay minimized. Refresh the ghost for crossing
+                // slots; parked/off-view slots have no visible slice — no ghost.
+                if (!isOffscreen) this.#refreshGhostForRect(k, w, rect, clip);
+                else this.#ghosts.destroy(k);
+                continue;
+            }
+
+            // Minimize pass: a non-focused window whose tile is not fully in the
+            // work area is minimized and a ghost marks its spot (hyprland-like).
+            // Windows that refuse minimization keep the old lower/park behavior.
+            if (needsMinimize && wu.canMinimize(w)) {
+                if (!wu.isMinimized(w)) {
+                    this.#minimizeEngineWindow(k, w, rect, wa, !isOffscreen, clip);
+                    continue; // no geometry apply — it is hidden
+                }
+                if (!engineMin) {
+                    // User-minimized: out of scope. No ghost, no auto-restore.
+                    continue;
+                }
+            }
+
+            this.#suppressGeomUntilByKey[k] = Date.now() + SUPPRESS_MS;
+            try { wu.snapToRect(w, rect); } catch (e) {}
+        }
+
+        // Lowering pass: only for windows the engine did NOT minimize (a
+        // minimized window has no on-screen presence). Covers crossing windows
+        // that refuse minimization and the focused window, which is never
+        // minimized. Crossing-first then parked keeps the stack order right:
+        // parked windows belong BELOW the window whose rect they copy.
+        for (const k of strip.crossingKeys) {
+            if (this.#engineMinimizedKeys.has(k)) continue;
+            const w = snap.winByKey[k];
+            if (!w) continue;
+            try { w.lower(); } catch (e) {}
+        }
+        for (const k of strip.offscreenKeys) {
+            if (this.#engineMinimizedKeys.has(k)) continue;
+            const w = snap.winByKey[k];
+            if (!w) continue;
+            try { w.lower(); } catch (e) {}
+        }
+    }
+
+    // -------------------------------------------------- minimize + ghost preview
+
+    // Ghost for a crossing slot: the monitor-clipped slice of the window's
+    // target rect. The clone content is aligned to the FULL target rect so the
+    // visible slice matches where the window sits. Clipping to the monitor (not
+    // the work area) keeps an overhanging window's ghost flush with the screen
+    // edge instead of leaving an outerGap-wide wallpaper band.
+    #refreshGhostForRect(key, w, rect, clip) {
+        if (!this.#ghosts) return;
+        const slice = intersectRect(rect, clip);
+        if (!slice) { this.#ghosts.destroy(key); return; }
+        this.#ghosts.ensure(key, w, slice, rect);
+    }
+
+    #minimizeEngineWindow(key, w, rect, wa, withGhost, clip) {
+        // The minimize animation outlives SUPPRESS_MS; keep our own geometry
+        // side-effects out of the re-tile trigger for the whole animation.
+        this.#suppressGeomUntilByKey[key] = Date.now() + SUPPRESS_MS * 3;
+        // Park the window on its strip slot BEFORE snapshotting it for the
+        // ghost. A minimized window is never snapToRect'ed by the apply pass, so
+        // its live frame can be a stale size/position that differs from the
+        // layout rect; the clone would then overflow the work-area clip and
+        // slice the title-bar buttons (close). Snapping first makes the frame
+        // match the target rect so the ghost renders the decorations whole.
+        //
+        // UNLESS the slot's majority lands on ANOTHER monitor: a slot panned
+        // far off this work area (focus on the far end of a wide strip) can
+        // have most of its area on the neighbouring monitor. The planner's
+        // "the WM clamps what it can" assumption does NOT hold mid-screen —
+        // Muffin happily moves a programmatic rect across monitors — so
+        // snapping there would (a) invade the neighbour monitor and (b) make
+        // the frame-rect majority rule (#monitorOfWindow) reassign the window
+        // to the neighbour's strip, where it parks off-view and minimizes
+        // WITHOUT a ghost: the "lost window" bug (Brave -> mon0, 2026-12-15).
+        // Minimize in place instead; the ghost still marks the visible slice.
+        if (this.#slotMajorityOnAnotherMonitor(rect, wa)) {
+            if (this.#sdBool('debugRetileLog', false)) {
+                global.log(`tile-DBG minimize-in-place key=${key} (slot majority on another monitor — park skipped)`);
+            }
+        } else {
+            try { wu.snapToRect(w, rect); } catch (e) {}
+        }
+        // Capture the ghost BEFORE minimizing: the clone of the compositor
+        // actor (decorations included) is taken while the window is mapped.
+        if (withGhost) this.#refreshGhostForRect(key, w, rect, clip || wa);
+        else this.#ghosts.destroy(key);
+        this.#engineMinimizedKeys.add(key);
+        try {
+            // Meta.Window.minimize() takes no timestamp arg (Cinnamon 6.6).
+            w.minimize();
+        } catch (e) {
+            // Minimization refused after all: fall back to the old behavior.
+            this.#engineMinimizedKeys.delete(key);
+            this.#ghosts.destroy(key);
+        }
+    }
+
+    // True when `rect`'s area majority would land on a monitor other than the
+    // one holding `wa` (the strip's work area). Strict-majority threshold,
+    // mirroring #monitorOfWindow's frame-rect landing rule: below it the park
+    // move cannot reassign the window to another strip; above it the move is
+    // a cross-monitor relocation and must be refused (see
+    // #minimizeEngineWindow). A slot whose excess is off-SCREEN (no monitor
+    // there, e.g. the overflow side of the rightmost monitor) still parks —
+    // the pre-existing behavior.
+    #slotMajorityOnAnotherMonitor(rect, wa) {
+        if (!rect || !wa) return false;
+        try {
+            const n = global.display.get_n_monitors();
+            let ownIdx = -1;
+            for (let i = 0; i < n; i++) {
+                const g = global.display.get_monitor_geometry(i);
+                if (g && g.x <= wa.x && wa.x + wa.width <= g.x + g.width &&
+                    g.y <= wa.y && wa.y + wa.height <= g.y + g.height) { ownIdx = i; break; }
+            }
+            const own = ownIdx >= 0 ? global.display.get_monitor_geometry(ownIdx) : null;
+            const ownBox = own || wa;
+            const area = Math.max(1, rect.width * rect.height);
+            const ov = (g) => {
+                const ox = Math.max(0, Math.min(rect.x + rect.width, g.x + g.width) - Math.max(rect.x, g.x));
+                const oy = Math.max(0, Math.min(rect.y + rect.height, g.y + g.height) - Math.max(rect.y, g.y));
+                return ox * oy;
+            };
+            const ownArea = ov(ownBox);
+            let otherBest = 0;
+            for (let i = 0; i < n; i++) {
+                if (i === ownIdx) continue;
+                const g = global.display.get_monitor_geometry(i);
+                if (!g) continue;
+                const a = ov(g);
+                if (a > otherBest) otherBest = a;
+            }
+            return otherBest > ownArea && otherBest * 2 > area;
+        } catch (e) {
+            return false;
+        }
+    }
+
+    #restoreEngineMinimized(key, w) {
+        this.#engineMinimizedKeys.delete(key);
+        if (this.#ghosts) this.#ghosts.destroy(key);
+        if (wu.isMinimized(w)) {
+            this.#suppressGeomUntilByKey[key] = Date.now() + SUPPRESS_MS * 3;
+            try { w.unminimize(); } catch (e) {}
+        }
+    }
+
+    // v0.717: unminimize windows matching the persisted strip identities at
+    // startup (see start()). Runs before the first retile so hidden ghosts
+    // never shrink the planned strip; geometry during the unmap->map hop is
+    // suppressed so a stale park width is never learned as a live width.
+    #restoreStartupGhosts() {
+        const idents = new Set();
+        if (this.#state && this.#state.workspaces) {
+            for (const wsSt of Object.values(this.#state.workspaces)) {
+                if (!wsSt || !wsSt.sides || typeof wsSt.sides !== 'object') continue;
+                for (const sd of Object.values(wsSt.sides)) {
+                    if (!sd || !sd.monitors || typeof sd.monitors !== 'object') continue;
+                    for (const monSt of Object.values(sd.monitors)) {
+                        if (!monSt || !Array.isArray(monSt.orderIdent)) continue;
+                        for (const id of monSt.orderIdent) if (id) idents.add(id);
+                    }
+                }
+            }
+        }
+        if (!idents.size) return;
+        for (const w of wu.listAllMetaWindows() || []) {
+            if (!wu.isMinimized(w)) continue;
+            const id = this.#windowIdent(w);
+            if (!id || !idents.has(id)) continue;
+            const k = String(this.#windowKey(w));
+            this.#suppressGeomUntilByKey[k] = Date.now() + SUPPRESS_MS * 3;
+            try { w.unminimize(); } catch (e) {}
+        }
+    }
+
+    // Ghost click: hand the key back — unminimize, focus, and force a retile so
+    // the focus rule pans the strip to fully reveal the window ("transit in").
+    #onGhostActivate(key) {
+        const k = String(key);
+        let w = null;
+        try { w = this.#ghosts ? this.#ghosts.windowOf(k) : null; } catch (e) {}
+        if (this.#ghosts) this.#ghosts.destroy(k);
+        this.#engineMinimizedKeys.delete(k);
+        if (!w) return;
+        this.#suppressGeomUntilByKey[k] = Date.now() + SUPPRESS_MS * 3;
+        try { w.unminimize(); } catch (e) { return; }
+        try { w.focus(global.get_current_time ? global.get_current_time() : 0); } catch (e) {}
+        const ws = this.#wsIndex(w);
+        const mon = this.#monIndex(w);
+        if (ws !== null && mon !== null && this.#isTilingEnabled(ws) && this.#isScrolling(ws, mon)) {
+            this.#retileWorkspaceNow(ws, { forceRecompute: true });
+        }
+    }
+
+    // Engine-minimized windows that left their strip (restored elsewhere, moved,
+    // floated away): clear the flag and the ghost once they are not minimized.
+    #reconcileEngineMinimized() {
+        if (!this.#ghosts || !this.#engineMinimizedKeys.size) return;
+        const all = wu.listAllMetaWindows() || [];
+        for (const k of Array.from(this.#engineMinimizedKeys)) {
+            let w = null;
+            for (const cand of all) {
+                if (String(this.#windowKey(cand)) === k) { w = cand; break; }
+            }
+            if (!w || !wu.isMinimized(w)) {
+                this.#engineMinimizedKeys.delete(k);
+                this.#ghosts.destroy(k);
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- signals
+
+    #connect(target, name, cb) {
+        let id = 0;
+        try {
+            id = target.connect(name, cb);
+        } catch (e) {
+            // Muffin signal sets differ from Shell's; a missing signal must not
+            // break enable(), it only means that path never fires.
+            global.logError(`omarchy-scrolling-tile: no signal '${name}' on object; skipped`);
+            return 0;
+        }
+        this.#connected.push([target, id]);
+        return id;
+    }
+
+    #connectWindowSignals(w) {
+        if (!w || w.window_type !== Meta.WindowType.NORMAL) return;
+        const key = String(this.#windowKey(w));
+        this.#connect(w, 'unmanaged', () => {
+            const ws = this.#wsIndex(w);
+            const mon = this.#monIndex(w);
+            if (ws !== null && mon !== null) {
+                const st = this.#monState(ws, mon, false);
+                if (st && Array.isArray(st.order) && st.order.indexOf(key) >= 0)
+                    st.order = st.order.filter(x => x !== key);
+                if (st && st.widths && st.widths[key] !== undefined) delete st.widths[key];
+            }
+            const wf = this.#state.windowFlags[key];
+            if (wf) delete this.#state.windowFlags[key];
+            this.#engineMinimizedKeys.delete(key);
+            if (this.#ghosts) this.#ghosts.destroy(key);
+            // v0.719: Muffin clears the workspace of a window DURING destroy,
+            // so #wsIndex(w) frequently reads null here (observed: ws=null,
+            // mon=1) and the close retile was never scheduled — the strip
+            // stayed frozen with a hole where the closed window was. Fall
+            // back to scheduling every workspace: a close is rare, and the
+            // retile of an untouched workspace exits right away (its plan
+            // matches the remembered layout and changes nothing).
+            if (ws !== null) this.#scheduleRetile(ws, 'window-unmanaged');
+            else {
+                const wm = global.workspace_manager;
+                const nWs = (wm && wm.get_n_workspaces) ? wm.get_n_workspaces() : 1;
+                for (let i = 0; i < nWs; i++) this.#scheduleRetile(i, 'window-unmanaged');
+            }
+        });
+        // Monitor re-assignment without a grab (e.g. Muffin catching up after
+        // done_move, or a keyboard move across monitors): reflow both strips.
+        this.#connect(w, 'notify::monitor', () => {
+            const now = Date.now();
+            if ((this.#suppressGeomUntilByKey[key] || 0) > now) return;
+            const ws = this.#wsIndex(w);
+            const mon = this.#monIndex(w);
+            if (ws === null || mon === null) return;
+            this.#scheduleRetile(ws, 'monitor-changed');
+        });
+        this.#connect(w, 'size-changed', () => {
+            const now = Date.now();
+            if ((this.#suppressGeomUntilByKey[key] || 0) > now) return;
+            if (this.#movingWindowKeys.has(key)) return;
+            // A live RESIZE grab on a scrolling strip still re-tiles: the grab
+            // owns the anchor window (skipped in the apply), the neighbours
+            // follow it — that is the push.
+            const ws = this.#wsIndex(w);
+            const mon = this.#monIndex(w);
+            if (ws === null || mon === null) return;
+            if (this.#resizingWindowKeys.has(key) && !this.#isScrolling(ws, mon)) return;
+            if (!this.#isTilingEnabled(ws)) return;
+            this.#scheduleRetile(ws, 'size-changed');
+        });
+    }
+
+    // ---------------------------------------------------------------- order + widths
+
+    #recordWidthOverride(ws, mon, key, w) {
+        const st = this.#monState(ws, mon, true);
+        if (!st) return;
+        try {
+            const fr = w.get_frame_rect();
+            if (!fr) return;
+            const k = String(key);
+            const val = Math.max(1, Math.floor(fr.width));
+            if (st.widths[k] !== val) { st.widths[k] = val; this.#save('scroll-width-override'); }
+        } catch (e) {}
+    }
+
+    // Drop-insert: the point the grab released at decides the slot. The grabbed
+    // key takes the position of the window it landed on in the order.
+    #dropInsertOrder(ws, mon, key, w) {
+        const snap = this.#stripSnapshot(ws, mon);
+        if (!snap) return;
+        const st = this.#monState(ws, mon, true);
+        if (!st) return;
+        let order = Array.isArray(st.order) ? st.order.slice() : snap.stripKeys.slice();
+        if (order.indexOf(key) < 0) order.push(key);
+        const fr = w.get_frame_rect();
+        if (fr) {
+            const cx = fr.x + fr.width / 2;
+            const cy = fr.y + fr.height / 2;
+            // Drop targets must be trustworthy. Engine-minimized windows keep a
+            // STALE frame rect (wherever they were when minimized), parked
+            // windows copy their edge neighbour's rect wholesale (duplicate,
+            // off-view targets), and user-minimized windows are not in the
+            // snapshot at all. Dropping "onto" any of those re-ordered the
+            // strip to a slot the user never aimed at.
+            const wa = snap.workArea;
+            const parkedSet = new Set((((this.#lastLayout[String(ws)] || Object.create(null))[String(mon)]) || {}).offscreenKeys || []);
+            for (let i = 0; i < order.length; i++) {
+                const k = order[i];
+                if (k === key) continue;
+                if (this.#engineMinimizedKeys.has(k)) continue;
+                if (parkedSet.has(k)) continue;
+                const r = snap.realizedByKey[k];
+                if (!r || !Number.isFinite(r.x) || !Number.isFinite(r.y)) continue;
+                // Off-view rects are not drop targets: nothing visible to aim at.
+                if (r.x + r.width <= wa.x || r.x >= wa.x + wa.width) continue;
+                if (cx >= r.x && cx <= r.x + r.width && cy >= r.y && cy <= r.y + r.height) {
+                    order.splice(order.indexOf(key), 1);
+                    order.splice(i, 0, key);
+                    break;
+                }
+            }
+        }
+        if (String(st.order) !== String(order)) {
+            try {
+                global.log(`tile-ORDER drop-insert ws=${ws} mon=${mon} key=${key}: ` +
+                    `${JSON.stringify(st.order)} -> ${JSON.stringify(order)}`);
+            } catch (e) {}
+            st.order = order;
+            this.#save('scroll-order-changed');
+        }
+    }
+
+    // ---------------------------------------------------------------- actions
+
+    // Shared neighbour resolution for focus-neighbor and
+    // focus-neighbor-pointer: the strip slot next to the focused window,
+    // plus its Meta window (null when there is no neighbour in `dir`).
+    #neighborTarget(ws, mon, dir) {
+        const snap = this.#stripSnapshot(ws, mon);
+        if (!snap || snap.focusIndex === null) return null;
+        const step = (dir === 'left' || dir === 'prev') ? -1 : 1;
+        const idx = snap.focusIndex + step;
+        if (idx < 0 || idx >= snap.stripKeys.length) return null;
+        const key = snap.stripKeys[idx];
+        const w = this.#windowByKey(ws, key);
+        if (!w) return null;
+        return { key, w };
+    }
+
+    #focusNeighbor(ws, mon, dir) {
+        const t = this.#neighborTarget(ws, mon, dir);
+        if (!t) return false;
+        // An engine-minimized neighbor comes back through unminimize +
+        // focus + a FORCE retile (pan the strip onto the now-live window):
+        // without the forced pan the restored window is still fully off-screen
+        // at its park rect, focus drops to hover/desktop, and the next retile
+        // re-ghosts it (observed: repeated Super+Left stalled after one step,
+        // focus landing on the Cinnamon stage).
+        if (this.#engineMinimizedKeys.has(t.key)) {
+            this.#restoreEngineMinimized(t.key, t.w);
+            // Same async-unminimize caveat as #focusNeighborPointer: the
+            // focus call must wait for Muffin to finish unminimizing or it
+            // lands on a still-minimized window and focus dies. The
+            // re-asserts cover the same focus-drop-to-stage race (see
+            // #focusNeighborPointer).
+            const w = t.w;
+            Mainloop.timeout_add(150, () => {
+                try { w.focus(global.get_current_time ? global.get_current_time() : Date.now()); } catch (e) {}
+                this.#retileWorkspaceNow(ws, { forceRecompute: true });
+                return false;
+            });
+            const reassert = (delay) => Mainloop.timeout_add(delay, () => {
+                try {
+                    if (!this.#focusWindow() && w && !wu.isMinimized(w)) {
+                        w.focus(global.get_current_time ? global.get_current_time() : Date.now());
+                    }
+                } catch (e) {}
+                return false;
+            });
+            reassert(600);
+            reassert(1200);
+            return true;
+        }
+        try { t.w.focus(global.get_current_time ? global.get_current_time() : Date.now()); } catch (e) { return false; }
+        return true;
+    }
+
+    // "Transition into" the neighbour (plain Super+Left/Right): activate —
+    // raise+focus, the click-equivalent — and, once the focus retile has
+    // settled, warp the pointer onto the window's visible slice. Under
+    // focus-follows-mouse a bare w.focus() is fragile: the first pointer move
+    // snaps focus back to the window under the cursor. Warping makes the
+    // transition real and re-fires the extension's hover/enter paths as if the
+    // user had moved there. No synthetic button event — a click could hit
+    // controls inside the app; pointer+activate is the side-effect-free
+    // equivalent.
+    #focusNeighborPointer(ws, mon, dir) {
+        const t = this.#neighborTarget(ws, mon, dir);
+        if (!t) return false;
+        // Ghosted target: unminimize, then ACTIVATE — a bare w.focus() after
+        // unminimize does not stick under focus-follows-mouse (which is why
+        // the ghost-click routine, designed for a real click ON the window's
+        // band, fails from the keyboard) — and force a retile so the strip
+        // pans the now-live, focused window on-screen. Without the forced pan
+        // the restored window sits fully off-screen at its park rect, focus
+        // drops to hover/desktop and the next retile re-ghosts it.
+        if (this.#engineMinimizedKeys.has(t.key)) {
+            this.#restoreEngineMinimized(t.key, t.w);
+            // Muffin processes unminimize asynchronously: activating the
+            // window in the SAME JS turn lands on a still-minimized window,
+            // clears focus (get_focus_window -> null, the Cinnamon stage
+            // under getwindowfocus) and the transition stalls. A short delay
+            // first — verified against plain X map+activate timing, which
+            // only stops sticking with no gap at all.
+            const w = t.w;
+            Mainloop.timeout_add(150, () => {
+                try {
+                    const now = global.get_current_time ? global.get_current_time() : 0;
+                    if (typeof w.activate === 'function') w.activate(now);
+                    else w.focus(now);
+                } catch (e) {}
+                this.#retileWorkspaceNow(ws, { forceRecompute: true });
+                return false;
+            });
+            // The forced retile re-ghosts (minimizes) off-view strip windows,
+            // and Muffin can drop focus to the stage while processing the
+            // unminimize + those minimizes together (observed: focus was the
+            // restored window at +150ms, gone at +400ms, with mouse-mode
+            // focus picking up whatever the pointer lands on next — repeated
+            // Super+Left/Right stalled one step later each time). Re-assert
+            // while focus is null and the target is still live: a real user
+            // focus (any window focused) is never overridden.
+            const reassert = (delay) => Mainloop.timeout_add(delay, () => {
+                try {
+                    if (!this.#focusWindow() && w && !wu.isMinimized(w)) {
+                        const now = global.get_current_time ? global.get_current_time() : 0;
+                        if (typeof w.activate === 'function') w.activate(now);
+                        else w.focus(now);
+                    }
+                } catch (e) {}
+                return false;
+            });
+            reassert(600);
+            reassert(1200);
+        } else {
+            try {
+                const now = global.get_current_time ? global.get_current_time() : 0;
+                if (typeof t.w.activate === 'function') t.w.activate(now);
+                else t.w.focus(now);
+            } catch (e) { return false; }
+        }
+
+        const key = String(t.key);
+        Mainloop.timeout_add(PTR_TRANSITION_DELAY_MS, () => {
+            try {
+                // Transition only while this window is still focused — the
+                // user may have grabbed the mouse or focused something else.
+                const fw = this.#focusWindow();
+                if (!fw || String(this.#windowKey(fw)) !== key) return false;
+                const r = fw.get_frame_rect();
+                const g = global.display.get_monitor_geometry(mon);
+                if (!r || !g) return false;
+                // Center of the VISIBLE slice: a peeking/parked window stays
+                // hoverable instead of pulling the pointer off-screen.
+                const x1 = Math.max(r.x, g.x);
+                const y1 = Math.max(r.y, g.y);
+                const x2 = Math.min(r.x + r.width, g.x + g.width);
+                const y2 = Math.min(r.y + r.height, g.y + g.height);
+                if (x2 <= x1 || y2 <= y1) return false;
+                // Warp via the Clutter seat — the pointerTracker idiom.
+                // (global.sync_pointer() takes no position; it only re-syncs
+                // Cinnamon's cached pointer state, so call it bare afterwards.)
+                const seat = Clutter.get_default_backend().get_default_seat();
+                if (seat && typeof seat.warp_pointer === 'function') {
+                    seat.warp_pointer(Math.floor((x1 + x2) / 2), Math.floor((y1 + y2) / 2));
+                    try { if (typeof global.sync_pointer === 'function') global.sync_pointer(); } catch (e2) {}
+                }
+            } catch (e) {}
+            return false;
+        });
+        return true;
+    }
+
+    #swapNeighbor(ws, mon, dir) {
+        const snap = this.#stripSnapshot(ws, mon);
+        if (!snap || snap.focusIndex === null) return false;
+        const step = (dir === 'left' || dir === 'prev') ? -1 : 1;
+        const idx = snap.focusIndex + step;
+        if (idx < 0 || idx >= snap.stripKeys.length) return false;
+        const st = this.#monState(ws, mon, true);
+        if (!st) return false;
+        const order = Array.isArray(st.order) && st.order.length ? st.order.slice() : snap.stripKeys.slice();
+        const a = order.indexOf(snap.stripKeys[snap.focusIndex]);
+        const b = order.indexOf(snap.stripKeys[idx]);
+        if (a < 0 || b < 0) return false;
+        const tmp = order[a]; order[a] = order[b]; order[b] = tmp;
+        try {
+            global.log(`tile-ORDER swap ws=${ws} mon=${mon} focus=${snap.stripKeys[snap.focusIndex]} ` +
+                `dir=${dir}: ${JSON.stringify(order)}`);
+        } catch (e) {}
+        st.order = order;
+        this.#save('scroll-order-changed');
+        this.#retileWorkspaceNow(ws, { forceRecompute: true });
+        return true;
+    }
+
+    // Keyboard resize in strip mode = width override, no re-pan (the reveal
+    // promise generalized): fill as it is, change only widths.
+    #resizeStep(ws, mon, sign) {
+        const snap = this.#stripSnapshot(ws, mon);
+        if (!snap || snap.focusIndex === null) return false;
+        const key = snap.stripKeys[snap.focusIndex];
+        const st = this.#monState(ws, mon, true);
+        if (!st) return false;
+        const step = Math.max(1, Math.floor(this.#sdNum('resizeStepPx', 8)));
+        const minW = this.#getMinTileSizePx();
+        const r = snap.realizedByKey[key];
+        if (!r) return false;
+        let cur = (st.widths[key] && Number(st.widths[key])) || r.width;
+        const next = Math.max(minW, Math.floor(cur + sign * step));
+        if (next === st.widths[key]) return false;
+        st.widths[key] = next;
+        this.#save('scroll-width-override');
+        this.#retileWorkspaceNow(ws, { forceRecompute: true, holdAnchor: true });
+        return true;
+    }
+
+    #openTerminal() {
+        const cmd = this.#sdStr('terminalCommand', 'gnome-terminal');
+        if (!cmd) return false;
+        try {
+            GLib.spawn_command_line_async(cmd);
+            return true;
+        } catch (e) {
+            this.#notify(`open-terminal failed: ${e}`);
+            return false;
+        }
+    }
+
+    #toggleTiling(ws, persist) {
+        const st = this.#wsState(ws, true);
+        if (!st) return false;
+        st.enabled = !this.#isTilingEnabled(ws);
+        if (persist) this.#save('tiling-toggle');
+        this.#scheduleRetile(ws, 'tiling-toggle');
+        return true;
+    }
+
+    #toggleGaps(ws, persist) {
+        if (!this.#isTilingEnabled(ws)) return false;
+        const st = this.#wsState(ws, true);
+        if (!st) return false;
+        st.gapsDisabled = !st.gapsDisabled;
+        if (persist) this.#save('gaps-toggle');
+        this.#scheduleRetile(ws, 'gaps-toggle');
+        return true;
+    }
+
+    #toggleScrolling(ws, mon, persist) {
+        const st = this.#monState(ws, mon, true);
+        if (!st) return false;
+        st.scrolling = !this.#isScrolling(ws, mon);
+        if (persist) this.#save('scrolling-toggle');
+        this.#scheduleRetile(ws, 'scrolling-toggle');
+        return true;
+    }
+
+    #toggleFloatFocused() {
+        const w = this.#focusWindow();
+        if (!w) return false;
+        const key = String(this.#windowKey(w));
+        const wf = this.#state.windowFlags[key] || {};
+        wf.floating = !wf.floating;
+        this.#state.windowFlags[key] = wf;
+        this.#save('float-toggle');
+        const ws = this.#wsIndex(w);
+        if (ws !== null) this.#scheduleRetile(ws, 'float-toggle');
+        return true;
+    }
+
+    #defloatAllWindows() {
+        this.#state.windowFlags = Object.create(null);
+        this.#save('defloat-all');
+        this.#scheduleRetile(this.#activeWsIndex(), 'defloat-all');
+        return true;
+    }
+
+    #resetLayout(ws) {
+        const nMon = global.display.get_n_monitors();
+        const st = this.#wsState(ws, true);
+        if (st && st.sides && st.sides['0'] && st.sides['0'].monitors) {
+            for (const mk in st.sides['0'].monitors) {
+                const mon = st.sides['0'].monitors[mk];
+                if (!mon) continue;
+                mon.order = null;
+                mon.orderIdent = null;
+                mon.widths = Object.create(null);
+            }
+        }
+        delete this.#lastLayout[String(ws)];
+        delete this.#scrollOffsets[String(ws)];
+        this.#save('workspace-reset');
+        this.#retileWorkspaceNow(ws, { forceRecompute: true });
+        return true;
+    }
+
+    #revealEdge(ws, mon) {
+        ws = (ws === null || ws === undefined) ? this.#activeWsIndex() : Number(ws);
+        const snap = this.#stripSnapshot(ws, mon);
+        if (!snap) { this.#notify('Reveal edge: no strip windows on this monitor'); return false; }
+
+        const maxPx = Math.max(1, Math.floor(this.#sdNum('revealEdgeMaxShrinkPx', 90)));
+        const sides = this.#overflowSides(mon);
+        const plan = computeRevealEdgeShrink({
+            winKeys: snap.stripKeys,
+            workArea: snap.workArea,
+            columns: this.#getScrollingColumns(),
+            innerGap: snap.innerGap,
+            minWidth: this.#getMinTileSizePx(),
+            widthOverrides: snap.widthOverrides,
+            realizedByKey: snap.realizedByKey,
+            offset: snap.prevOffset,
+            maxShrinkPx: maxPx,
+            parkLeft: sides.parkLeft,
+            parkRight: sides.parkRight,
+        });
+
+        if (!plan.qualifies) {
+            this.#notify(`Reveal edge: ${plan.reason || 'no qualifying shrink'}`);
+            return false;
+        }
+
+        const st = this.#monState(ws, mon, true);
+        if (!st) return false;
+        for (const y of plan.yields) st.widths[y.key] = y.to;
+        this.#save('reveal-edge');
+        this.#perfStats.revealApplies++;
+        // The reveal must hold the pan so the band region it opens stays at
+        // the edge; only the widths change.
+        this.#retileWorkspaceNow(ws, { forceRecompute: true, holdAnchor: true });
+        return true;
+    }
+
+    // ---------------------------------------------------------------- diagnostics
+
+    #workspaceStatusSummary(ws) {
+        const st = this.#wsState(ws, false);
+        const nMon = global.display.get_n_monitors();
+        const scrollingMonitors = [];
+        for (let m = 0; m < nMon; m++) if (this.#isScrolling(ws, m)) scrollingMonitors.push(m + 1);
+        return {
+            workspace: ws + 1,
+            tilingEnabled: !!this.#isTilingEnabled(ws),
+            gapsEnabled: !this.#isGapsDisabled(ws),
+            opacityEnabled: true,
+            scrollingEnabled: scrollingMonitors.length > 0,
+            scrollingMonitors,
+            activeSide: 1,
+            knownSides: [1],
+        };
+    }
+
+    #buildStatusSnapshot() {
+        const ws = this.#activeWsIndex();
+        const byWs = Object.create(null);
+        for (const k in (this.#state.workspaces || Object.create(null))) {
+            const n = parseInt(k, 10);
+            if (Number.isFinite(n) && n >= 0) byWs[String(n + 1)] = this.#workspaceStatusSummary(n);
+        }
+        return {
+            schema: 'hyprmon.external.status.v1',
+            ts: Date.now(),
+            activeWorkspace: ws + 1,
+            outerGapPx: Math.max(0, Math.floor(this.#sdNum('outerGap', 18))),
+            ghosts: this.#ghosts ? this.#ghosts.count : 0,
+            engineMinimized: Array.from(this.#engineMinimizedKeys),
+            active: this.#workspaceStatusSummary(ws),
+            workspaces: byWs,
+        };
+    }
+
+    #dumpGeometryDebug() {
+        const ws = this.#activeWsIndex();
+        const nMon = global.display.get_n_monitors();
+        for (let m = 0; m < nMon; m++) {
+            const wins = wu.listTilingCandidates(ws, m) || [];
+            for (const w of wins) {
+                const r = w.get_frame_rect();
+                global.log(`tile-GEOM-DUMP mon=${m} key=${this.#windowKey(w)} "${(w.get_title && w.get_title()) || ''}" frame=(${r.x},${r.y} ${r.width}x${r.height})`);
+            }
+        }
+    }
+
+    #dumpStats() {
+        const ps = this.#perfStats;
+        global.log(`tile-PERF retiles=${ps.retiles} (focus=${ps.focusRetiles}) scheduled=${ps.retileScheduled} ` +
+            `gate=${ps.gateBlesses} declineOverlap=${ps.gateOverlapDeclines} forced=${ps.gateForced} ` +
+            `snap=${ps.snapBranch} grabSkip=${ps.grabSkips} push=${ps.pushRetiles} reveal=${ps.revealApplies}`);
+        const wuStats = wu.getPerfStats();
+        global.log(`tile-PERF snapToRect calls=${wuStats.skippedSame + wuStats.moves}: ` +
+            `skipped=${wuStats.skippedSame} moved=${wuStats.moves}`);
+    }
+
+    #perfReset() {
+        for (const k in this.#perfStats) this.#perfStats[k] = 0;
+        wu.resetPerfStats();
+    }
+
+    #markStatusDirty() {
+        if (this.#hooks) this.#hooks.requestStatusRefresh('retile');
+    }
+
+    #notify(msg) {
+        try { Main.notify('omarchy-scrolling-tile', msg); } catch (e) {}
+    }
+}
+
+module.exports = { Engine };
+/* engine.js END */
