@@ -36,6 +36,18 @@ this folder as `~/.local/share/cinnamon/extensions/omarchy-scrolling-tile@shiron
 and enable it in Expansion Settings. CLI companion: `./tile-hookctl.sh status`
 / `send <action> key=value`.
 
+## Settings
+
+The Configure dialog (Cinnamon → Preferences → Extensions → Configure):
+
+![omarchy-scrolling-tile settings](OST_extension_settings.png)
+
+Shown with the shipped defaults: scrolling on for new monitors, 2 visible
+columns, 90 px reveal-edge shrink limit, 72 px activation sliver, 18 px
+outer/inner gaps, 8 px keyboard resize step, 120 px minimum tile. Per-monitor
+scrolling and per-workspace tiling toggles persist independently in
+`tiling-state.json`.
+
 ## Translations
 
 The settings GUI is translated through Cinnamon's per-extension gettext
