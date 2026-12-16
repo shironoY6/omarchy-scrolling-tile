@@ -8,21 +8,21 @@ The Niri/hypr like scrolling-strip tiling engine on X11/cinnamon (based off hypr
 
 You love Omarchy's scrolling mode (Super+L) but you still manage some Linux
 Mint systems? This Mint extension will bring just that (no dwindle support in
-this fork). Use Super + Left/Right to switch the active window. Shift + Super
-+ Left/Right to swap the window positions. Click into the ghost sliver to
-switch into the window partially outside.
+this fork). Use Super + Left/Right to switch the active window, and
+Shift + Super + Left/Right to swap the window positions. Click into the
+ghost sliver to switch into the window partially outside.
 
-Window rules:
+## Window rules
 
-Focus rule (spec): if the whole window area is visible, no movement. If the
-activated window lacks its whole area, it snaps to the work-area edge it came
-from and the other windows are placed in strip order around it.
-Reveal rule (spec): fill as it is, then shrink only (within the limit), never
-grow — one press per call.
-Push-on-resize: the window under a live resize grab keeps the position the grab
-left it at; the neighbours are placed end-to-end around it, so its new width
-pushes them away (earlier windows left, later windows right). A live MOVE grab
-skips the retile; the drop settles order (insert) and the layout.
+- Focus rule (spec): if the whole window area is visible, no movement. If the
+  activated window lacks its whole area, it snaps to the work-area edge it came
+  from and the other windows are placed in strip order around it.
+- Reveal rule (spec): fill as it is, then shrink only (within the limit), never
+  grow — one press per call.
+- Push-on-resize: the window under a live resize grab keeps the position the
+  grab left it at; the neighbours are placed end-to-end around it, so its new
+  width pushes them away (earlier windows left, later windows right). A live
+  MOVE grab skips the retile; the drop settles order (insert) and the layout.
 
 Hotkeys are optional (`enableHotkeys`, default on, macOS-style Super keys):
 hotkeys.js dispatches presses straight into the same
