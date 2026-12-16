@@ -1,7 +1,7 @@
 /* hotkeys.js */
-// Optional hotkey front-end for the strip (macOS-style: Super is the Cmd key).
+// Optional hotkey front-end for the strip (macOS-style).
 //
-// Registers the strip hotkeys (Super is the Cmd key) and dispatches each press
+// Registers the strip hotkeys and dispatches each press
 // STRAIGHT into the engine's command dispatcher — the same action table the
 // file-IPC hooks use (focus-neighbor, resize-step, toggle-gaps, ...), so a
 // keypress takes one code path whether it came from a hotkey, tile-hookctl.sh,
