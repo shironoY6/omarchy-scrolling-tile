@@ -1565,9 +1565,11 @@ class Engine {
         if (!this.#isTilingEnabled(ws)) return;
 
         // Resolve the clicked monitor: exact origin match first (the helper
-        // sends each monitor's x), then containment as a fallback.
+        // sends each monitor's x), then containment as a fallback. The hint
+        // arrives null when the command omits it — Number(null) === 0 must
+        // NOT become a real monitor index (same trap as #parseWorkspaceIndex).
         let monIndex = null;
-        const hint = Number(monitorHint);
+        const hint = (monitorHint === null || monitorHint === undefined) ? NaN : Number(monitorHint);
         if (Number.isFinite(hint) && hint >= 0) {
             monIndex = Math.floor(hint);
         } else if (Number.isFinite(Number(monitorX))) {
