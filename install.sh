@@ -17,6 +17,9 @@ set -euo pipefail
 # Notes:
 # - After installing, restart Cinnamon (X11): `cinnamon --replace`
 # - enableHotkeys can be flipped later in System Settings -> Extensions.
+# - If the mac-keys companion is installed AND enabled, the installer offers
+#   to seed enableHotkeys=false: Cinnamon gives one owner per hotkey combo
+#   and drops duplicates silently, so mac-keys needs the engine keyless.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
@@ -32,7 +35,7 @@ for arg in "$@"; do
     --no-hotkeys|--keyless) NO_HOTKEYS="1" ;;
     --remove|--uninstall) REMOVE="1" ;;
     -h|--help)
-      sed -n '1,25p' "$0"
+      sed -n '1,22p' "$0"
       exit 0
       ;;
     *)
@@ -191,8 +194,8 @@ else
   echo "Files copied."
 fi
 
-# ---- optional: seed keyless mode ----
-if [[ "$NO_HOTKEYS" == "1" ]]; then
+# ---- seed keyless mode (shared by --no-hotkeys and the companion guard) ----
+seed_keyless() {
   mkdir -p "$SPICE_DIR"
   python3 - "$SPICE_FILE" <<'PY'
 import json, os, sys
@@ -215,6 +218,51 @@ with open(path, 'w', encoding='utf-8') as f:
     json.dump(data, f, indent=4)
 print(f"seeded enableHotkeys=false in {path}")
 PY
+}
+
+if [[ "$NO_HOTKEYS" == "1" ]]; then
+  seed_keyless
+fi
+
+# ---- companion guard: mac-keys owns the strip hotkeys ----
+# mac-keys@shirono registers the same default combos as the engine's built-in
+# hotkeys (focus/swap inverted, toggles identical). Cinnamon gives one owner
+# per combo and drops the losers silently, so if mac-keys is installed AND
+# enabled, the engine should stay keyless.
+MAC_KEYS_UUID="mac-keys@shirono"
+companion_active() {
+  [[ -e "$DEST_BASE/$MAC_KEYS_UUID" || -L "$DEST_BASE/$MAC_KEYS_UUID" ]] || return 1
+  python3 - "$MAC_KEYS_UUID" <<'PY'
+import ast, subprocess, sys
+uuid = sys.argv[1]
+out = subprocess.run(['gsettings', 'get', 'org.cinnamon', 'enabled-extensions'],
+                     capture_output=True, text=True).stdout.strip()
+try:
+    lst = ast.literal_eval(out)
+    sys.exit(0 if uuid in (lst if isinstance(lst, list) else []) else 1)
+except Exception:
+    sys.exit(1)
+PY
+}
+
+if [[ "$NO_HOTKEYS" != "1" ]] && companion_active; then
+  if [[ -t 0 ]]; then
+    echo "Companion guard: mac-keys ($MAC_KEYS_UUID) is installed and enabled."
+    echo "  Its hotkeys collide with the engine's built-in ones (one owner per"
+    echo "  combo in Cinnamon — the losers are dropped silently)."
+    read -r -p "  Keep the engine's built-in hotkeys OFF? (recommended) [Y/n] " ans
+    ans="${ans:-Y}"
+    if [[ "$ans" =~ ^[Yy]$ ]]; then
+      seed_keyless
+    else
+      echo "  Kept engine hotkeys ON — expect collisions with mac-keys."
+    fi
+  else
+    echo "Companion guard: mac-keys ($MAC_KEYS_UUID) is installed and enabled;"
+    echo "  its hotkeys collide with the engine's built-in ones. Non-interactive"
+    echo "  run — left untouched. Re-run with --no-hotkeys, or uncheck"
+    echo "  enableHotkeys in the engine's Configure dialog."
+  fi
 fi
 
 gsettings_add_uuid
