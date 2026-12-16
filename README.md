@@ -4,7 +4,15 @@
 out-of-view window hangs off the left edge as an activation sliver, and
 the other monitor is left alone](OST_demo.png)
 
-The scrolling-strip tiling engine — the tiling half of the hyprmon split.
+The Niri/hypr like scrolling-strip tiling engine on X11/cinnamon (based off hyprmon by og-yona).
+
+You love Omarchy's scrolling mode (Super+L) but you still manage some Linux
+Mint systems? This Mint extension will bring just that (no dwindle support in
+this fork). Use Super + Left/Right to switch the active window. Shift + Super
++ Left/Right to swap the window positions. Click into the ghost sliver to
+switch into the window partially outside.
+
+Window rules:
 
 Focus rule (spec): if the whole window area is visible, no movement. If the
 activated window lacks its whole area, it snaps to the work-area edge it came
@@ -23,6 +31,12 @@ keypresses. Off = keyless engine. The file IPC stays for external tools:
 `~/.config/omarchy-scrolling-tile@shirono/hooks/` (command.json consumed once
 per 100 ms poll, stale-guarded at 10 s, status.json rewritten on dirty).
 No BSP, no sideviews, no opacity, no borders.
+
+Prefer plain Super+Left/Right for Cinnamon's own window snapping? The
+companion [mac-keys](https://github.com/shironoY6/mac-keys) extension
+registers the strip actions (focus, swap, grow/shrink, toggles) on modifier
+variants instead. Its installer offers to switch this engine keyless —
+Cinnamon gives one owner per hotkey combo and drops duplicates silently.
 
 Actions accepted in command.json: focus-neighbor, swap-neighbor, resize-step,
 toggle-scrolling, reveal-edge, open-terminal, toggle-tiling, toggle-gaps,
