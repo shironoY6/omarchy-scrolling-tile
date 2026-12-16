@@ -1,5 +1,9 @@
 # omarchy-scrolling-tile
 
+![Scrolling strip in action: the focused window fills its area, the
+out-of-view window hangs off the left edge as an activation sliver, and
+the other monitor is left alone](OST_demo.png)
+
 The scrolling-strip tiling engine — the tiling half of the hyprmon split.
 
 Focus rule (spec): if the whole window area is visible, no movement. If the
