@@ -45,16 +45,30 @@ toggle-scrolling, reveal-edge, open-terminal, toggle-tiling, toggle-gaps,
 retile (arg=force), reset-layout, toggle-float, defloat-all, show-status,
 notify, dump-geometry, dump-stats, perf-reset, perf-ab.
 
+Screen-edge click focus is an optional C helper in this repo
+(`hyprmon-edge.c`): invisible strips at every monitor edge; a click steps
+the strip toward the edge (same monitor) or activates the managed window
+closest to the clicked edge (another monitor). Strips map only while the
+edge-state gate is fresh and tiling is on — otherwise clicks pass through
+to the windows underneath. The helper also adds pointer friction at
+vertical monitor boundaries (`--fric-px`; the installer uses 24, 0
+disables). `./install.sh` builds it into `~/.local/bin` and registers its
+autostart entry pointing at this engine's hooks dir; `--no-edge` skips
+it, and missing gcc/X11 headers only downgrade the install — the engine
+itself never needs the helper.
+
 Pure model modules are reused verbatim from hyprmon (scrolling-layout.js,
 window-utils.js, tiling-state-io.js, window-grabs.js, forced-float-rules.js);
 `scroll-overflow.test.js` runs them (the one side-state test is dropped: the
 engine keeps that state inline in engine.js).
 
 Install: `./install.sh` (copy by default, `--symlink` for dev mode,
-`--no-hotkeys` seeds enableHotkeys off, `--remove` uninstalls), or symlink
-this folder as `~/.local/share/cinnamon/extensions/omarchy-scrolling-tile@shirono`
-and enable it in Expansion Settings. CLI companion: `./tile-hookctl.sh status`
-/ `send <action> key=value`.
+`--no-hotkeys` seeds enableHotkeys off, `--no-edge` skips the edge-click
+helper, `--remove` uninstalls), or symlink this folder as
+`~/.local/share/cinnamon/extensions/omarchy-scrolling-tile@shirono` and
+enable it in Expansion Settings. The installer also builds the optional
+hyprmon-edge helper when gcc + X11 headers are present. CLI companion:
+`./tile-hookctl.sh status` / `send <action> key=value`.
 
 ## Settings
 
@@ -88,4 +102,5 @@ GPL-3.0 — see [LICENSE](LICENSE). Based on
 engine, the hotkey front-end and everything else here are derivative works,
 modified and extended by shirono, 2026: focus rule, push-on-resize,
 reveal-edge shrink, minimize + static ghost previews, hover-focus
-integration, and the optional hotkey front-end.
+integration, the optional hotkey front-end, and the screen-edge click
+helper (hyprmon-edge, adapted from hyprmon's).

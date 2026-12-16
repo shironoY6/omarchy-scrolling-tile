@@ -11,6 +11,7 @@ set -euo pipefail
 #   ./install.sh --copy           # same as default
 #   ./install.sh --symlink        # dev mode: symlink repo into extensions dir
 #   ./install.sh --no-hotkeys     # seed enableHotkeys=false (keyless engine)
+#   ./install.sh --no-edge        # skip the hyprmon-edge C helper (edge-click strips)
 #   ./install.sh --remove         # uninstall: remove folder + gsettings entry
 #   ./install.sh --help
 #
@@ -20,12 +21,15 @@ set -euo pipefail
 # - If the mac-keys companion is installed AND enabled, the installer offers
 #   to seed enableHotkeys=false: Cinnamon gives one owner per hotkey combo
 #   and drops duplicates silently, so mac-keys needs the engine keyless.
+# - The edge-click helper (hyprmon-edge.c) is built into ~/.local/bin and its
+#   autostart entry installed, unless --no-edge or missing gcc/X11 headers.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
 MODE="copy"
 NO_HOTKEYS="0"
+NO_EDGE="0"
 REMOVE="0"
 
 for arg in "$@"; do
@@ -33,9 +37,10 @@ for arg in "$@"; do
     --copy) MODE="copy" ;;
     --symlink|--link|--dev) MODE="symlink" ;;
     --no-hotkeys|--keyless) NO_HOTKEYS="1" ;;
+    --no-edge) NO_EDGE="1" ;;
     --remove|--uninstall) REMOVE="1" ;;
     -h|--help)
-      sed -n '1,22p' "$0"
+      sed -n '1,25p' "$0"
       exit 0
       ;;
     *)
@@ -154,6 +159,70 @@ remove_translations() {
   fi
 }
 
+# ---- edge-click helper (optional C component) ----
+# hyprmon-edge: screen-edge click strips + monitor-boundary pointer friction.
+# Built into ~/.local/bin; its autostart entry points it at this engine's
+# hooks dir. The engine's JS half (focus-edge action + edge-state gate) is
+# always installed — without the helper the strips simply don't exist and
+# clicks at the screen edges behave normally. Skipped on --no-edge or when
+# gcc / the X11+Xrandr headers are missing.
+install_edge_helper() {
+  if [[ "$NO_EDGE" == "1" ]]; then
+    echo "NOTE: --no-edge: skipping the hyprmon-edge helper."
+    return 0
+  fi
+  if [[ ! -f "$SCRIPT_DIR/hyprmon-edge.c" ]]; then
+    echo "NOTE: hyprmon-edge.c not found; skipping the helper."
+    return 0
+  fi
+  if ! command -v gcc >/dev/null 2>&1; then
+    echo "NOTE: gcc not found; skipping the hyprmon-edge helper (no edge-click strips)."
+    return 0
+  fi
+  # Header probe before the real build (same graceful pattern as msgfmt).
+  local probe
+  probe="$(mktemp)"
+  if ! printf '#include <X11/Xlib.h>\n#include <X11/extensions/Xrandr.h>\nint main(void){return 0;}\n' \
+       | gcc -x c - -lX11 -lXrandr -o "$probe" 2>/dev/null; then
+    rm -f "$probe"
+    echo "NOTE: X11/Xrandr headers not found; skipping the hyprmon-edge helper."
+    echo "      Install 'libx11-dev' + 'libxrandr-dev' (Debian/Ubuntu)"
+    echo "      or 'libX11-devel' + 'libXrandr-devel' (Fedora), then re-run."
+    return 0
+  fi
+  rm -f "$probe"
+
+  local BIN_DIR="$HOME/.local/bin"
+  mkdir -p "$BIN_DIR"
+  # Build to a temp name + atomic rename: a running hyprmon-edge holds the
+  # old binary open, and renaming over a running executable fails (ETXTBSY).
+  if ! gcc -O2 -Wall -o "$BIN_DIR/.hyprmon-edge.new" "$SCRIPT_DIR/hyprmon-edge.c" -lX11 -lXrandr; then
+    rm -f "$BIN_DIR/.hyprmon-edge.new"
+    echo "ERROR: hyprmon-edge.c failed to build; leaving any previous binary untouched."
+    return 0
+  fi
+  mv "$BIN_DIR/.hyprmon-edge.new" "$BIN_DIR/hyprmon-edge"
+  chmod 755 "$BIN_DIR/hyprmon-edge"
+  echo "Built hyprmon-edge into $BIN_DIR."
+
+  local CFG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+  mkdir -p "$HOME/.config/autostart"
+  cat > "$HOME/.config/autostart/hyprmon-edge.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=omarchy-scrolling-tile edge focus
+Comment=Screen-edge click focus zones + monitor boundary friction
+Exec=$BIN_DIR/hyprmon-edge --fric-px 24 --cmd $CFG_HOME/$UUID/hooks/command.json
+Terminal=false
+X-GNOME-Autostart-enabled=true
+EOF
+  chmod 644 "$HOME/.config/autostart/hyprmon-edge.desktop"
+  echo "Autostart entry written: ~/.config/autostart/hyprmon-edge.desktop"
+  if pgrep -x hyprmon-edge >/dev/null 2>&1; then
+    echo "NOTE: hyprmon-edge is already running — re-login (or restart it) to use the new build."
+  fi
+}
+
 # ---- uninstall ----
 if [[ "$REMOVE" == "1" ]]; then
   if [[ -e "$DEST" || -L "$DEST" ]]; then
@@ -165,6 +234,10 @@ if [[ "$REMOVE" == "1" ]]; then
   fi
   remove_translations
   gsettings_remove_uuid
+  if [[ -x "$HOME/.local/bin/hyprmon-edge" ]]; then
+    echo "NOTE: ~/.local/bin/hyprmon-edge is left in place; with the extension"
+    echo "      gone its gate file goes stale and the edge strips unmap by themselves."
+  fi
   echo "Repo and user settings/config are untouched."
   exit 0
 fi
@@ -190,6 +263,7 @@ else
     --exclude '*.swp' \
     --exclude '*~' \
     --exclude '__pycache__/' \
+    --exclude 'hyprmon-edge.c' \
     "$SCRIPT_DIR/" "$DEST/"
   echo "Files copied."
 fi
@@ -267,6 +341,7 @@ fi
 
 gsettings_add_uuid
 install_translations
+install_edge_helper
 
 cat <<EOF
 
