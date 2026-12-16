@@ -782,6 +782,24 @@ class Engine {
         };
     }
 
+    // v0.720 self-heal: overlap-glitch detector. Two strip windows sharing
+    // (near-)identical frame x means the layout is corrupt (observed once: a
+    // ghost-restore retile planned two windows onto the same rect; after that
+    // swap silently no-op'd because the snapshot could not trust the rects).
+    // Heal = one forced retile, then retry the action once. Grab-safe: the
+    // retile skips a workspace with a live MOVE grab.
+    #stripGeometryCorrupt(snap) {
+        if (!snap) return false;
+        const xs = [];
+        for (const k of snap.stripKeys) {
+            const r = snap.realizedByKey[k];
+            if (!r) continue;
+            if (xs.some(x => Math.abs(x - r.x) < 2)) return true;
+            xs.push(r.x);
+        }
+        return false;
+    }
+
     // ---------------------------------------------------------------- retile
 
     #scheduleRetile(ws, reason) {
@@ -1531,7 +1549,12 @@ class Engine {
     }
 
     #swapNeighbor(ws, mon, dir) {
-        const snap = this.#stripSnapshot(ws, mon);
+        let snap = this.#stripSnapshot(ws, mon);
+        if (this.#stripGeometryCorrupt(snap)) {
+            // v0.720 self-heal: force retile once, retry with fresh rects.
+            this.#retileWorkspaceNow(ws, { forceRecompute: true });
+            snap = this.#stripSnapshot(ws, mon);
+        }
         if (!snap || snap.focusIndex === null) return false;
         const step = (dir === 'left' || dir === 'prev') ? -1 : 1;
         const idx = snap.focusIndex + step;
@@ -1556,7 +1579,12 @@ class Engine {
     // Keyboard resize in strip mode = width override, no re-pan (the reveal
     // promise generalized): fill as it is, change only widths.
     #resizeStep(ws, mon, sign) {
-        const snap = this.#stripSnapshot(ws, mon);
+        let snap = this.#stripSnapshot(ws, mon);
+        if (this.#stripGeometryCorrupt(snap)) {
+            // v0.720 self-heal: force retile once, retry with fresh rects.
+            this.#retileWorkspaceNow(ws, { forceRecompute: true });
+            snap = this.#stripSnapshot(ws, mon);
+        }
         if (!snap || snap.focusIndex === null) return false;
         const key = snap.stripKeys[snap.focusIndex];
         const st = this.#monState(ws, mon, true);
@@ -1655,7 +1683,12 @@ class Engine {
 
     #revealEdge(ws, mon) {
         ws = (ws === null || ws === undefined) ? this.#activeWsIndex() : Number(ws);
-        const snap = this.#stripSnapshot(ws, mon);
+        let snap = this.#stripSnapshot(ws, mon);
+        if (this.#stripGeometryCorrupt(snap)) {
+            // v0.720 self-heal: force retile once, retry with fresh rects.
+            this.#retileWorkspaceNow(ws, { forceRecompute: true });
+            snap = this.#stripSnapshot(ws, mon);
+        }
         if (!snap) { this.#notify('Reveal edge: no strip windows on this monitor'); return false; }
 
         const maxPx = Math.max(1, Math.floor(this.#sdNum('revealEdgeMaxShrinkPx', 90)));
