@@ -8,7 +8,8 @@ The Niri/hypr like scrolling-strip tiling engine on X11/cinnamon (based off hypr
 
 You love Omarchy's scrolling mode (Super+L) but you still manage some Linux
 Mint systems? This Mint extension will bring just that (no dwindle support in
-this fork). Use Super + Left/Right to switch the active window, and
+this fork). Use Super + Alt + Left/Right to switch the active window
+(Super + Left/Right additionally warps the pointer into it), and
 Shift + Super + Left/Right to swap the window positions. Click into the
 ghost sliver to switch into the window partially outside.
 
