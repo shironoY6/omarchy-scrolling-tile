@@ -3,9 +3,11 @@
 //
 // Same protocol as hyprmon's: ~/.config/<uuid>/hooks/command.json is consumed
 // once per poll (100 ms), status.json is rewritten on dirty or every 1 s.
-// Two additions over the original:
+// Three additions over the original:
 //   - the new strip actions (focus-neighbor, swap-neighbor, resize-step,
 //     open-terminal, toggle-float, reset-layout);
+//   - the edge-click gate for the hyprmon-edge C helper: hooks/edge-state
+//     (enabled/gap, rewritten with the status) plus the focus-edge action;
 //   - a stale guard applied to EVERY file-IPC command: external writers may
 //     include `ts` (epoch ms), and a command older than STALE_MS is dropped —
 //     a key pressed while the engine was reloading must not fire on the next
@@ -29,6 +31,7 @@ class ExternalHooks {
     #baseDir;
     #statusPath;
     #commandPath;
+    #edgeStatePath;
     #lastBadCommandText = '';
     #lastBadCommandAt = 0;
 
@@ -40,6 +43,7 @@ class ExternalHooks {
         this.#baseDir = `${cfg}/${this.#uuid}/hooks`;
         this.#statusPath = `${this.#baseDir}/status.json`;
         this.#commandPath = `${this.#baseDir}/command.json`;
+        this.#edgeStatePath = `${this.#baseDir}/edge-state`;
 
         this.#ensureDir();
         this.requestStatusRefresh('init');
@@ -98,6 +102,17 @@ class ExternalHooks {
         } catch (e) {
             global.logError(`omarchy-scrolling-tile: external-hooks write status failed: ${e}`);
         }
+
+        // Edge-click gate + gap width for the hyprmon-edge helper: strips stay
+        // mapped only while tiling is enabled, and their width tracks the gap.
+        try {
+            const active = snapshot.active || null;
+            const enabled = !!(active && active.tilingEnabled);
+            const gap = Math.max(0, Math.floor(Number(snapshot.outerGapPx) || 0));
+            const ef = Gio.File.new_for_path(this.#edgeStatePath);
+            ef.replace_contents(`enabled=${enabled ? 1 : 0}\ngap=${gap}\n`,
+                null, false, Gio.FileCreateFlags.REPLACE_DESTINATION, null);
+        } catch (e) {}
     }
 
     #consumeCommandFile() {
@@ -214,6 +229,12 @@ class ExternalHooks {
             }
             if (action === 'focus-neighbor-pointer') {
                 if (this.#ctx.focusNeighborPointer) this.#ctx.focusNeighborPointer(wsIndex, monitor, dir || 'next');
+                return;
+            }
+            if (action === 'focus-edge') {
+                // hyprmon-edge C helper: click on a monitor's edge strip.
+                // dir is W/E, monitorX is the clicked monitor's x origin.
+                if (this.#ctx.focusEdgeMonitor) this.#ctx.focusEdgeMonitor(cmd.monitorX, dir, monitor);
                 return;
             }
             if (action === 'swap-neighbor') {

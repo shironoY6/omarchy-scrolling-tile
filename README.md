@@ -29,8 +29,9 @@ hotkeys.js dispatches presses straight into the same
 command dispatcher the file IPC uses — no command.json round-trip for
 keypresses. Off = keyless engine. The file IPC stays for external tools:
 `~/.config/omarchy-scrolling-tile@shirono/hooks/` (command.json consumed once
-per 100 ms poll, stale-guarded at 10 s, status.json rewritten on dirty).
-No BSP, no sideviews, no opacity, no borders.
+per 100 ms poll, stale-guarded at 10 s, status.json rewritten on dirty,
+edge-state gate — `enabled`/`gap` — rewritten with it for screen-edge click
+strips). No BSP, no sideviews, no opacity, no borders.
 
 Prefer plain Super+Left/Right for Cinnamon's own window snapping? The
 companion [mac-keys](https://github.com/shironoY6/mac-keys) extension
@@ -38,7 +39,8 @@ registers the strip actions (focus, swap, grow/shrink, toggles) on modifier
 variants instead. Its installer offers to switch this engine keyless —
 Cinnamon gives one owner per hotkey combo and drops duplicates silently.
 
-Actions accepted in command.json: focus-neighbor, swap-neighbor, resize-step,
+Actions accepted in command.json: focus-neighbor, focus-edge (dir W/E +
+monitorX, for screen-edge click strips), swap-neighbor, resize-step,
 toggle-scrolling, reveal-edge, open-terminal, toggle-tiling, toggle-gaps,
 retile (arg=force), reset-layout, toggle-float, defloat-all, show-status,
 notify, dump-geometry, dump-stats, perf-reset, perf-ab.

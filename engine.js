@@ -218,6 +218,7 @@ class Engine {
             revealEdgeOnFocusedMonitor: (ws, mon) => this.#revealEdge(ws, this.#hookMonitor(mon)),
             focusNeighbor: (ws, mon, dir) => this.#focusNeighbor(ws, this.#hookMonitor(mon), dir),
             focusNeighborPointer: (ws, mon, dir) => this.#focusNeighborPointer(ws, this.#hookMonitor(mon), dir),
+            focusEdgeMonitor: (monitorX, dir, monitorHint) => this.#focusEdgeMonitor(monitorX, dir, monitorHint),
             swapNeighbor: (ws, mon, dir) => this.#swapNeighbor(ws, this.#hookMonitor(mon), dir),
             resizeStep: (ws, mon, sign) => this.#resizeStep(ws, this.#hookMonitor(mon), sign),
             openTerminal: () => this.#openTerminal(),
@@ -1546,6 +1547,78 @@ class Engine {
             return false;
         });
         return true;
+    }
+
+    // Edge-click focus for the hyprmon-edge C helper: a click on a monitor's
+    // edge strip arrives as a focus-edge command (dir W/E, monitorX = the
+    // clicked monitor's x origin). Same monitor as the focus: step the strip
+    // one window toward the edge. Another monitor: activate the managed
+    // window closest to the clicked edge. Mirrors hyprmon's #focusEdgeMonitor
+    // with this fork's landing-rule membership (not Muffin's stored monitor).
+    #focusEdgeMonitor(monitorX, dir, monitorHint) {
+        const d = String(dir || '').toUpperCase();
+        if (d !== 'W' && d !== 'E') return;
+
+        const ws = this.#activeWsIndex();
+        // Gate: edge clicks only act while tiling is enabled. The helper also
+        // unmaps its strips via hooks/edge-state; this is defense in depth.
+        if (!this.#isTilingEnabled(ws)) return;
+
+        // Resolve the clicked monitor: exact origin match first (the helper
+        // sends each monitor's x), then containment as a fallback.
+        let monIndex = null;
+        const hint = Number(monitorHint);
+        if (Number.isFinite(hint) && hint >= 0) {
+            monIndex = Math.floor(hint);
+        } else if (Number.isFinite(Number(monitorX))) {
+            const mx = Number(monitorX);
+            const nMon = global.display.get_n_monitors();
+            for (let i = 0; i < nMon; i++) {
+                try {
+                    const g = global.display.get_monitor_geometry(i);
+                    if (g && g.x === mx) { monIndex = i; break; }
+                } catch (e) {}
+            }
+            if (monIndex === null) {
+                for (let i = 0; i < nMon; i++) {
+                    try {
+                        const g = global.display.get_monitor_geometry(i);
+                        if (!g) continue;
+                        if (mx >= g.x && mx < g.x + g.width) { monIndex = i; break; }
+                    } catch (e) {}
+                }
+            }
+        }
+        if (monIndex === null) return;
+
+        const focused = this.#focusWindow();
+        if (focused && this.#monitorOfWindow(focused) === monIndex) {
+            this.#focusNeighbor(ws, monIndex, d === 'W' ? 'left' : 'right');
+            return;
+        }
+
+        // Cross-monitor: the managed window closest to the clicked edge.
+        // Minimized windows are skipped (hyprmon's candidate-list behavior);
+        // engine-minimized restore lives in the same-monitor step path.
+        const wins = (wu.listAllMetaWindows() || []).filter(w => {
+            if (!wu.isWindowTileable(w)) return false;
+            if (this.#wsIndex(w) !== ws) return false;
+            if (this.#isUserFloating(w) || this.#matchesRule(w)) return false;
+            return this.#monitorOfWindow(w) === monIndex;
+        });
+        let best = null;
+        let bestScore = Infinity;
+        for (const w of wins) {
+            let r = null;
+            try { r = w.get_frame_rect(); } catch (e) {}
+            if (!r) continue;
+            const score = (d === 'W') ? r.x : (r.x + r.width);
+            if (score < bestScore) { best = w; bestScore = score; }
+        }
+        if (!best) return;
+        try {
+            best.focus(global.get_current_time ? global.get_current_time() : Date.now());
+        } catch (e) {}
     }
 
     #swapNeighbor(ws, mon, dir) {
