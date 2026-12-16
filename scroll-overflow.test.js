@@ -1,0 +1,1784 @@
+/* scroll-overflow.test.js — unit tests for scrolling-layout.js.
+ * Run: node --test scroll-overflow.test.js
+ *
+ * Covers:
+ *  - park mode (v0.689 classic behavior) regression: index panning,
+ *    proportional override scaling, park-on-edge containment.
+ *  - overflow mode (v0.692): anchor-first layout (focused window computed
+ *    exactly, other positions derived from sizes), oversized windows keep
+ *    their width, minimal-motion focus panning, previously focused window
+ *    stays visible, per-side park/overflow flags, clamp-aware realization:
+ *    `crossingKeys` (in-view windows reaching past the work area => caller
+ *    lowers them to the very bottom) and anchor peek slack (`peekPx`).
+ *  - focus hold (v0.694): activating an already-realized (overflow-cut)
+ *    window holds the previous offset — zero motion, only the raise.
+ *  - realized-rect gate (v0.695): the hold only applies when the focused
+ *    window's realized rect is (nearly) fully on the monitor; a peek-sliver
+ *    window parked off-view is panned into view on activation.
+ *  - neighbour-mask gate (v0.696): the hold declines when raising the focus
+ *    would COMPLETELY cover an in-view neighbour (full mask => pan); a partial
+ *    overlap is the tolerated "behind" state and still holds.
+ *  - snap mode (v0.698): the user's activation rule — focus snaps flush to
+ *    the work-area edge on the side it came from, learned width overrides
+ *    win over realized widths (realized is the fallback), the strip is
+ *    re-placed around it in order, cut windows are crossing/parked for
+ *    lowering; no peek slack, no slice yield, no push.
+ *  - cropped-activation sliver (v0.708): `snapPeekPx` moves the activation
+ *    snap inland so the cropped-side neighbour keeps a clickable ghost sliver;
+ *    flush snap is the fallback (no neighbour / no room / sliver 0).
+ */
+'use strict';
+
+// Stub the GJS environment before loading the module chain.
+global.imports = { gi: { Meta: {} }, ui: { main: {} }, mainloop: {} };
+
+const test = require('node:test');
+const assert = require('node:assert');
+const { computeScrollLayout, computeRevealEdgeShrink, minOnscreenBandPx, compareWindowsByPosition } = require('./scrolling-layout');
+
+const WA = { x: 0, y: 0, width: 1920, height: 1040 };
+
+function layout(opts) {
+    return computeScrollLayout(Object.assign({ workArea: WA, columns: 2, minWidth: 40, innerGap: 0 }, opts));
+}
+
+function rectOf(res, key) {
+    const r = res.rectByKey[String(key)];
+    assert.ok(r, `no rect for ${key}`);
+    return r;
+}
+
+// ---------------------------------------------------------------------------
+// Park mode (regression: classic v0.689 behavior must be untouched)
+// ---------------------------------------------------------------------------
+
+test('park: equal split, focus index pans, off-view parked on edge', () => {
+    const res = layout({
+        winKeys: ['w0', 'w1', 'w2'],
+        focusIndex: 1,
+    });
+    assert.strictEqual(res.offset, 1);
+    // visible = 2 => each fills half the work area
+    assert.strictEqual(rectOf(res, 'w1').x, 0);
+    assert.strictEqual(rectOf(res, 'w1').width, 960);
+    assert.strictEqual(rectOf(res, 'w2').x, 960);
+    // w0 is off-view: parked exactly on the leftmost visible window (w1)
+    assert.deepStrictEqual(res.offscreenKeys, ['w0']);
+    assert.deepStrictEqual(rectOf(res, 'w0'), rectOf(res, 'w1'));
+});
+
+test('park: oversized overrides are scaled down proportionally', () => {
+    const res = layout({
+        winKeys: ['w0', 'w1'],
+        focusIndex: 0,
+        columns: 2,
+        widthOverrides: { w0: 1500, w1: 1500 },
+    });
+    // 1500+1500 > 1920 => scaled to fill exactly
+    assert.strictEqual(rectOf(res, 'w0').width, 960);
+    assert.strictEqual(rectOf(res, 'w1').width, 960);
+    assert.deepStrictEqual(res.offscreenKeys, []);
+});
+
+test('park: override + unfixed share the remainder', () => {
+    const res = layout({
+        winKeys: ['w0', 'w1', 'w2'],
+        focusIndex: 0,
+        columns: 2,
+        widthOverrides: { w0: 1200 },
+    });
+    assert.strictEqual(rectOf(res, 'w0').width, 1200);
+    assert.strictEqual(rectOf(res, 'w1').width, 720);
+});
+
+// ---------------------------------------------------------------------------
+// Overflow mode (v0.691)
+// ---------------------------------------------------------------------------
+
+test('overflow: oversized window keeps its width and protrudes', () => {
+    const res = layout({
+        mode: 'overflow',
+        winKeys: ['w0', 'w1', 'w2'],
+        focusIndex: 0,
+        columns: 2,
+        widthOverrides: { w0: 2500 },
+    });
+    // w0 keeps 2500 (NOT scaled to 1920) and protrudes past the right edge
+    const r0 = rectOf(res, 'w0');
+    assert.strictEqual(r0.width, 2500);
+    assert.strictEqual(r0.x, 0);
+    // w1/w2 are off-view (right); parked by default, still reported offscreen.
+    // (Parked rects copy the edge window's rect wholesale, so the unfixed
+    // slot width only becomes observable once a parked window pans in.)
+    assert.deepStrictEqual(res.offscreenKeys.slice().sort(), ['w1', 'w2']);
+    // Only the focused window is in view => nothing crosses => nothing to lower.
+    assert.deepStrictEqual(res.crossingKeys, []);
+    // parked == copied on the edge visible window (w0)
+    assert.deepStrictEqual(rectOf(res, 'w1'), rectOf(res, 'w0'));
+});
+
+test('overflow: minimal pan keeps previously focused window visible', () => {
+    // widths 1920/1000/1000, view at offset 0 shows w0; focus w1.
+    const res = layout({
+        mode: 'overflow',
+        winKeys: ['w0', 'w1', 'w2'],
+        focusIndex: 1,
+        prevOffset: 0,
+        columns: 3,
+        widthOverrides: { w0: 1920, w1: 1000, w2: 1000 },
+    });
+    // feasible offsets to fully show w1: [cum2-1920, cum1] = [1000, 1920];
+    // minimal motion from 0 => 1000 (w1's right edge snapped to screen edge)
+    assert.strictEqual(res.offset, 1000);
+    const r1 = rectOf(res, 'w1');
+    assert.strictEqual(r1.x, 920);
+    assert.strictEqual(r1.x + r1.width, 1920); // right edge at screen edge
+    // w0 stays partially visible on the left (NOT yanked off-screen)
+    const r0 = rectOf(res, 'w0');
+    assert.ok(r0.x < 0 && r0.x + r0.width > 0, 'w0 partially visible');
+    assert.ok(!res.offscreenKeys.includes('w0'), 'w0 is in view');
+    // w2 fully off-view right => parked by default
+    assert.ok(res.offscreenKeys.includes('w2'));
+});
+
+test('overflow: focus right-end window snaps its right edge, keeps neighbor', () => {
+    const res = layout({
+        mode: 'overflow',
+        winKeys: ['w0', 'w1', 'w2'],
+        focusIndex: 2,
+        prevOffset: 0,
+        columns: 3,
+        widthOverrides: { w0: 1920, w1: 1000, w2: 1000 },
+    });
+    // feasible: offset in [cum3-1920, cum2] = [2000, 2920], clamped to
+    // maxOffset 2000 => 2000
+    assert.strictEqual(res.offset, 2000);
+    const r2 = rectOf(res, 'w2');
+    assert.strictEqual(r2.x + r2.width, 1920); // right edge snapped
+    // w1 remains partially visible at the left
+    const r1 = rectOf(res, 'w1');
+    assert.ok(r1.x < 0 && r1.x + r1.width > 0);
+    assert.ok(!res.offscreenKeys.includes('w1'));
+});
+
+test('overflow: oversized focused window is left-aligned', () => {
+    const res = layout({
+        mode: 'overflow',
+        winKeys: ['w0', 'w1', 'w2'],
+        focusIndex: 1,
+        prevOffset: 0,
+        columns: 3,
+        widthOverrides: { w0: 800, w1: 2500, w2: 800 },
+    });
+    // cum = [0, 800, 3300, 4100]; w1 wider than viewport => left-align at
+    // cum[1] = 800 (<= maxOffset 2180)
+    assert.strictEqual(res.offset, 800);
+    const r1 = rectOf(res, 'w1');
+    assert.strictEqual(r1.x, 0);
+    assert.strictEqual(r1.width, 2500); // protrudes right, keeps width
+    // w0 fully off-view left, w2 fully off-view right
+    assert.deepStrictEqual(res.offscreenKeys.slice().sort(), ['w0', 'w2']);
+});
+
+test('overflow: parkLeft/parkRight false place off-view windows at true position', () => {
+    const res = layout({
+        mode: 'overflow',
+        parkLeft: false,
+        parkRight: false,
+        winKeys: ['w0', 'w1', 'w2'],
+        focusIndex: 1,
+        prevOffset: 0,
+        columns: 3,
+        widthOverrides: { w0: 1920, w1: 1000, w2: 1000 },
+    });
+    assert.strictEqual(res.offset, 1000);
+    // w2 at its TRUE strip position (x = cum2 - offset = 1920), not parked
+    const r2 = rectOf(res, 'w2');
+    assert.strictEqual(r2.x, 1920);
+    assert.strictEqual(r2.width, 1000);
+    // still reported offscreen so the caller lowers them
+    assert.ok(res.offscreenKeys.includes('w2'));
+    // w0 partially visible stays in view
+    assert.ok(!res.offscreenKeys.includes('w0'));
+});
+
+test('overflow: park on inner side while overflowing on the outer side', () => {
+    // left neighbor monitor exists (parkLeft), right side is screen edge
+    // (parkRight false)
+    const res = layout({
+        mode: 'overflow',
+        parkLeft: true,
+        parkRight: false,
+        winKeys: ['w0', 'w1', 'w2'],
+        focusIndex: 2,
+        prevOffset: 0,
+        columns: 3,
+        widthOverrides: { w0: 1920, w1: 1000, w2: 1000 },
+    });
+    assert.strictEqual(res.offset, 2000);
+    // w0 fully off-view LEFT => parked on the edge visible window (w1)
+    const r0 = rectOf(res, 'w0');
+    const r1 = rectOf(res, 'w1');
+    assert.deepStrictEqual(r0, r1);
+    // v0.693: w1 is cut on the parking (left) side => the WM clamps it
+    // flush-left keeping its width (realized 0..1000). The focused w2 must
+    // not mask it: it is pushed to x=1000 and yields width to the remaining
+    // space (1920 - 1000 = 920 >= minW).
+    assert.strictEqual(rectOf(res, 'w2').x, 1000);
+    assert.strictEqual(rectOf(res, 'w2').x + rectOf(res, 'w2').width, 1920);
+});
+
+test('overflow: no focus keeps previous pan, clamped to strip end', () => {
+    const res = layout({
+        mode: 'overflow',
+        winKeys: ['w0', 'w1', 'w2'],
+        focusIndex: null,
+        prevOffset: 5,
+        columns: 2,
+        widthOverrides: { w0: 2500 },
+    });
+    // no-focus set at off0 = clamp(5, 0, n-visible=1) = 1 => {w1,w2} have
+    // no overrides => slotW = 960; widths [2500, 960, 960], maxOffset 2500
+    assert.strictEqual(res.offset, 5);
+    const r0 = rectOf(res, 'w0');
+    assert.strictEqual(r0.x, -5); // protrudes slightly left
+    // clamped when previous pan exceeds the strip end
+    const res2 = layout({
+        mode: 'overflow',
+        winKeys: ['w0', 'w1', 'w2'],
+        focusIndex: null,
+        prevOffset: 9999,
+        columns: 2,
+        widthOverrides: { w0: 2500 },
+    });
+    assert.strictEqual(res2.offset, 2500); // maxOffset = cum[3] - 1920
+});
+
+test('overflow: single window fills work area, oversized keeps width', () => {
+    const res1 = layout({ mode: 'overflow', winKeys: ['w0'], focusIndex: 0 });
+    assert.strictEqual(res1.offset, 0);
+    assert.strictEqual(rectOf(res1, 'w0').width, 1920);
+    const res2 = layout({ mode: 'overflow', winKeys: ['w0'], focusIndex: 0, widthOverrides: { w0: 2400 } });
+    assert.strictEqual(rectOf(res2, 'w0').width, 2400);
+    assert.deepStrictEqual(res2.offscreenKeys, []);
+});
+
+test('overflow: default mode stays park (module default)', () => {
+    // same input as the oversized test but WITHOUT mode:'overflow' =>
+    // classic proportional scaling kicks in
+    const res = layout({
+        winKeys: ['w0', 'w1'],
+        focusIndex: 0,
+        columns: 2,
+        widthOverrides: { w0: 2500 },
+    });
+    assert.ok(rectOf(res, 'w0').width < 2500, 'park mode scales oversized overrides');
+});
+
+// ---------------------------------------------------------------------------
+// Overflow mode: clamp-aware realization (v0.692)
+//   Muffin clamps programmatic geometry to the X screen, so protrusion via
+//   API is impossible. In-view windows that reach past the work area are
+//   reported in `crossingKeys` (caller lowers them to the very bottom);
+//   off-view overflow-side windows keep their TRUE strip position (the WM
+//   clamps it). The anchor keeps `peekPx` of slack at an overflow-side edge
+//   when a neighbour sits off-view there, so the clamped neighbour shows a
+//   clickable sliver inside the slack.
+// ---------------------------------------------------------------------------
+
+test('overflow: in-view window reaching past the work area is a crossing key', () => {
+    const res = layout({
+        mode: 'overflow',
+        winKeys: ['w0', 'w1', 'w2', 'w3'],
+        focusIndex: 2,
+        prevOffset: 0,
+        columns: 4,
+        widthOverrides: { w0: 500, w1: 500, w2: 500, w3: 500 },
+    });
+    // total 2000 > 1920 => w3 reaches past the right edge while in view
+    assert.strictEqual(res.offset, 0);
+    assert.deepStrictEqual(res.crossingKeys, ['w3']);
+    // w0/w1/w2 fully inside the work area => normal stacking
+    assert.ok(!res.crossingKeys.includes('w0'));
+    assert.ok(!res.crossingKeys.includes('w1'));
+    assert.ok(!res.crossingKeys.includes('w2'));
+    assert.deepStrictEqual(res.offscreenKeys, []);
+});
+
+test('overflow: the focused window is never a crossing key', () => {
+    // Oversized focused window protrudes right, but must stay visible on top.
+    const res = layout({
+        mode: 'overflow',
+        winKeys: ['w0', 'w1'],
+        focusIndex: 0,
+        columns: 2,
+        widthOverrides: { w0: 2500, w1: 400 },
+    });
+    // w0 = 2500 wide, left-aligned, protrudes past the right edge.
+    assert.ok(rectOf(res, 'w0').x + rectOf(res, 'w0').width > 1920);
+    assert.ok(!res.crossingKeys.includes('w0'), 'focused window is never lowered');
+});
+
+test('overflow: snapped focus keeps peek slack when neighbour is off-view on overflow side', () => {
+    const res = layout({
+        mode: 'overflow',
+        parkLeft: true,
+        parkRight: false,
+        peekPx: 150,
+        screen: { left: 0, right: 1920 }, // no gap => full 150px slack
+        winKeys: ['w0', 'w1', 'w2'],
+        focusIndex: 1,
+        prevOffset: 0,
+        columns: 3,
+        widthOverrides: { w0: 1920, w1: 1000, w2: 1000 },
+    });
+    // Initial anchor would snap w1's right edge to the screen edge
+    // (offset 1000 = loBound); w2 sits off-view right => pull back 150.
+    assert.strictEqual(res.offset, 1150);
+    // Focus keeps 150px of slack between its cut edge and the screen edge.
+    const r1 = rectOf(res, 'w1');
+    assert.strictEqual(r1.x, 770);
+    assert.strictEqual(r1.x + r1.width, 1770); // 1920 - 150
+    // w2 now overlaps the viewport: it crosses the edge => lowered by the
+    // caller; the WM clamps it so the leftover in the slack is clickable.
+    assert.ok(!res.offscreenKeys.includes('w2'), 'w2 is in view (slack pulled it in)');
+    assert.ok(res.crossingKeys.includes('w2'));
+});
+
+test('overflow: screen-edge gap reduces the peek slack', () => {
+    const res = layout({
+        mode: 'overflow',
+        parkLeft: true,
+        parkRight: false,
+        peekPx: 150,
+        // Work area ends 18px before the screen edge => only 132px pull-back.
+        screen: { left: 0, right: 1938 },
+        winKeys: ['w0', 'w1', 'w2'],
+        focusIndex: 1,
+        prevOffset: 0,
+        columns: 3,
+        widthOverrides: { w0: 1920, w1: 1000, w2: 1000 },
+    });
+    assert.strictEqual(res.offset, 1132);
+    const r1 = rectOf(res, 'w1');
+    assert.strictEqual(r1.x, 788);
+    assert.strictEqual(r1.x + r1.width, 1788); // screen edge 1938 - 150 slack
+});
+
+test('overflow: parking side never slacks (sliver would sit on neighbor monitor)', () => {
+    const res = layout({
+        mode: 'overflow',
+        parkLeft: true,  // inner edge: neighbor monitor
+        parkRight: false,
+        peekPx: 150,
+        screen: { left: 0, right: 1920 },
+        winKeys: ['w0', 'w1', 'w2'],
+        focusIndex: 2,
+        prevOffset: 0,
+        columns: 3,
+        widthOverrides: { w0: 1920, w1: 1000, w2: 1000 },
+    });
+    // w0 is off-view LEFT on a parking side => no slack pull-down, parked.
+    assert.strictEqual(res.offset, 2000);
+    assert.deepStrictEqual(rectOf(res, 'w0'), rectOf(res, 'w1'));
+    assert.ok(res.offscreenKeys.includes('w0'));
+    // w1 partially visible at the left => crossing (lowered, never masks).
+    assert.ok(res.crossingKeys.includes('w1'));
+});
+
+test('overflow: slack clamped when the focus fills the viewport (no room to pan)', () => {
+    const res = layout({
+        mode: 'overflow',
+        parkLeft: true,
+        parkRight: false,
+        peekPx: 150,
+        screen: { left: 0, right: 1920 },
+        winKeys: ['w0', 'w1', 'w2'],
+        focusIndex: 0,
+        prevOffset: 0,
+        columns: 3,
+        widthOverrides: { w0: 1920, w1: 1000, w2: 1000 },
+    });
+    // loBound == hiBound == 0: no feasible motion => offset stays 0 and the
+    // focus remains fully visible; w1 stays off-view (parked/true position).
+    assert.strictEqual(res.offset, 0);
+    assert.strictEqual(rectOf(res, 'w0').width, 1920);
+    assert.ok(res.offscreenKeys.includes('w1'));
+});
+
+test('overflow: mid-range anchor does not slack; in-view neighbour just crosses', () => {
+    const res = layout({
+        mode: 'overflow',
+        parkLeft: true,
+        parkRight: false,
+        peekPx: 150,
+        screen: { left: 0, right: 1920 },
+        winKeys: ['w0', 'w1', 'w2'],
+        focusIndex: 1,
+        prevOffset: 1400, // mid feasible range => no edge snap => no slack
+        columns: 3,
+        widthOverrides: { w0: 1920, w1: 1000, w2: 1000 },
+    });
+    assert.strictEqual(res.offset, 1400);
+    // w2 is in view and crosses the right edge; w0 crosses the left edge.
+    // Both are lowered by the caller (never mask other windows).
+    assert.deepStrictEqual(res.crossingKeys, ['w0', 'w2']);
+    assert.deepStrictEqual(res.offscreenKeys, []);
+});
+
+test('overflow: off-view overflow-side window keeps true position, no raise', () => {
+    const res = layout({
+        mode: 'overflow',
+        parkLeft: false,
+        parkRight: false,
+        peekPx: 0, // no slack requested
+        winKeys: ['w0', 'w1', 'w2'],
+        focusIndex: 1,
+        prevOffset: 0,
+        columns: 3,
+        widthOverrides: { w0: 1920, w1: 1000, w2: 1000 },
+    });
+    // w2 fully off-view right => TRUE strip position (x = cum2 - offset).
+    const r2 = rectOf(res, 'w2');
+    assert.strictEqual(r2.x, 1920);
+    assert.strictEqual(r2.width, 1000);
+    assert.ok(res.offscreenKeys.includes('w2'));
+    // peekKeys no longer exist: nothing is ever raised over the focus.
+    assert.strictEqual(res.peekKeys, undefined);
+});
+
+// ---------------------------------------------------------------------------
+// Overflow mode: overlap-free focus (v0.693)
+//   Muffin clamps a parking-side-cut neighbour back onto the work-area edge
+//   keeping its width, so its realized rect slides into the focused window.
+//   The focus is pushed clear of that realized rect (yielding width at the
+//   monitor edge); an infeasible push is reverted.
+// ---------------------------------------------------------------------------
+
+test('overflow: focus is pushed beside the clamped parking-side neighbour (live Brave case)', () => {
+    // Mirrors the live mon1 strip: widths [slot, 910, 1142], focus the
+    // right-end window. w1 is cut on the parking (left) side; the WM clamps
+    // it flush-left (realized 0..910), so the focused w2 must land at x=910
+    // (right beside it) and yield width at the monitor edge.
+    const res = layout({
+        mode: 'overflow',
+        parkLeft: true,
+        parkRight: true,
+        winKeys: ['w0', 'w1', 'w2'],
+        focusIndex: 2,
+        prevOffset: 2000,
+        columns: 2,
+        widthOverrides: { w1: 910, w2: 1142 },
+    });
+    // cum = [0, 960, 1870, 3012]; anchor snaps to maxOffset 1092.
+    assert.strictEqual(res.offset, 1092);
+    // w1 virtual -132..778 => crossing (lowered), realized flush-left 0..910.
+    assert.ok(res.crossingKeys.includes('w1'));
+    // w0 fully off-view left => parked on w1 (invisible under it).
+    assert.deepStrictEqual(rectOf(res, 'w0'), rectOf(res, 'w1'));
+    // w2 pushed clear of w1's realized rect and yielding at the edge.
+    const r2 = rectOf(res, 'w2');
+    assert.strictEqual(r2.x, 910);
+    assert.strictEqual(r2.x + r2.width, 1920);
+    assert.ok(r2.width < 1142, 'focus yielded width to fit beside the neighbour');
+});
+
+test('overflow: infeasible push is reverted (focus keeps its virtual rect)', () => {
+    // w0 is 1920 wide and cut on the parking side => realized 0..1920 fills
+    // the whole viewport. No clear spot exists for the focus at >= minW, so
+    // the push is reverted and w1 keeps its virtual rect (the overlap is
+    // accepted; w0 is lowered by the crossing rule).
+    const res = layout({
+        mode: 'overflow',
+        parkLeft: true,
+        parkRight: false,
+        winKeys: ['w0', 'w1', 'w2'],
+        focusIndex: 1,
+        prevOffset: 1400,
+        columns: 3,
+        widthOverrides: { w0: 1920, w1: 1000, w2: 1000 },
+    });
+    assert.strictEqual(res.offset, 1400);
+    const r1 = rectOf(res, 'w1');
+    assert.strictEqual(r1.x, 520);  // virtual position, not pushed
+    assert.strictEqual(r1.width, 1000);
+    assert.ok(res.crossingKeys.includes('w0'));
+});
+
+// ---------------------------------------------------------------------------
+// Overflow mode: focus hold / zero-motion activate (v0.694)
+//   Activating a window whose virtual slot is already realized on-screen —
+//   cut on the overflow side only, so the WM clamps it flush at the monitor
+//   edge while lowered behind its neighbour — holds the previous offset:
+//   no re-pan, no width yield, no push. The transition is just the raise.
+// ---------------------------------------------------------------------------
+
+test('overflow: focus hold — activating an overflow-cut window costs zero motion', () => {
+    // The live case: strip [910, 1142] at offset 0 => the wide window's slot
+    // is cut on the overflow (right) side; the WM clamps it flush-right
+    // (fully on-screen, lowered behind its neighbour). Activating it must
+    // hold offset 0 — the anchor would otherwise re-pan to 168 and pass 4
+    // would push + yield width: motion relative to the neighbour.
+    const res = layout({
+        mode: 'overflow',
+        parkLeft: true,
+        parkRight: false,
+        monitor: { x: 0, right: 1920 },
+        peekPx: 150,
+        screen: { left: 0, right: 1920 },
+        winKeys: ['w0', 'w1'],
+        focusIndex: 1,
+        prevOffset: 0,
+        columns: 2,
+        widthOverrides: { w0: 910, w1: 1142 },
+        // w1 is realized clamped flush-right on the monitor (the "behind"
+        // state): realized rect fully on-screen => hold applies.
+        focusRealized: { x: 778, width: 1142 },
+    });
+    assert.strictEqual(res.offset, 0); // held, NOT re-panned to loBound 168
+    // w1 keeps its virtual rect (cut right, WM clamps flush) and FULL width:
+    // no yield, no push.
+    const r1 = rectOf(res, 'w1');
+    assert.strictEqual(r1.x, 910);
+    assert.strictEqual(r1.width, 1142);
+    // Focus is never lowered; w0 is untouched => nothing to lower.
+    assert.deepStrictEqual(res.crossingKeys, []);
+    assert.deepStrictEqual(res.offscreenKeys, []);
+    const r0 = rectOf(res, 'w0');
+    assert.strictEqual(r0.x, 0);
+    assert.strictEqual(r0.width, 910);
+});
+
+test('overflow: focus hold skips peek slack (zero motion beats the sliver)', () => {
+    // Same hold, but the focus HAS an off-view overflow-side neighbour: the
+    // slack pass would pull the offset forward to show its sliver. Held
+    // focus wins — the offset stays at the previous pan.
+    const res = layout({
+        mode: 'overflow',
+        parkLeft: true,
+        parkRight: false,
+        monitor: { x: 0, right: 1920 },
+        peekPx: 150,
+        screen: { left: 0, right: 1920 },
+        winKeys: ['w0', 'w1', 'w2'],
+        focusIndex: 1,
+        prevOffset: 0,
+        columns: 2,
+        widthOverrides: { w0: 910, w1: 1142, w2: 400 },
+        focusRealized: { x: 778, width: 1142 },
+    });
+    // Anchor would be 132 (loBound) and slack would pull to 150; hold keeps 0.
+    assert.strictEqual(res.offset, 0);
+    const r1 = rectOf(res, 'w1');
+    assert.strictEqual(r1.x, 910);
+    assert.strictEqual(r1.width, 1142);
+    // w2 stays off-view right at its TRUE position (overflow side => lowered).
+    assert.ok(res.offscreenKeys.includes('w2'));
+    assert.strictEqual(rectOf(res, 'w2').x, 2052);
+});
+
+test('overflow: focus hold declines when the clamped focus would fully mask an in-view neighbour', () => {
+    // Live case (v0.696): strip [956, 886, 1156] at offset 0 (nemo, terminal,
+    // brave). The wide window's virtual slot is cut on the overflow side and
+    // Muffin clamps it flush-right, fully on-screen but lowered behind the
+    // other two. A bare raise would COMPLETELY cover the middle neighbour —
+    // the terminal ends up behind the focus, which the user rejected. The
+    // hold must decline: the anchor pans so the middle neighbour realizes
+    // flush-left (visible on top of the parked left neighbour) and the focus
+    // is pushed clear of it, fully visible at the right edge.
+    const res = layout({
+        mode: 'overflow',
+        parkLeft: true,
+        parkRight: false,
+        monitor: { x: 0, right: 1920 },
+        screen: { left: 0, right: 1920 },
+        winKeys: ['w0', 'w1', 'w2'],
+        focusIndex: 2,
+        prevOffset: 0,
+        columns: 2,
+        widthOverrides: { w0: 956, w1: 886, w2: 1156 },
+        // w2 realized clamped flush-right: passes the v0.695 on-monitor gate,
+        // so only the neighbour-masking check can decline the hold here.
+        focusRealized: { x: 764, width: 1156 },
+    });
+    assert.strictEqual(res.offset, 1078); // loBound pan, NOT the held 0
+    const r2 = rectOf(res, 'w2');
+    assert.strictEqual(r2.x, 886); // pushed clear of the flush-left neighbour
+    assert.strictEqual(r2.width, 1034); // yielded width, still fully visible
+    assert.strictEqual(r2.x + r2.width, 1920);
+    const r1 = rectOf(res, 'w1');
+    assert.strictEqual(r1.x, -122); // virtual slot cut left => WM realizes flush-left
+    assert.ok(res.crossingKeys.includes('w1'));
+    assert.ok(res.offscreenKeys.includes('w0')); // nemo parked under the copier
+});
+
+test('overflow: minor overlap still holds (neighbour not fully masked)', () => {
+    // Counterpart of the test above, rightmost focus: the clamped focus
+    // (778..1920) covers only the RIGHT part of the in-view middle neighbour
+    // (400..1300 => 400..778 stays visible beside it). That partial mask is
+    // the tolerated "behind" state — zero-motion hold applies.
+    const res = layout({
+        mode: 'overflow',
+        parkLeft: true,
+        parkRight: false,
+        monitor: { x: 0, right: 1920 },
+        screen: { left: 0, right: 1920 },
+        winKeys: ['w0', 'w1', 'w2'],
+        focusIndex: 2,
+        prevOffset: 0,
+        columns: 2,
+        widthOverrides: { w0: 400, w1: 900, w2: 1142 },
+        focusRealized: { x: 778, width: 1142 },
+    });
+    assert.strictEqual(res.offset, 0); // held: w1 is NOT fully masked by 778..1920
+    const r1 = rectOf(res, 'w1');
+    assert.strictEqual(r1.x, 400);
+    assert.strictEqual(r1.width, 900);
+    const r2 = rectOf(res, 'w2');
+    assert.strictEqual(r2.x, 1300); // virtual slot kept, full width (no yield/push)
+    assert.strictEqual(r2.width, 1142);
+});
+
+test('overflow: parking-side cut is never held (focus pans into view)', () => {
+    // w0's slot at prevOffset is cut on the PARKING (left) side: holding it
+    // would keep the realized rect clamped over the viewport (masking). The
+    // hold declines and the anchor pans w0 fully into view instead.
+    const res = layout({
+        mode: 'overflow',
+        parkLeft: true,
+        parkRight: false,
+        monitor: { x: 0, right: 1920 },
+        winKeys: ['w0', 'w1'],
+        focusIndex: 0,
+        prevOffset: 100,
+        columns: 2,
+        widthOverrides: { w0: 910, w1: 1142 },
+    });
+    assert.strictEqual(res.offset, 0); // anchor pan, NOT the held 100
+    assert.strictEqual(rectOf(res, 'w0').x, 0); // fully visible
+});
+
+test('overflow: fully off-view focus is not held (panned into view)', () => {
+    // w2 does not intersect the viewport at prevOffset (nothing visible to
+    // activate) => no hold; the anchor pans it into view.
+    const res = layout({
+        mode: 'overflow',
+        parkLeft: true,
+        parkRight: false,
+        monitor: { x: 0, right: 1920 },
+        winKeys: ['w0', 'w1', 'w2'],
+        focusIndex: 2,
+        prevOffset: 0,
+        columns: 2,
+        widthOverrides: { w0: 910, w1: 1142, w2: 910 },
+    });
+    assert.strictEqual(res.offset, 1042); // maxOffset: w2 snapped right
+    // w1's virtual slot is cut on the parking (left) side => realized
+    // flush-left 0..1142. The anchor put w2 at 1010..1920, so the v0.693
+    // push moves it clear (yielding width at the monitor edge): overlap-free.
+    const r2 = rectOf(res, 'w2');
+    assert.strictEqual(r2.x, 1142);
+    assert.strictEqual(r2.x + r2.width, 1920); // fully visible
+    assert.ok(r2.width < 910, 'focus yielded width beside the clamped neighbour');
+});
+
+// ---------------------------------------------------------------------------
+// v0.695: realized-rect gate on the focus hold
+// ---------------------------------------------------------------------------
+
+test('overflow: focus hold declines when focus is realized off-view (peek sliver)', () => {
+    // The v0.694 hold fired on ANY overflow-cut slot intersecting the
+    // viewport — including a window parked off-view with just a peek sliver
+    // (realized rect protruding far past the monitor edge). Activating it
+    // then froze it off-screen ("no windows move"). The gate declines: the
+    // anchor pans the focus fully into view (yielding width beside the
+    // clamped parking-side neighbour, v0.693 rules). The slice here is
+    // 220px = 19% of the width — below the v0.697 25% slice gate, so the
+    // gate still pans instead of holding the cut-at-edge view.
+    const res = layout({
+        mode: 'overflow',
+        parkLeft: true,
+        parkRight: false,
+        monitor: { x: 0, right: 1920 },
+        peekPx: 150,
+        screen: { left: 0, right: 1920 },
+        winKeys: ['w0', 'w1'],
+        focusIndex: 1,
+        prevOffset: 0,
+        columns: 2,
+        widthOverrides: { w0: 1700, w1: 1142 },
+        // live peek state: realized rect mostly off the monitor's right edge
+        focusRealized: { x: 1752, width: 1142 },
+    });
+    assert.strictEqual(res.offset, 922); // anchor loBound, NOT the held 0
+    const r1 = rectOf(res, 'w1');
+    assert.strictEqual(r1.x + r1.width, 1920); // fully visible, no protrusion
+});
+
+test('overflow: focus hold declines without a realized rect (pan is the safe minimum)', () => {
+    // Same hold case as above but the caller could not read the focused
+    // window's frame rect (gone / unknown): declining is safe — the anchor
+    // pans the focus into view instead of freezing an unknown state.
+    const res = layout({
+        mode: 'overflow',
+        parkLeft: true,
+        parkRight: false,
+        monitor: { x: 0, right: 1920 },
+        peekPx: 150,
+        screen: { left: 0, right: 1920 },
+        winKeys: ['w0', 'w1'],
+        focusIndex: 1,
+        prevOffset: 0,
+        columns: 2,
+        widthOverrides: { w0: 1700, w1: 1142 },
+    });
+    assert.strictEqual(res.offset, 922);
+    const r1 = rectOf(res, 'w1');
+    assert.strictEqual(r1.x + r1.width, 1920); // fully visible
+});
+// ---------------------------------------------------------------------------
+// v0.697: guaranteed overflow slice + slice-gated focus hold
+// ---------------------------------------------------------------------------
+
+test('overflow: guaranteed slice shrinks preceding columns when slack is thinner', () => {
+    // 800+800 leaves 320px slack on a 1920 area; with minSlicePx 400 the two
+    // preceding columns yield proportionally (80 each) so the cut window keeps
+    // its full 400px slice instead of a 320px sliver.
+    const res = layout({
+        mode: 'overflow',
+        parkLeft: true,
+        parkRight: false,
+        monitor: { x: 0, right: 1920 },
+        screen: { left: 0, right: 1920 },
+        winKeys: ['w0', 'w1', 'w2'],
+        widthOverrides: { w0: 800, w1: 800, w2: 400 },
+        minSlicePx: 400,
+    });
+    assert.strictEqual(rectOf(res, 'w0').width, 760);
+    assert.strictEqual(rectOf(res, 'w1').x, 760);
+    assert.strictEqual(rectOf(res, 'w1').width, 760);
+    const r2 = rectOf(res, 'w2');
+    assert.strictEqual(r2.x, 1520);
+    assert.strictEqual(r2.width, 400);
+    assert.strictEqual(r2.x + r2.width, 1920); // guaranteed slice reached
+});
+
+test('overflow: guaranteed slice is a no-op when slack already covers it', () => {
+    // 600+600 leaves 720px slack >= minSlicePx 150: user-dragged widths stay.
+    const res = layout({
+        mode: 'overflow',
+        parkLeft: true,
+        parkRight: false,
+        monitor: { x: 0, right: 1920 },
+        screen: { left: 0, right: 1920 },
+        winKeys: ['w0', 'w1', 'w2'],
+        widthOverrides: { w0: 600, w1: 600, w2: 900 },
+        minSlicePx: 150,
+    });
+    assert.strictEqual(rectOf(res, 'w0').width, 600);
+    assert.strictEqual(rectOf(res, 'w1').width, 600);
+    assert.strictEqual(rectOf(res, 'w2').width, 900);
+});
+
+test('overflow: slice gate holds a substantially-visible overflow focus in place (v0.697)', () => {
+    // Live mon1 strip: Personal 606 + Terminal 910 + Brave 1142 on a 1884 area.
+    // Brave's slot shows 368px = 32% of its width and its realized rect
+    // protrudes past the monitor edge (v0.695 would pan). The slice gate holds:
+    // offset stays 0, all three columns stay side by side, only the raise.
+    const res = layout({
+        mode: 'overflow',
+        workArea: { x: 1938, y: 58, width: 1884, height: 1004 },
+        parkLeft: true,
+        parkRight: false,
+        monitor: { x: 1920, right: 3840 },
+        screen: { left: 0, right: 3840 },
+        peekPx: 150,
+        minSlicePx: 150,
+        winKeys: ['p', 't', 'b'],
+        focusIndex: 2,
+        prevOffset: 0,
+        columns: 2,
+        widthOverrides: { p: 606, t: 910, b: 1142 },
+        focusRealized: { x: 3432, width: 1156 },
+    });
+    assert.strictEqual(res.offset, 0); // held, NOT panned to 774
+    const rp = rectOf(res, 'p');
+    const rt = rectOf(res, 't');
+    const rb = rectOf(res, 'b');
+    assert.strictEqual(rp.x, 1938);
+    assert.strictEqual(rt.x, 1938 + 606);
+    assert.strictEqual(rb.x, 1938 + 606 + 910); // starts at Terminal's right edge
+    assert.strictEqual(rb.width, 1142);         // keeps width, protrudes cut
+});
+
+test('overflow: fully off-view slot still pans even with a protruding realized rect', () => {
+    // Four columns: the focus slot starts past the viewport at the previous
+    // offset (slice 0) — the slice gate cannot earn a hold, activation pans.
+    const res = layout({
+        mode: 'overflow',
+        parkLeft: true,
+        parkRight: false,
+        monitor: { x: 0, right: 1920 },
+        screen: { left: 0, right: 1920 },
+        peekPx: 150,
+        winKeys: ['w0', 'w1', 'w2', 'w3'],
+        focusIndex: 3,
+        prevOffset: 0,
+        columns: 2,
+        widthOverrides: { w0: 1900, w1: 1900, w2: 1900, w3: 800 },
+        focusRealized: { x: 1900, width: 800 },
+    });
+    assert.notStrictEqual(res.offset, 0);
+    const r3 = rectOf(res, 'w3');
+    assert.ok(r3.x >= 0 && r3.x + r3.width <= 1920, 'focus panned fully into view');
+});
+
+// ---------------------------------------------------------------------------
+// v0.698: snap mode — the user's activation rule.
+//   Focus fully realized on the monitor => the CALLER holds (zero motion) and
+//   never reaches this mode. Otherwise the focus snaps flush to the work-area
+//   edge on the side it came from, keeping its REALIZED width, and the rest
+//   of the strip is placed adjacently around it in strip order.
+// ---------------------------------------------------------------------------
+
+test('snap: left anchor lands flush-left, strip follows in order, widths realized', () => {
+    // Live mon1 case: nemo dragged onto mon0 (1411..2008), terminal and brave
+    // on mon1. Clicking nemo snaps it flush-left; terminal lands beside it,
+    // brave after it (cut on the overflow side => crossing => lowered).
+    const res = layout({
+        mode: 'snap',
+        snapSide: 'left',
+        parkLeft: true,
+        parkRight: false,
+        workArea: { x: 1938, y: 58, width: 1884, height: 1004 },
+        winKeys: ['n', 't', 'b'],
+        focusIndex: 0,
+        realizedByKey: {
+            n: { x: 1411, width: 597 },
+            t: { x: 2023, width: 886 },
+            b: { x: 2908, width: 944 },
+        },
+    });
+    assert.strictEqual(res.offset, 0);
+    // nemo flush at the work-area left edge, keeping its realized width.
+    assert.strictEqual(rectOf(res, 'n').x, 1938);
+    assert.strictEqual(rectOf(res, 'n').width, 597);
+    // terminal beside it, brave beside terminal — widths kept.
+    assert.strictEqual(rectOf(res, 't').x, 1938 + 597);
+    assert.strictEqual(rectOf(res, 't').width, 886);
+    assert.strictEqual(rectOf(res, 'b').x, 1938 + 597 + 886);
+    assert.strictEqual(rectOf(res, 'b').width, 944);
+    // brave reaches past the work area while in view => crossing (caller
+    // lowers it behind the other monitor's windows); nothing is parked.
+    assert.deepStrictEqual(res.crossingKeys, ['b']);
+    assert.deepStrictEqual(res.offscreenKeys, []);
+    // the anchor is never lowered
+    assert.ok(!res.crossingKeys.includes('n'));
+});
+
+test('snap: right anchor lands flush-right, neighbours line up left in order', () => {
+    // Clicking the right-cut brave: it snaps flush-right; terminal beside it;
+    // nemo (no longer fitting) is cut on the parking (left) side => crossing;
+    // a fourth window fully off-view left parks under the edge window.
+    const res = layout({
+        mode: 'snap',
+        snapSide: 'right',
+        parkLeft: true,
+        parkRight: false,
+        workArea: { x: 1938, y: 58, width: 1884, height: 1004 },
+        winKeys: ['a', 'n', 't', 'b'],
+        focusIndex: 3,
+        realizedByKey: {
+            a: { x: 995, width: 400 },
+            n: { x: 1395, width: 597 },
+            t: { x: 1992, width: 886 },
+            b: { x: 2878, width: 944 },
+        },
+    });
+    // total 2827 => offset 943; brave flush-right keeping its width.
+    assert.strictEqual(res.offset, 943);
+    const rb = rectOf(res, 'b');
+    assert.strictEqual(rb.x + rb.width, 1938 + 1884);
+    assert.strictEqual(rb.width, 944);
+    // terminal fully visible, directly beside the anchor.
+    assert.strictEqual(rectOf(res, 't').x, 1992);
+    assert.strictEqual(rectOf(res, 't').x + rectOf(res, 't').width, rb.x);
+    // nemo cut on the left => in view but crossing (lowered, never masks).
+    assert.strictEqual(rectOf(res, 'n').x, 1395);
+    assert.ok(res.crossingKeys.includes('n'));
+    assert.ok(!res.crossingKeys.includes('b'), 'the anchor is never lowered');
+    // a fully off-view left parks on the leftmost visible window.
+    assert.deepStrictEqual(res.offscreenKeys, ['a']);
+    assert.deepStrictEqual(rectOf(res, 'a'), rectOf(res, 'n'));
+});
+
+test('snap: learned overrides win over realized widths (v0.698 precedence)', () => {
+    // The width the user last chose (drag-learned override) is the promise;
+    // the realized frame is only the fallback for windows WITHOUT an
+    // override. Override-first also stabilizes realization-loss windows
+    // (gnome-terminal's resize increment): the engine keeps requesting the
+    // learned width instead of chasing the grid-constrained realized one.
+    const res = layout({
+        mode: 'snap',
+        snapSide: 'left',
+        winKeys: ['a', 'b'],
+        focusIndex: 1,
+        widthOverrides: { a: 700, b: 700 },
+        realizedByKey: { a: { x: 0, width: 500 }, b: { x: 500, width: 1200 } },
+    });
+    assert.strictEqual(rectOf(res, 'b').x, 0);       // anchor flush-left
+    assert.strictEqual(rectOf(res, 'b').width, 700); // override, not realized 1200
+    // a no longer fits left of the anchor => parked (parkLeft default)
+    assert.deepStrictEqual(res.offscreenKeys, ['a']);
+    assert.deepStrictEqual(rectOf(res, 'a'), rectOf(res, 'b'));
+
+    // Fallback: without an override the realized width is used (un-padded;
+    // inner-gap padding is re-applied by applyInnerGapsToRect below).
+    const res2 = layout({
+        mode: 'snap',
+        snapSide: 'left',
+        winKeys: ['a', 'b'],
+        focusIndex: 1,
+        realizedByKey: { a: { x: 0, width: 500 }, b: { x: 500, width: 1200 } },
+    });
+    assert.strictEqual(rectOf(res2, 'b').width, 1200); // realized fallback
+});
+
+test('snap: right anchor right-aligns a narrow strip (negative offset)', () => {
+    // Strip narrower than the viewport: the right snap uses a negative offset
+    // so the whole strip hugs the right edge — the anchor still touches it.
+    const res = layout({
+        mode: 'snap',
+        snapSide: 'right',
+        winKeys: ['a', 'b'],
+        focusIndex: 1,
+        realizedByKey: { a: { x: 0, width: 300 }, b: { x: 300, width: 400 } },
+    });
+    assert.strictEqual(res.offset, -1220); // total 700 - 1920
+    const rb = rectOf(res, 'b');
+    assert.strictEqual(rb.x + rb.width, 1920);
+    assert.strictEqual(rb.width, 400);
+    assert.strictEqual(rectOf(res, 'a').x + rectOf(res, 'a').width, rb.x);
+    assert.deepStrictEqual(res.offscreenKeys, []);
+    assert.deepStrictEqual(res.crossingKeys, []);
+});
+
+test('snap: no peek slack and no slice yield (the snapped edge is the promise)', () => {
+    // Overflow mode would pull the anchor back for a peek sliver and shrink
+    // preceding columns to guarantee the cut window a slice; snap mode does
+    // neither — widths and the flush edge are exact.
+    const res = layout({
+        mode: 'snap',
+        snapSide: 'left',
+        parkLeft: true,
+        parkRight: false,
+        peekPx: 150,
+        minSlicePx: 400,
+        screen: { left: 0, right: 1920 },
+        winKeys: ['a', 'b', 'c'],
+        focusIndex: 0,
+        widthOverrides: { a: 800, b: 800, c: 900 },
+    });
+    assert.strictEqual(res.offset, 0);
+    assert.strictEqual(rectOf(res, 'a').x, 0);    // flush, no slack pull-back
+    assert.strictEqual(rectOf(res, 'a').width, 800); // no slice yield
+    assert.strictEqual(rectOf(res, 'b').width, 800);
+    assert.strictEqual(rectOf(res, 'c').width, 900);
+    // c is cut on the overflow side in view => crossing (lowered).
+    assert.deepStrictEqual(res.crossingKeys, ['c']);
+    // snapPeekPx absent => the v0.708 sliver also stands down: the edge stays
+    // flush even though the overflow peek slack (peekPx) is requested.
+});
+
+// ---------------------------------------------------------------------------
+// v0.708: cropped-activation sliver (`snapPeekPx`) — activating a cropped
+// window must not hide the neighbour on the cropped side; it keeps a thin
+// clickable ghost sliver instead. Flush snap is the fallback.
+// ---------------------------------------------------------------------------
+
+test('snap sliver: a cropped-left activation keeps a ghost sliver of the left neighbour', () => {
+    // User's case: order [brave, terminal, nemo]; with nemo active terminal is
+    // cropped on the left. Activating terminal must NOT snap it flush-left (that
+    // would hide brave): the anchor moves inland by snapPeekPx, so brave becomes
+    // a crossing window => the caller minimizes + ghosts it as a thin clickable
+    // sliver, while terminal stays fully visible.
+    const res = layout({
+        mode: 'snap',
+        snapSide: 'left',
+        snapPeekPx: 36,
+        parkLeft: true,
+        parkRight: false,
+        winKeys: ['brave', 'terminal', 'nemo'],
+        focusIndex: 1,
+        widthOverrides: { brave: 900, terminal: 1500, nemo: 600 },
+    });
+    // flush-left would be offset 900 (cum[1]); inland by 36 => 864.
+    assert.strictEqual(res.offset, 864);
+    const rt = rectOf(res, 'terminal');
+    assert.strictEqual(rt.x, 36);                    // 36px inland from the edge
+    assert.strictEqual(rt.width, 1500);
+    assert.ok(rt.x + rt.width <= 1920, 'the focus stays fully visible');
+    // brave straddles the left work-area edge by exactly the sliver => crossing.
+    assert.ok(res.crossingKeys.includes('brave'));
+    assert.strictEqual(rectOf(res, 'brave').x + rectOf(res, 'brave').width, 36);
+    // nemo is still cut on the overflow (right) side => crossing, not parked.
+    assert.ok(res.crossingKeys.includes('nemo'));
+    assert.deepStrictEqual(res.offscreenKeys, []);
+    // the anchor is never lowered
+    assert.ok(!res.crossingKeys.includes('terminal'));
+});
+
+test('snap sliver: a cropped-right activation keeps a ghost sliver of the right neighbour', () => {
+    const res = layout({
+        mode: 'snap',
+        snapSide: 'right',
+        snapPeekPx: 36,
+        parkLeft: true,
+        parkRight: false,
+        winKeys: ['a', 't', 'b'],
+        focusIndex: 1,
+        widthOverrides: { a: 600, t: 1000, b: 500 },
+    });
+    // flush-right = cum[2] - wa.width = 1600 - 1920 = -320; inland by 36 => -284.
+    assert.strictEqual(res.offset, -284);
+    const rt = rectOf(res, 't');
+    assert.strictEqual(rt.x + rt.width, 1920 - 36);   // right edge 36px inland
+    assert.strictEqual(rt.width, 1000);
+    // b straddles the right work-area edge by exactly the sliver => crossing ghost.
+    assert.ok(res.crossingKeys.includes('b'));
+    assert.strictEqual(rectOf(res, 'b').x, 1920 - 36);
+    // a fully visible on the left, untouched; nothing parked.
+    assert.strictEqual(rectOf(res, 'a').x, 284);
+    assert.ok(!res.crossingKeys.includes('a'));
+    assert.deepStrictEqual(res.offscreenKeys, []);
+});
+
+test('snap sliver: no neighbour on the cropped side falls back to the flush snap', () => {
+    // b is the LAST window and cropped-right: there is no right neighbour to
+    // keep clickable, so the anchor stays flush-right (v0.698) — an inland
+    // shift would only open a wallpaper band at the screen edge.
+    const res = layout({
+        mode: 'snap',
+        snapSide: 'right',
+        snapPeekPx: 36,
+        winKeys: ['a', 'b'],
+        focusIndex: 1,
+        widthOverrides: { a: 300, b: 400 },
+    });
+    assert.strictEqual(res.offset, -1220);  // flush-right, unchanged by the sliver
+    const rb = rectOf(res, 'b');
+    assert.strictEqual(rb.x + rb.width, 1920);
+});
+
+test('snap sliver: a focus too wide to move inland falls back to flush', () => {
+    // Focus 1900 of a 1920 area: room = 20 < 36. Moving inland would cut the
+    // focus itself, so the anchor stays flush-left and the focus keeps its
+    // full width on screen.
+    const res = layout({
+        mode: 'snap',
+        snapSide: 'left',
+        snapPeekPx: 36,
+        winKeys: ['a', 'b'],
+        focusIndex: 0,
+        widthOverrides: { a: 1900, b: 800 },
+    });
+    assert.strictEqual(res.offset, 0);
+    assert.strictEqual(rectOf(res, 'a').x, 0);
+    assert.strictEqual(rectOf(res, 'a').width, 1900);
+});
+
+// ---------------------------------------------------------------------------
+// snapToRect no-op gate (v0.701) — window-utils helper
+// ---------------------------------------------------------------------------
+
+const { isAtRect } = require('./window-utils');
+
+test('perf: a realized rect within tolerance is a no-op (grid windows stop re-moving each retile)', () => {
+    const target = { x: 969, y: 58, width: 933, height: 1004 };
+    // within SNAP_TOL => nothing is issued
+    assert.ok(isAtRect({ x: 969, y: 58, width: 931, height: 1003 }, target));
+    // gnome-terminal's grid realizes 926 wide => still a real difference, so it moves
+    assert.ok(!isAtRect({ x: 969, y: 58, width: 926, height: 1003 }, target));
+    // 3px off on one axis => moves
+    assert.ok(!isAtRect({ x: 969, y: 61, width: 933, height: 1004 }, target));
+    // missing data never counts as "already there"
+    assert.ok(!isAtRect(null, target));
+    assert.ok(!isAtRect(target, null));
+});
+
+test('perf: the A/B switch reproduces the pre-v0.701 decision on a grid-constrained window', () => {
+    const { setPerfAB, resetPerfStats, getPerfStats, isAtRectExact } = require('./window-utils');
+    const target = { x: 969, y: 58, width: 933, height: 1004 };
+
+    // Within tolerance but not exactly equal: this is the case the two tests disagree on,
+    // and the one the measurement showed does NOT occur for gnome-terminal — its grid
+    // realizes 926 wide against a 933 target, which is 7px, so it moves in both arms.
+    const nearRealized = { x: 969, y: 58, width: 931, height: 1003 };
+    assert.ok(isAtRect(nearRealized, target));
+    assert.ok(!isAtRectExact(nearRealized, target));
+
+    // A true grid-constrained mismatch: both tests agree it must move.
+    const gridRealized = { x: 969, y: 58, width: 926, height: 1003 };
+    assert.ok(!isAtRect(gridRealized, target));
+    assert.ok(!isAtRectExact(gridRealized, target));
+
+    resetPerfStats();
+    setPerfAB(true);
+    assert.ok(getPerfStats().abOff === true);
+    setPerfAB(false);
+    assert.ok(getPerfStats().abOff === false);
+
+    // Counters are zeroed for an isolated measurement, but the A/B mode survives it.
+    const st = getPerfStats();
+    st.moves = 5;
+    setPerfAB(true);
+    resetPerfStats();
+    assert.ok(st.moves === 0 && st.noopUs === 0);
+    assert.ok(st.abOff === true);
+    setPerfAB(false);
+});
+
+test('snap: neighbours come from the strip ORDER, not physical positions', () => {
+    // Live bug this guards: physically brave sat right beside nemo, but the
+    // strip order is nemo -> terminal -> brave. Activating nemo snaps it
+    // flush-left, and the window beside it must be the ORDER neighbour
+    // (terminal) — never the one that happened to sit there before.
+    const wa = { x: 18, y: 58, width: 1884, height: 1004 };
+    const res = layout({
+        mode: 'snap',
+        snapSide: 'left',
+        parkLeft: true,
+        parkRight: false,
+        workArea: wa,
+        innerGap: 0,
+        winKeys: ['n', 't', 'b'],           // order: nemo, terminal, brave
+        focusIndex: 0,
+        realizedByKey: {
+            n: { x: -858, width: 933 },     // off-view left => the snap fires
+            b: { x: 951, width: 944 },      // physically beside nemo
+            t: { x: 1450, width: 926 },     // physically further right
+        },
+    });
+    assert.strictEqual(res.offset, 0);
+    assert.strictEqual(rectOf(res, 'n').x, wa.x);
+    // ORDER neighbour beside the anchor, not the physical one
+    assert.strictEqual(rectOf(res, 't').x, wa.x + 933);
+    assert.strictEqual(rectOf(res, 't').width, 926);
+    assert.strictEqual(rectOf(res, 'b').x, wa.x + 933 + 926);
+    assert.strictEqual(rectOf(res, 'b').width, 944);
+    // brave is cut on the overflow side (crossing => lowered); terminal keeps
+    // its whole area.
+    assert.deepStrictEqual(res.crossingKeys, ['b']);
+    assert.deepStrictEqual(res.offscreenKeys, []);
+    assert.ok(!res.crossingKeys.includes('t'), 'order neighbour stays fully visible');
+});
+
+// ---------------------------------------------------------------------------
+// Visible-overlap check (v0.702) — the zero-motion gate must not bless a
+// resize-left arrangement
+// ---------------------------------------------------------------------------
+
+const { realizedStripOverlaps } = require('./scrolling-layout');
+
+const VIEW = { viewLeft: 18, viewRight: 1902, tol: 8 };
+
+test('overlap: in order but overlapping (what an interactive resize leaves) is detected', () => {
+    // The user dragged nemo's right edge: nemo keeps its x, gains width, and now
+    // covers the next window in strip order. Order alone would bless this.
+    const rects = {
+        t: { x: 18, width: 926 },      // ends at 944
+        n: { x: 969, width: 933 },     // ends at 1902 (fully visible)
+        b: { x: 1500, width: 400 },    // in order, in view, inside n
+    };
+    assert.ok(realizedStripOverlaps(['t', 'n', 'b'], rects, VIEW));
+});
+
+test('overlap: a valid strip (slots end to end with the inner gap) is not flagged', () => {
+    const rects = {
+        t: { x: 18, width: 926 },
+        n: { x: 969, width: 933 },
+        b: { x: 1911, width: 400 },    // past the viewport: not compared
+    };
+    assert.ok(!realizedStripOverlaps(['t', 'n', 'b'], rects, VIEW));
+});
+
+test('overlap: rounding within tolerance is not an overlap', () => {
+    const rects = {
+        a: { x: 18, width: 926 },   // ends at 944
+        b: { x: 939, width: 400 },  // 5px inside: sub-gap rounding, allowed
+    };
+    assert.ok(!realizedStripOverlaps(['a', 'b'], rects, VIEW));
+    rects.b.x = 935;                // 9px inside: a real overlap
+    assert.ok(realizedStripOverlaps(['a', 'b'], rects, VIEW));
+});
+
+test('overlap: the tolerated hidden park overlap (parked window sharing its copier rect) is skipped', () => {
+    const rects = {
+        p: { x: 969, width: 933 },  // off-view window, copies n's rect by design
+        n: { x: 969, width: 933 },
+    };
+    assert.ok(realizedStripOverlaps(['p', 'n'], rects, VIEW));
+    assert.ok(!realizedStripOverlaps(['p', 'n'], rects, Object.assign({}, VIEW, { parkedKeys: ['p'] })));
+});
+
+test('overlap: pairs where either window is off-view are not "visible" overlap', () => {
+    // A window whose rect does not reach the viewport at all cannot be masking
+    // anything: it is the parked/off-view state, not a visible overlap.
+    const rects = {
+        a: { x: -933, width: 933 },  // ends at 0, entirely left of viewLeft=18
+        b: { x: 18, width: 933 },
+    };
+    assert.ok(!realizedStripOverlaps(['a', 'b'], rects, VIEW));
+    // A rect that still reaches the viewport IS visible, so covering a neighbour is
+    // a visible overlap even when most of it hangs off-screen.
+    rects.a.x = -500;                // 433px inside the viewport
+    assert.ok(realizedStripOverlaps(['a', 'b'], rects, VIEW));
+    // missing data is never treated as overlapping
+    assert.ok(!realizedStripOverlaps(['a', 'b'], { a: null, b: { x: 18, width: 933 } }, VIEW));
+});
+
+test('overlap: same x span but different rows is not a visible overlap', () => {
+    // A stacked pair: the rects collide on x but never cover each other on screen.
+    const rects = {
+        a: { x: 18, y: 58, width: 926, height: 461 },
+        b: { x: 18, y: 543, width: 933, height: 461 },
+    };
+    assert.ok(!realizedStripOverlaps(['a', 'b'], rects, VIEW));
+    // Same rows, so the x collision is a real visible overlap.
+    rects.b.y = 510; // a ends at 519, b starts 9px inside it
+    assert.ok(realizedStripOverlaps(['a', 'b'], rects, VIEW));
+    // Sub-tolerance row rounding is not an overlap.
+    rects.b.y = 515;
+    assert.ok(!realizedStripOverlaps(['a', 'b'], rects, VIEW));
+});
+
+
+// ---------------------------------------------------------------------------
+// Reveal edge shrink (v0.703): fill as it is, shrink only, within the limit
+// ---------------------------------------------------------------------------
+
+const LIVE_WA = { x: 18, y: 58, width: 1884, height: 1004 };
+const LIVE_KEYS = ['747', '147', '608']; // nemo -> terminal -> brave
+const LIVE_RZ = {
+    '747': { x: -125, y: 58, width: 924, height: 1004 },
+    '147': { x: 817, y: 58, width: 1078, height: 1004 },
+    '608': { x: 1829, y: 58, width: 73, height: 1004 },
+};
+const LIVE_OPTS = {
+    winKeys: LIVE_KEYS,
+    workArea: LIVE_WA,
+    columns: 2,
+    innerGap: 18,
+    minWidth: 120,
+    widthOverrides: { '147': 1094, '608': 1173 },
+    realizedByKey: LIVE_RZ,
+    offset: 152,
+    parkLeft: true,
+    parkRight: false,
+};
+
+test('band floor: clamp(width/4, 10, 75) is Muffin\'s mandatory on-screen band', () => {
+    assert.strictEqual(minOnscreenBandPx(1173), 75);
+    assert.strictEqual(minOnscreenBandPx(400), 75);   // 100 -> clamped
+    assert.strictEqual(minOnscreenBandPx(100), 25);
+    assert.strictEqual(minOnscreenBandPx(40), 10);    // 10 -> clamped up
+    assert.strictEqual(minOnscreenBandPx(30), 10);
+    assert.strictEqual(minOnscreenBandPx(0), 0);
+});
+
+test('reveal edge: the live 1+2 state needs 86px, so a 60px limit refuses', () => {
+    const p = computeRevealEdgeShrink(Object.assign({}, LIVE_OPTS, { maxShrinkPx: 60 }));
+    assert.strictEqual(p.qualifies, false);
+    assert.strictEqual(p.side, 'right');
+    assert.strictEqual(p.revealKey, '608');
+    assert.strictEqual(p.bandPx, 75);
+    assert.strictEqual(p.needPx, 93);                 // band + inner gap
+    assert.strictEqual(p.freePx, 7);                  // terminal stops 7px before the edge
+    assert.strictEqual(p.deficitPx, 86);
+    assert.ok(p.reason.includes('over the 60px limit'));
+    assert.deepStrictEqual(p.yields, []);             // reported, not applied
+});
+
+test('reveal edge: within the limit the yield is proportional and never a grow', () => {
+    const p = computeRevealEdgeShrink(Object.assign({}, LIVE_OPTS, { maxShrinkPx: 100 }));
+    assert.strictEqual(p.qualifies, true);
+    assert.strictEqual(p.reason, 'ok');
+    assert.strictEqual(p.yields.length, 2);           // the two in-view windows
+    assert.strictEqual(p.yields.reduce((s, y) => s + y.px, 0), p.deficitPx);
+    for (const y of p.yields) {
+        assert.ok(y.to <= y.from, `${y.key} would grow`);
+        assert.ok(y.to >= LIVE_OPTS.minWidth, `${y.key} below the tile minimum`);
+    }
+});
+
+test('reveal edge: a band region that is already uncovered does nothing', () => {
+    const p = computeRevealEdgeShrink({
+        winKeys: ['a', 'b', 'c'],
+        workArea: { x: 0, y: 0, width: 1920, height: 1040 },
+        columns: 2, innerGap: 18, minWidth: 120,
+        widthOverrides: { a: 960, b: 960, c: 500 },
+        realizedByKey: {
+            a: { x: 0, y: 0, width: 500, height: 1040 },
+            b: { x: 969, y: 0, width: 858, height: 1040 },
+        },
+        offset: 0, maxShrinkPx: 60, parkLeft: true, parkRight: false,
+    });
+    assert.strictEqual(p.qualifies, false);
+    assert.strictEqual(p.deficitPx, 0);
+    assert.strictEqual(p.reason, 'band region already free');
+    assert.deepStrictEqual(p.yields, []);
+});
+
+test('reveal edge: the tile minimum can block the whole yield', () => {
+    const keys = Array.from({ length: 17 }, (_, i) => `w${i}`);
+    const ov = {};
+    for (let i = 0; i < 16; i++) ov[`w${i}`] = 120;
+    ov.w16 = 400;
+    const p = computeRevealEdgeShrink({
+        winKeys: keys,
+        workArea: { x: 0, y: 0, width: 1920, height: 1040 },
+        columns: 2, innerGap: 18, minWidth: 120,
+        widthOverrides: ov, realizedByKey: null, offset: 0, maxShrinkPx: 120,
+        parkLeft: true, parkRight: false,
+    });
+    assert.strictEqual(p.qualifies, false);
+    assert.strictEqual(p.reason, 'the tile minimum blocks the yield');
+    assert.deepStrictEqual(p.yields, []);
+});
+
+test('reveal edge: a window before the visible windows cannot be opened by shrinking', () => {
+    const p = computeRevealEdgeShrink({
+        winKeys: ['a', 'b', 'c'],
+        workArea: { x: 0, y: 0, width: 1920, height: 1040 },
+        columns: 2, innerGap: 18, minWidth: 120,
+        widthOverrides: { a: 1000, b: 1200, c: 1200 },
+        realizedByKey: null, offset: 1000, maxShrinkPx: 60,
+        parkLeft: false, parkRight: true,
+    });
+    assert.strictEqual(p.qualifies, false);
+    assert.strictEqual(p.side, 'left');
+    assert.strictEqual(p.reason, 'cannot be freed by shrinking (the window is before the visible windows; pan instead)');
+    assert.deepStrictEqual(p.yields, []);
+});
+
+test('reveal edge: parking sides are not candidates (the region belongs to the neighbour)', () => {
+    const p = computeRevealEdgeShrink({
+        winKeys: ['a', 'b', 'c'],
+        workArea: { x: 0, y: 0, width: 1920, height: 1040 },
+        columns: 2, innerGap: 18, minWidth: 120,
+        widthOverrides: { a: 960, b: 960, c: 960 },
+        realizedByKey: null, offset: 0, maxShrinkPx: 60,
+        parkLeft: true, parkRight: true,
+    });
+    assert.strictEqual(p.qualifies, false);
+    assert.strictEqual(p.reason, 'no window reaches an overflow edge (band region already free)');
+});
+
+test('reveal edge: applying it holds the pan, so the band region stays free', () => {
+    const plan = computeRevealEdgeShrink(Object.assign({}, LIVE_OPTS, { maxShrinkPx: 100 }));
+    assert.strictEqual(plan.qualifies, true);
+
+    // Apply the plan the way the hotkey does: overrides + a retile that holds the anchor.
+    const applied = Object.assign({}, LIVE_OPTS.widthOverrides);
+    for (const y of plan.yields) applied[y.key] = y.to;
+
+    const res = computeScrollLayout({
+        winKeys: LIVE_KEYS,
+        workArea: LIVE_WA,
+        columns: 2,
+        innerGap: 18,
+        minWidth: 120,
+        widthOverrides: applied,
+        realizedByKey: LIVE_RZ,
+        focusIndex: LIVE_KEYS.indexOf('147'),
+        prevOffset: LIVE_OPTS.offset,
+        mode: 'overflow',
+        holdAnchor: true,
+        parkLeft: true,
+        parkRight: false,
+        screen: { x: 0, y: 0, width: 1920, height: 1080 },
+        monitor: { x: 0, y: 0, width: 1920, height: 1080 },
+        peekPx: 150,
+        minSlicePx: 150,
+        focusRealized: { x: 817, width: 1078 },
+    });
+
+    assert.strictEqual(res.offset, LIVE_OPTS.offset);   // nothing re-panned
+    const br = res.rectByKey['608'];
+    const edge = LIVE_WA.x + LIVE_WA.width;
+    const slice = edge - br.x;                        // what Muffin keeps on screen
+    assert.ok(slice >= plan.bandPx, `band shows ${slice}px, needs ${plan.bandPx}px`);
+    // The in-view windows stop before the band region: the sliver is not covered.
+    const tn = res.rectByKey['147'];
+    assert.ok(tn.x + tn.width <= br.x - LIVE_OPTS.innerGap, 'band region covered by terminal');
+    // The shrink is the whole change: the strip did not grow.
+    const totalApplied = LIVE_KEYS.reduce((s, k) => s + applied[k], 0);
+    const totalBefore = LIVE_KEYS.reduce((s, k) => s + (LIVE_OPTS.widthOverrides[k] || 942), 0);
+    assert.ok(totalApplied < totalBefore, 'the strip grew');
+});
+
+test('reveal edge: without the held anchor the snap re-pan covers the band again', () => {
+    const applied = { '147': 1048, '608': 1173, '747': 902 };
+    const res = computeScrollLayout({
+        winKeys: LIVE_KEYS,
+        workArea: LIVE_WA,
+        columns: 2,
+        innerGap: 18,
+        minWidth: 120,
+        widthOverrides: applied,
+        realizedByKey: LIVE_RZ,
+        focusIndex: 1,
+        prevOffset: LIVE_OPTS.offset,
+        mode: 'snap',
+        snapSide: 'right',
+        parkLeft: true,
+        parkRight: false,
+        screen: { x: 0, y: 0, width: 1920, height: 1080 },
+        monitor: { x: 0, y: 0, width: 1920, height: 1080 },
+        peekPx: 150,
+        minSlicePx: 150,
+    });
+    // The focus lands flush on the right edge => the band window is off-view again.
+    const edge = LIVE_WA.x + LIVE_WA.width;
+    assert.ok(res.rectByKey['147'].x + res.rectByKey['147'].width >= edge - 1);
+    assert.ok(res.crossingKeys.indexOf('608') === -1 && res.offscreenKeys.indexOf('608') >= 0);
+    assert.ok(res.rectByKey['608'].x >= edge);
+});
+
+// v0.704: GRAB-SAFE RETILE. The model places every window by its cumulative
+// strip position, so it can never put a neighbour past the focus: a user-visible
+// swap is only possible when the model is applied while the focus is frozen by a
+// live grab — Muffin records the requested geometry, but the X window stays where
+// the grab holds it, and the neighbours then land around a position the grabbed
+// window cannot occupy. The caller therefore skips the retile while a strip window
+// is grabbed and lets the grab-end force-recompute place the strip in order around
+// the grabbed window's real final position. These cases pin the invariant.
+test('grab-safe: the snap never places a neighbour past the focus (order is preserved)', () => {
+    const keys = ['147', '608'];                 // terminal, brave
+    const wa = { x: 18, y: 58, width: 1884, height: 1004 };
+    const res = computeScrollLayout({
+        winKeys: keys,
+        workArea: wa,
+        columns: 2,
+        innerGap: 18,
+        minWidth: 120,
+        widthOverrides: { '147': 1070, '608': 1173 },
+        realizedByKey: {
+            '147': { x: 18, y: 58, width: 1061, height: 1004 },     // fully visible, left
+            '608': { x: 1732, y: 58, width: 1170, height: 1004 },   // sliver at the right edge
+        },
+        focusIndex: 1,
+        prevOffset: 0,
+        mode: 'snap',
+        snapSide: 'right',
+        parkLeft: true,
+        parkRight: false,
+        screen: { x: 0, y: 0, width: 1920, height: 1080 },
+        monitor: { x: 0, y: 0, width: 1920, height: 1080 },
+        peekPx: 150,
+        minSlicePx: 150,
+    });
+    const edge = wa.x + wa.width;
+    const brave = res.rectByKey['608'];
+    const term = res.rectByKey['147'];
+    assert.ok(Math.abs((brave.x + brave.width) - edge) <= 1, 'focus is not flush on the right edge');
+    assert.ok(term.x < brave.x, 'terminal placed past brave: the strip order inverted');
+    // The strip is wider than the view, so exactly one window is cut — and it is
+    // the one NOT focused, on its own side.
+    assert.ok(term.x < wa.x - 1, 'terminal should be the cut window at the left edge');
+    // The snap WOULD move the focus (from its edge sliver at 1732 to the flush-right
+    // slot at 729). That motion is what a live grab prevents, so applying the model
+    // mid-grab leaves brave where the grab holds it while terminal is placed from the
+    // slot brave cannot reach — the observed swap.
+    assert.ok(brave.x < 1732, 'the snap must move the focus (hence the mid-grab skip)');
+});
+
+test('grab-safe: the pre-grab view is held; the snap flip only belongs to after the grab', () => {
+    const keys = ['147', '608'];                 // terminal, brave
+    const wa = { x: 18, y: 58, width: 1884, height: 1004 };
+    const realized = {
+        '147': { x: 18, y: 58, width: 1061, height: 1004 },      // terminal fully visible, left
+        '608': { x: 1732, y: 58, width: 1170, height: 1004 },    // brave: the edge sliver
+    };
+    const base = {
+        winKeys: keys,
+        workArea: wa,
+        columns: 2,
+        innerGap: 18,
+        minWidth: 120,
+        widthOverrides: { '147': 1061, '608': 1170 },
+        realizedByKey: realized,
+        focusIndex: 1,
+        prevOffset: 0,
+        parkLeft: true,
+        parkRight: false,
+        screen: { x: 0, y: 0, width: 1920, height: 1080 },
+        monitor: { x: 0, y: 0, width: 1920, height: 1080 },
+        peekPx: 150,
+        minSlicePx: 150,
+    };
+
+    // What the user saw before the grab: the focus hold keeps the pan, so terminal
+    // stays fully visible on the left and brave keeps its edge sliver.
+    const held = computeScrollLayout(Object.assign(base, { mode: 'overflow' }));
+    assert.ok(held.offset === 0, 'the held pre-grab pan must not move');
+    assert.ok(Math.abs(held.rectByKey['147'].x - 18) <= 1, 'terminal moved while the view was held');
+
+    // What the snap would do if it ran DURING the grab: brave cannot move (the grab
+    // holds it), so the flip lands on terminal alone — its visible slot is replaced
+    // by the position derived from a slot brave can never reach. That is the swap,
+    // and it is why the retile is skipped until the grab ends.
+    const snap = computeScrollLayout(Object.assign(base, { mode: 'snap', snapSide: 'right' }));
+    assert.ok(snap.offset > held.offset, 'the snap re-panned the strip');
+    assert.ok(snap.rectByKey['147'].x < wa.x - 1, 'terminal cut at the left edge by the snap');
+    assert.ok(held.rectByKey['147'].x !== snap.rectByKey['147'].x,
+        'the mid-grab retile re-places the only movable window');
+});
+
+// v0.704: PUSH-ON-RESIZE. The resized window keeps the position the grab left it
+// at; the rest of the strip is placed end-to-end around it, so the width it gains
+// pushes the neighbours away from it. Both cases the user described:
+//   - brave (last) expanding pushes terminal and nemo to the left;
+//   - terminal (middle) expanding toward the right pushes brave right by the same.
+const PUSH_WA = { x: 18, y: 58, width: 1884, height: 1004 };
+const pushCall = (opts) => computeScrollLayout(Object.assign({
+    winKeys: ['747', '147', '608'],          // nemo -> terminal -> brave
+    workArea: PUSH_WA,
+    columns: 2,
+    innerGap: 18,
+    minWidth: 120,
+    parkLeft: true,
+    parkRight: false,
+    screen: { x: 0, y: 0, width: 1920, height: 1080 },
+    monitor: { x: 0, y: 0, width: 1920, height: 1080 },
+    peekPx: 150,
+    minSlicePx: 150,
+}, opts));
+
+test('push: the resized window keeps its position and pushes earlier windows left', () => {
+    const before = pushCall({
+        realizedByKey: {
+            '747': { x: -700, y: 58, width: 760, height: 1004 },
+            '147': { x: 352, y: 58, width: 1078, height: 1004 },
+            '608': { x: 1121, y: 58, width: 1187, height: 1004 },
+        },
+        focusIndex: 2,
+        prevOffset: 700,
+        mode: 'snap',
+        snapSide: 'right',
+        pushKey: '608',
+    });
+    // The drag grew brave by 400px at its left edge: origin moves left, width grows.
+    const after = pushCall({
+        realizedByKey: {
+            '747': { x: -700, y: 58, width: 760, height: 1004 },
+            '147': { x: 352, y: 58, width: 1078, height: 1004 },
+            '608': { x: 721, y: 58, width: 1587, height: 1004 },
+        },
+        focusIndex: 2,
+        prevOffset: before.offset,
+        mode: 'snap',
+        snapSide: 'right',
+        pushKey: '608',
+    });
+    // The model reproduces the anchor's own position in both passes (that is what a
+    // grabbed window cannot do when the snap re-anchors it on the screen edge).
+    assert.ok(before.rectByKey['608'].x === 1121 && after.rectByKey['608'].x === 721,
+        'the anchor must be placed where the user left it');
+    const dTerm = after.rectByKey['147'].x - before.rectByKey['147'].x;
+    const dNemo = after.rectByKey['747'].x - before.rectByKey['747'].x;
+    assert.ok(dTerm === -400 && dNemo === -400,
+        `neighbours must be pushed left by the width gained (terminal ${dTerm}, nemo ${dNemo})`);
+    // Pushed far enough, terminal leaves the work area: the push "pushes it off".
+    assert.ok(after.rectByKey['147'].x < PUSH_WA.x, 'terminal should be pushed past the left edge');
+});
+
+test('push: a middle window expanding toward the right pushes the later windows right', () => {
+    const before = pushCall({
+        realizedByKey: {
+            '747': { x: -733, y: 58, width: 760, height: 1004 },
+            '147': { x: 18, y: 58, width: 1078, height: 1004 },
+            '608': { x: 1105, y: 58, width: 1187, height: 1004 },
+        },
+        focusIndex: 1,
+        prevOffset: 760,
+        mode: 'snap',
+        snapSide: 'left',
+        pushKey: '147',
+    });
+    const after = pushCall({
+        realizedByKey: {
+            '747': { x: -733, y: 58, width: 760, height: 1004 },
+            '147': { x: 18, y: 58, width: 1278, height: 1004 },
+            '608': { x: 1105, y: 58, width: 1187, height: 1004 },
+        },
+        focusIndex: 1,
+        prevOffset: before.offset,
+        mode: 'snap',
+        snapSide: 'left',
+        pushKey: '147',
+    });
+    // Terminal keeps its position (it is the anchor); brave is pushed as much as
+    // terminal gained. nemo is before the anchor and the growth is away from it.
+    assert.ok(after.rectByKey['147'].x === before.rectByKey['147'].x, 'the anchor moved');
+    assert.ok(after.rectByKey['608'].x - before.rectByKey['608'].x === 200,
+        'brave must be pushed right by exactly what terminal gained');
+    assert.ok(after.rectByKey['747'].x === before.rectByKey['747'].x,
+        'a window on the far side of the growth must not move');
+});
+
+test('push: a pushed window stays pushed (no park-on-edge copy)', () => {
+    const res = pushCall({
+        realizedByKey: {
+            '747': { x: -1200, y: 58, width: 760, height: 1004 },
+            '147': { x: 352, y: 58, width: 1078, height: 1004 },
+            '608': { x: 1121, y: 58, width: 1187, height: 1004 },
+        },
+        focusIndex: 2,
+        prevOffset: 700,
+        mode: 'snap',
+        snapSide: 'right',
+        pushKey: '608',
+    });
+    assert.ok(res.offscreenKeys.indexOf('747') >= 0, 'nemo must be reported off-view');
+    assert.ok(res.rectByKey['747'].x < PUSH_WA.x, 'nemo keeps its pushed position, not the edge rect');
+    assert.ok(res.rectByKey['747'].x !== res.rectByKey['147'].x,
+        'the pushed window must not copy the edge window rect');
+});
+
+// ---------------------------------------------------------------------------
+// v0.706: pass-4 push safety (the "hover shoves the focus onto a neighbour" bug)
+// ---------------------------------------------------------------------------
+
+test('v0.706: minimize-offscreen disables the pass-4 push (ghost neighbours are not obstacles)', () => {
+    // Same geometry as the v0.693 park/overflow test above (w1 cut on the
+    // parking side, focus w2 pushed to x=1000 when the clamped neighbour is
+    // really on screen) — but with minimize-offscreen ON the cut neighbour is
+    // minimized with a ghost, has no on-screen rect, and the push must stand
+    // down: the focused window keeps its anchor spot (zero motion on hover).
+    const opts = {
+        mode: 'overflow',
+        parkLeft: true,
+        parkRight: false,
+        winKeys: ['w0', 'w1', 'w2'],
+        focusIndex: 2,
+        prevOffset: 0,
+        columns: 3,
+        widthOverrides: { w0: 1920, w1: 1000, w2: 1000 },
+        minimizeOffscreen: true,
+    };
+    const res = layout(opts);
+    assert.strictEqual(rectOf(res, 'w2').x, 920, 'focus keeps its anchor spot, no phantom push');
+    const resOld = layout(Object.assign({}, opts, { minimizeOffscreen: false }));
+    assert.strictEqual(rectOf(resOld, 'w2').x, 1000, 'setting off keeps the v0.693 push');
+});
+
+test('v0.706: hovered focus keeps its realized spot, no overlap with the in-view neighbour', () => {
+    // User repro shape: strip [wide, focus, cut-right], focus fully visible.
+    // The cut-right neighbour used to become a flush-right obstacle and shove
+    // the focus left ON TOP of the wide neighbour (nemo onto Brave).
+    const res = layout({
+        mode: 'overflow',
+        winKeys: ['w0', 'w1', 'w2'],
+        focusIndex: 1,
+        prevOffset: 0,
+        columns: 2,
+        minimizeOffscreen: true,
+        realizedByKey: {
+            w0: { x: 0, width: 950 },
+            w1: { x: 950, width: 600 },
+            w2: { x: 1550, width: 600 },
+        },
+        focusRealized: { x: 950, width: 600 },
+    });
+    const r0 = rectOf(res, 'w0');
+    const r1 = rectOf(res, 'w1');
+    assert.strictEqual(r1.x, 950, 'focus stays where it was realized');
+    assert.ok(r1.x + r1.width <= r0.x + r0.width + 1 || r0.x + r0.width <= r1.x + 1,
+        'focus must not overlap the in-view neighbour');
+});
+
+test('v0.706: a push that would land on another window reverts (old lower/park mode)', () => {
+    // With the setting off the v0.693 push still runs, but it may never trade
+    // one overlap for a worse one: the pushed spot overlaps w0 here, so the
+    // push reverts and the focus keeps its anchor rect.
+    const res = layout({
+        mode: 'overflow',
+        winKeys: ['w0', 'w1', 'w2'],
+        focusIndex: 1,
+        prevOffset: 0,
+        columns: 2,
+        widthOverrides: { w0: 900, w1: 600, w2: 600 },
+    });
+    const r0 = rectOf(res, 'w0');
+    const r1 = rectOf(res, 'w1');
+    assert.strictEqual(r1.x, 900, 'push reverted: focus keeps its anchor spot');
+    assert.ok(!(r1.x < r0.x + r0.width && r0.x < r1.x + r1.width),
+        'no overlap between focus and the in-view neighbour');
+});
+
+// ---------------------------------------------------------------------------
+// v0.707: strip-order fallback sorts by PHYSICAL position, not sequence key.
+//   The session reset nulls the persisted order on every cinnamon restart and
+//   Muffin reassigns the stable-sequence keys, so a key sort has no relationship
+//   to the user's arrangement. The live bug: restoring the ghosted Nemo dropped
+//   it mid-strip (between Brave and Terminal) instead of back into its arranged
+//   leftmost slot, because the fallback sorted by the reassigned keys.
+// ---------------------------------------------------------------------------
+
+test('order: physical x decides the strip order even when keys disagree (the Nemo ghost-restore bug)', () => {
+    // Live arrangement: Nemo leftmost, Terminal middle, Brave rightmost — but the
+    // reassigned keys sort Brave FIRST and Nemo last. A key sort would put Nemo
+    // mid/last-strip; the x sort must recover [nemo, terminal, brave].
+    const wins = [
+        { rect: { x: 2919, y: 90 }, key: 6 },   // terminal (physically middle)
+        { rect: { x: 3500, y: 90 }, key: 1 },   // brave (physically right, lowest key)
+        { rect: { x: 2397, y: 90 }, key: 5 },   // nemo (physically left, highest-ish key)
+    ];
+    const sorted = wins.slice().sort(compareWindowsByPosition);
+    assert.deepStrictEqual(sorted.map(w => w.key), [5, 6, 1],
+        'order must follow x positions: nemo, terminal, brave');
+});
+
+test('order: equal x falls back to y, then to the numeric key', () => {
+    // Same x: the upper window sorts first.
+    const byY = [{ rect: { x: 100, y: 500 }, key: 9 }, { rect: { x: 100, y: 90 }, key: 2 }]
+        .slice().sort(compareWindowsByPosition);
+    assert.deepStrictEqual(byY.map(w => w.key), [2, 9]);
+    // Same x AND y: deterministic numeric-key tie-break.
+    const byKey = [{ rect: { x: 100, y: 90 }, key: 7 }, { rect: { x: 100, y: 90 }, key: 3 }]
+        .slice().sort(compareWindowsByPosition);
+    assert.deepStrictEqual(byKey.map(w => w.key), [3, 7]);
+});
+
+test('order: a window with no readable frame falls back to the key, never crashes', () => {
+    // An unmapped window can have no frame rect. When EITHER side lacks a rect
+    // the comparator falls back to the numeric key, so the sort stays total and
+    // deterministic instead of throwing or NaN-ordering.
+    // Two unreadable frames: pure key tie-break.
+    const nulls = [{ rect: null, key: 4 }, { rect: null, key: 1 }]
+        .slice().sort(compareWindowsByPosition);
+    assert.deepStrictEqual(nulls.map(w => w.key), [1, 4], 'null-rect windows order by key');
+    // Mixed readable/unreadable: still a total, stable order (no crash, no NaN).
+    const mixed = [
+        { rect: null, key: 4 },
+        { rect: { x: 500, y: 90 }, key: 8 },
+        { rect: null, key: 1 },
+    ].slice().sort(compareWindowsByPosition);
+    assert.strictEqual(mixed.length, 3);
+    // The fallback is the key, so with 1 < 4 < 8 the order is fully determined.
+    assert.deepStrictEqual(mixed.map(w => w.key), [1, 4, 8]);
+});
+
+test('order: sorting is stable and order-independent (input permutation gives the same strip)', () => {
+    // The strip order must not depend on the order the windows were discovered in.
+    const a = { rect: { x: 2397, y: 90 }, key: 5 };
+    const b = { rect: { x: 2919, y: 90 }, key: 6 };
+    const c = { rect: { x: 3500, y: 90 }, key: 1 };
+    const p1 = [a, b, c].slice().sort(compareWindowsByPosition).map(w => w.key);
+    const p2 = [c, a, b].slice().sort(compareWindowsByPosition).map(w => w.key);
+    const p3 = [b, c, a].slice().sort(compareWindowsByPosition).map(w => w.key);
+    assert.deepStrictEqual(p1, [5, 6, 1]);
+    assert.deepStrictEqual(p2, p1);
+    assert.deepStrictEqual(p3, p1);
+});

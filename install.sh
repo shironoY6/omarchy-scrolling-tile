@@ -1,0 +1,263 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# omarchy-scrolling-tile installer (Cinnamon extension)
+# File: install.sh
+# Brief: Installs the scrolling-strip tiling engine (with optional
+#        macOS-style hotkeys). Copies (or symlinks) this folder into Cinnamon's extensions
+#        directory and registers it in the enabled-extensions gsettings key.
+#
+# Usage:
+#   ./install.sh                  # default: copy via rsync + enable
+#   ./install.sh --copy           # same as default
+#   ./install.sh --symlink        # dev mode: symlink repo into extensions dir
+#   ./install.sh --no-hotkeys     # seed enableHotkeys=false (keyless engine)
+#   ./install.sh --remove         # uninstall: remove folder + gsettings entry
+#   ./install.sh --help
+#
+# Notes:
+# - After installing, restart Cinnamon (X11): `cinnamon --replace`
+# - enableHotkeys can be flipped later in System Settings -> Extensions.
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR"
+
+MODE="copy"
+NO_HOTKEYS="0"
+REMOVE="0"
+
+for arg in "$@"; do
+  case "$arg" in
+    --copy) MODE="copy" ;;
+    --symlink|--link|--dev) MODE="symlink" ;;
+    --no-hotkeys|--keyless) NO_HOTKEYS="1" ;;
+    --remove|--uninstall) REMOVE="1" ;;
+    -h|--help)
+      sed -n '1,25p' "$0"
+      exit 0
+      ;;
+    *)
+      echo "Unknown argument: $arg"
+      echo "Run: $0 --help"
+      exit 2
+      ;;
+  esac
+done
+
+if [[ ! -f "$SCRIPT_DIR/metadata.json" ]]; then
+  echo "ERROR: metadata.json not found in: $SCRIPT_DIR"
+  echo "Run this from the omarchy-scrolling-tile folder."
+  exit 1
+fi
+
+UUID="$(
+  python3 - <<'PY' 2>/dev/null || true
+import json
+with open("metadata.json","r",encoding="utf-8") as f:
+    print(json.load(f).get("uuid",""))
+PY
+)"
+if [[ -z "$UUID" ]]; then
+  echo "ERROR: could not read uuid from metadata.json"
+  exit 1
+fi
+
+DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+DEST_BASE="$DATA_HOME/cinnamon/extensions"
+DEST="$DEST_BASE/$UUID"
+SPICE_DIR="$HOME/.config/cinnamon/spices/$UUID"
+SPICE_FILE="$SPICE_DIR/$UUID.json"
+
+# ---- gsettings helpers (enabled-extensions list) ----
+gsettings_add_uuid() {
+  python3 - "$UUID" <<'PY'
+import ast, subprocess, sys
+uuid = sys.argv[1]
+out = subprocess.run(['gsettings', 'get', 'org.cinnamon', 'enabled-extensions'],
+                     capture_output=True, text=True).stdout.strip()
+try:
+    lst = ast.literal_eval(out)
+    if not isinstance(lst, list): lst = []
+except Exception:
+    lst = []
+if uuid not in lst:
+    lst.append(uuid)
+    subprocess.run(['gsettings', 'set', 'org.cinnamon', 'enabled-extensions', str(lst)],
+                   check=True)
+    print(f"enabled-extensions += {uuid}")
+else:
+    print(f"already enabled: {uuid}")
+PY
+}
+
+gsettings_remove_uuid() {
+  python3 - "$UUID" <<'PY'
+import ast, subprocess, sys
+uuid = sys.argv[1]
+out = subprocess.run(['gsettings', 'get', 'org.cinnamon', 'enabled-extensions'],
+                     capture_output=True, text=True).stdout.strip()
+try:
+    lst = ast.literal_eval(out)
+    if not isinstance(lst, list): lst = []
+except Exception:
+    lst = []
+if uuid in lst:
+    lst.remove(uuid)
+    subprocess.run(['gsettings', 'set', 'org.cinnamon', 'enabled-extensions', str(lst)],
+                   check=True)
+    print(f"enabled-extensions -= {uuid}")
+else:
+    print(f"not in enabled-extensions: {uuid}")
+PY
+}
+
+# ---- translations (same mechanism as `cinnamon-xlet-makepot --install`:
+# po/<lang>.po -> ~/.local/share/locale/<lang>/LC_MESSAGES/<uuid>.mo;
+# Cinnamon's settings dialog translates via the gettext domain named by
+# the uuid, see cinnamon-settings/bin/ExtensionCore.py) ----
+LOCALE_DIR="$DATA_HOME/locale"
+
+install_translations() {
+  if [[ ! -d "$SCRIPT_DIR/po" ]]; then
+    return 0
+  fi
+  if ! command -v msgfmt >/dev/null 2>&1; then
+    echo "NOTE: msgfmt not found (package 'gettext'); skipping translations."
+    return 0
+  fi
+  local n=0 po lang
+  for po in "$SCRIPT_DIR"/po/*.po; do
+    [[ -e "$po" ]] || continue
+    lang="$(basename "$po" .po)"
+    mkdir -p "$LOCALE_DIR/$lang/LC_MESSAGES"
+    if msgfmt -c "$po" -o "$LOCALE_DIR/$lang/LC_MESSAGES/$UUID.mo"; then
+      n=$((n+1))
+    fi
+  done
+  if [[ "$n" -gt 0 ]]; then
+    echo "Installed $n translation file(s) into $LOCALE_DIR (session language decides what the settings dialog shows)."
+  fi
+}
+
+remove_translations() {
+  [[ -d "$LOCALE_DIR" ]] || return 0
+  local mo removed=0
+  for mo in "$LOCALE_DIR"/*/LC_MESSAGES/"$UUID".mo; do
+    [[ -e "$mo" ]] || continue
+    rm -f "$mo"
+    removed=$((removed+1))
+  done
+  if [[ "$removed" -gt 0 ]]; then
+    echo "Removed $removed translation file(s)."
+  fi
+}
+
+# ---- uninstall ----
+if [[ "$REMOVE" == "1" ]]; then
+  if [[ -e "$DEST" || -L "$DEST" ]]; then
+    echo "Removing: $DEST"
+    rm -rf "$DEST"
+    echo "Removed."
+  else
+    echo "Nothing to remove at: $DEST"
+  fi
+  remove_translations
+  gsettings_remove_uuid
+  echo "Repo and user settings/config are untouched."
+  exit 0
+fi
+
+# ---- install ----
+mkdir -p "$DEST_BASE"
+
+echo "Repo:  $SCRIPT_DIR"
+echo "UUID:  $UUID"
+echo "Dest:  $DEST"
+echo "Mode:  $MODE"
+
+if [[ "$MODE" == "symlink" ]]; then
+  rm -rf "$DEST"
+  ln -s "$SCRIPT_DIR" "$DEST"
+  echo "Symlink created."
+else
+  mkdir -p "$DEST"
+  rsync -a --delete \
+    --exclude '.git/' \
+    --exclude '.github/' \
+    --exclude '.vscode/' \
+    --exclude '*.swp' \
+    --exclude '*~' \
+    --exclude '__pycache__/' \
+    "$SCRIPT_DIR/" "$DEST/"
+  echo "Files copied."
+fi
+
+# ---- optional: seed keyless mode ----
+if [[ "$NO_HOTKEYS" == "1" ]]; then
+  mkdir -p "$SPICE_DIR"
+  python3 - "$SPICE_FILE" <<'PY'
+import json, os, sys
+path = sys.argv[1]
+data = {}
+if os.path.exists(path):
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+    except Exception:
+        data = {}
+entry = data.get('enableHotkeys')
+if not isinstance(entry, dict):
+    entry = {}
+entry['type'] = 'checkbox'
+entry.setdefault('default', True)
+entry['value'] = False
+data['enableHotkeys'] = entry
+with open(path, 'w', encoding='utf-8') as f:
+    json.dump(data, f, indent=4)
+print(f"seeded enableHotkeys=false in {path}")
+PY
+fi
+
+gsettings_add_uuid
+install_translations
+
+cat <<EOF
+
+Next steps:
+1) Restart Cinnamon (X11): cinnamon --replace
+   (or toggle the extension in System Settings -> Extensions)
+
+2) Configure:
+   System Settings -> Extensions -> "omarchy-scrolling-tile" -> Configure
+   (hotkeys: enableHotkeys checkbox + per-action keybindings)
+
+Installed to:
+  $DEST
+
+EOF
+
+# ---- Optional Cinnamon restart prompt (X11 only, interactive only) ----
+SESSION_TYPE="${XDG_SESSION_TYPE:-unknown}"
+can_restart="0"
+if [[ "$SESSION_TYPE" == "x11" ]] && command -v cinnamon >/dev/null 2>&1; then
+  can_restart="1"
+fi
+
+if [[ -t 0 ]]; then
+  if [[ "$can_restart" == "1" ]]; then
+    echo "Cinnamon session type: $SESSION_TYPE"
+    read -r -p "Restart Cinnamon now? [y/N] " ans
+    ans="${ans:-N}"
+    if [[ "$ans" =~ ^[Yy]$ ]]; then
+      echo "Restarting Cinnamon (X11) ..."
+      nohup cinnamon --replace >/tmp/omarchy-scrolling-tile-cinnamon-replace.log 2>&1 &
+      disown || true
+      echo "Requested Cinnamon restart. Log: /tmp/omarchy-scrolling-tile-cinnamon-replace.log"
+    else
+      echo "Skipped. If needed: cinnamon --replace"
+    fi
+  else
+    echo "Cinnamon restart not offered (session type: $SESSION_TYPE)."
+  fi
+else
+  echo "Non-interactive install: skipping Cinnamon restart prompt."
+fi
