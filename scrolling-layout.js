@@ -1136,32 +1136,36 @@ function clampPinRect(rect, workArea) {
 }
 
 /**
- * v0.723: MANUAL REPOSITION layout. The pinned window keeps its dropped rect
- * EXACTLY (clamped to the work area, no inner-gap padding — "stays exactly
- * where dropped"); the other strip windows reflow around it keeping their
- * relative order: windows earlier in the strip order go to the LEFT side,
- * later ones to the RIGHT side, each side filling its space end-to-end (no
- * gaps). No reorder happens here — the strip order in, the strip order out.
+ * v0.723/v0.724: MANUAL REPOSITION layout. The pinned window keeps its dropped
+ * rect EXACTLY (clamped to the work area, no inner-gap padding — "stays
+ * exactly where dropped"); the other strip windows reflow around it keeping
+ * their relative order: windows earlier in the strip order go to the LEFT
+ * side, later ones to the RIGHT side. No reorder happens here — the strip
+ * order in, the strip order out.
  *
- * Widths per side: a learned width override wins (clamped to the side's
- * space, never grown beyond it); the remaining windows split the leftover
- * evenly. If the overrides alone overflow the side they scale down toward
- * the tile minimum (park-mode rule) so the unfixed windows keep a slot.
- * Containment: a window that cannot reach the minimum inside its side's
- * space parks (offscreenKeys) — the ones furthest from the pin go first,
- * copying the nearest placed neighbour's rect wholesale so nothing ever
- * leaves the monitor.
+ * v0.724: neighbour widths are KEPT, never refit. Width priority: a learned
+ * override, else the window's realized frame width, else an even split of the
+ * side's leftover (tile minimum as floor). Nothing stretches to fill space:
+ * a side whose kept widths undershoot leaves the gap at its OUTER edge; a
+ * side that overflows reports the windows still intersecting the work area
+ * as crossing (the caller minimizes them and shows their visible sliver as a
+ * ghost), and windows landing fully outside the view park (offscreenKeys) —
+ * placement is monotonic outward, so once one window is fully off-view every
+ * window beyond it on that side parks too. Parked windows copy the nearest
+ * placed neighbour's rect wholesale (or the pin's rect when there is none),
+ * so nothing ever leaves the monitor.
  *
  * The focused window is NOT special here: the pin IS the arrangement and the
- * planner takes no focus input. Windows that do not fit the pinned rect's
- * side simply park.
+ * planner takes no focus input.
  *
  * @param {object} opts
  * @param {*[]} opts.winKeys strip keys, in strip order
  * @param {{x:number,y:number,width:number,height:number}} opts.workArea
  * @param {number} opts.innerGap inner gap px (padding for the neighbours only)
- * @param {number} opts.minWidth minimum tile width px
+ * @param {number} opts.minWidth minimum tile width px (floor for even splits only)
  * @param {?Object} opts.widthOverrides learned width overrides (key -> px)
+ * @param {?Object} opts.realizedWidths realized frame widths (key -> px);
+ *        windows with neither an override nor a realized width split the leftover
  * @param {string} opts.pinnedKey the pinned window's key
  * @param {{x:number,y:number,width:number,height:number}} opts.pinnedRect dropped frame rect (absolute)
  * @returns {?{rectByKey: Object, keysInOrder: string[], offset: number, offscreenKeys: string[], crossingKeys: string[]}}
@@ -1181,6 +1185,7 @@ function computeRepositionLayout(opts) {
     const minW = Math.max(40, Math.floor(Number(o.minWidth) || 40));
     const innerGap = Math.max(0, Math.floor(Number(o.innerGap) || 0));
     const overrides = (o.widthOverrides && typeof o.widthOverrides === 'object') ? o.widthOverrides : null;
+    const realized = (o.realizedWidths && typeof o.realizedWidths === 'object') ? o.realizedWidths : null;
 
     const out = { rectByKey: Object.create(null), keysInOrder: [], offset: 0, offscreenKeys: [], crossingKeys: [] };
     for (let j = 0; j < n; j++) out.keysInOrder.push(String(keys[j]));
@@ -1200,97 +1205,80 @@ function computeRepositionLayout(opts) {
         sides[j < pinIdx ? 0 : 1].idxs.push(j);
     }
 
+    const viewL = wa.x;
+    const viewR = wa.x + wa.width;
+    const EPS = 1;
+
     for (const side of sides) {
         const m = side.idxs.length;
         if (!m) continue;
         const space = Math.max(0, side.space);
 
-        // Pass 1: widths. Overrides win (clamped to the side), the rest
-        // share the leftover evenly; overrides overflowing the side scale
-        // down toward minW so the unfixed windows keep a slot.
+        // Pass 1: KEPT widths (v0.724). An override wins, else the realized
+        // frame width; only windows with neither split the side's leftover
+        // evenly (minW as floor). Kept widths are never clamped or squeezed
+        // into the side: overflow is handled by the visibility containment
+        // below, not by a refit.
         const widths = new Array(m).fill(0);
         let fixed = 0;
         let unf = 0;
         for (let i = 0; i < m; i++) {
-            const ow = Math.floor(Number(overrides ? overrides[String(keys[side.idxs[i]])] : 0));
-            if (Number.isFinite(ow) && ow > 0) {
-                widths[i] = Math.max(minW, Math.min(space, ow));
-                fixed += widths[i];
-            } else unf++;
+            const k = String(keys[side.idxs[i]]);
+            let wpx = 0;
+            const ow = Math.floor(Number(overrides ? overrides[k] : 0));
+            if (Number.isFinite(ow) && ow > 0) wpx = ow;
+            else {
+                const rw = Math.floor(Number(realized ? realized[k] : 0));
+                if (Number.isFinite(rw) && rw > 0) wpx = rw;
+            }
+            if (wpx > 0) { widths[i] = wpx; fixed += wpx; }
+            else unf++;
         }
         if (unf > 0) {
-            let avail = space - fixed;
-            if (fixed > 0 && avail < unf * minW) {
-                const scale = Math.max(0, space - unf * minW) / fixed;
-                fixed = 0;
-                for (let i = 0; i < m; i++) {
-                    if (widths[i]) { widths[i] = Math.max(minW, Math.floor(widths[i] * scale)); fixed += widths[i]; }
-                }
-                avail = space - fixed;
-            }
-            const unfW = Math.max(minW, Math.floor(avail / unf));
+            const unfW = Math.max(minW, Math.floor((space - fixed) / unf));
             for (let i = 0; i < m; i++) if (!widths[i]) widths[i] = unfW;
         }
 
-        // Pass 2: containment. While the minimum total still exceeds the
-        // side's space, park from the FAR end (furthest from the pin) —
-        // that is where the overflow would stick out.
-        let total = 0;
-        for (let i = 0; i < m; i++) total += widths[i];
-        let lo = 0;
-        let hi = m - 1;
+        // Pass 2: placement outward from the pin with VISIBILITY containment
+        // (v0.724 replaces the old space-based park + fill-exactly passes).
+        // Placement is monotonic: a window whose rect lands fully outside the
+        // view parks, and every window beyond it on this side parks too (its
+        // rect can only be further out). Windows that still intersect the view
+        // but reach past the work area stay placed and are reported as
+        // crossing — the caller minimizes them and shows their visible sliver
+        // as a ghost. An undershooting side simply leaves its gap at the
+        // outer edge.
         const parkedIdx = [];
-        while (total > space && lo <= hi) {
-            const far = (side.dir === 'left') ? lo : hi;
-            total -= widths[far];
-            widths[far] = 0;
-            parkedIdx.push(far);
-            if (side.dir === 'left') lo++; else hi--;
-        }
-
-        // Pass 3: fill exactly. Parking freed space the side would otherwise
-        // show as wallpaper: the placed windows stretch to fill it (overrides
-        // keep their width, the unfixed ones split the remainder evenly).
-        let placedFixed = 0;
-        let placedUnfixed = 0;
-        const hasOv = new Array(m).fill(false);
-        for (let i = 0; i < m; i++) {
-            if (!widths[i]) continue;
-            const ow = Math.floor(Number(overrides ? overrides[String(keys[side.idxs[i]])] : 0));
-            if (Number.isFinite(ow) && ow > 0) { hasOv[i] = true; placedFixed += widths[i]; }
-            else placedUnfixed++;
-        }
-        if (placedUnfixed > 0) {
-            const unfW = Math.max(1, Math.floor((space - placedFixed) / placedUnfixed));
-            for (let i = 0; i < m; i++) {
-                if (widths[i] && !hasOv[i]) widths[i] = unfW;
-            }
-        }
-
-        // Pass 4: placement, end-to-end from the pin outward. Parked windows
-        // copy the nearest placed neighbour's rect wholesale (fake position —
-        // the caller minimizes them); with no placed neighbour on the side
-        // they copy the pin rect.
         let nearest = null;
         if (side.dir === 'left') {
             let edge = pinRect.x;
             for (let i = m - 1; i >= 0; i--) {
-                if (!widths[i]) continue;
-                if (!nearest) nearest = { x: edge - widths[i], y: wa.y, width: widths[i], height: wa.height };
+                const k = String(keys[side.idxs[i]]);
                 const rect = { x: edge - widths[i], y: wa.y, width: widths[i], height: wa.height };
-                out.rectByKey[String(keys[side.idxs[i]])] = applyInnerGapsToRect(rect, wa, innerGap);
+                if (rect.x + rect.width <= viewL) { parkedIdx.push(i); continue; }
+                if (!nearest) nearest = rect;
+                out.rectByKey[k] = applyInnerGapsToRect(rect, wa, innerGap);
+                const pr = out.rectByKey[k];
+                if (pr.x < viewL - EPS || pr.x + pr.width > viewR + EPS) out.crossingKeys.push(k);
                 edge = rect.x;
             }
         } else {
             let edge = pinRect.x + pinRect.width;
             for (let i = 0; i < m; i++) {
-                if (!widths[i]) continue;
-                if (!nearest) nearest = { x: edge, y: wa.y, width: widths[i], height: wa.height };
+                const k = String(keys[side.idxs[i]]);
                 const rect = { x: edge, y: wa.y, width: widths[i], height: wa.height };
-                out.rectByKey[String(keys[side.idxs[i]])] = applyInnerGapsToRect(rect, wa, innerGap);
-                edge += widths[i];
+                if (rect.x >= viewR) { parkedIdx.push(i); continue; }
+                if (!nearest) nearest = rect;
+                out.rectByKey[k] = applyInnerGapsToRect(rect, wa, innerGap);
+                const pr = out.rectByKey[k];
+                if (pr.x < viewL - EPS || pr.x + pr.width > viewR + EPS) out.crossingKeys.push(k);
+                edge = rect.x + rect.width;
             }
         }
+
+        // Parked windows copy the nearest placed neighbour's rect wholesale
+        // (fake position — the caller minimizes them); with no placed
+        // neighbour on the side they copy the pin rect.
         const parkRect = nearest || { x: pinRect.x, y: pinRect.y, width: pinRect.width, height: pinRect.height };
         for (const i of parkedIdx) {
             const k = String(keys[side.idxs[i]]);

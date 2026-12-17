@@ -29,6 +29,18 @@ function currentEventSuperHeld() {
     return false;
 }
 
+// Diagnostics: the RAW modifier state of the event current in the grab-op-end
+// handler (-1 when there is no event). Lets the debug log tell a genuine
+// Super drag from a misread one.
+function currentEventModifierState() {
+    try {
+        const ev = Clutter.get_current_event();
+        if (ev && typeof ev.get_state === 'function')
+            return ev.get_state();
+    } catch (e) {}
+    return -1;
+}
+
 function isResizeGrabOp(op) {
     try {
         if (Meta.GrabOp.RESIZING !== undefined && op === Meta.GrabOp.RESIZING) return true;
@@ -82,7 +94,7 @@ function connectWindowGrabs(signalManager, handlers) {
         }
 
         if (isMoveGrabOp(op)) {
-            try { if (typeof h.onMoveEnd === 'function') h.onMoveEnd(window, op, currentEventSuperHeld()); } catch (e) {}
+            try { if (typeof h.onMoveEnd === 'function') h.onMoveEnd(window, op, currentEventSuperHeld(), currentEventModifierState()); } catch (e) {}
             return Clutter.EVENT_PROPAGATE;
         }
 
@@ -90,5 +102,5 @@ function connectWindowGrabs(signalManager, handlers) {
     });
 }
 
-module.exports = { connectWindowGrabs, isResizeGrabOp, isMoveGrabOp, currentEventSuperHeld };
+module.exports = { connectWindowGrabs, isResizeGrabOp, isMoveGrabOp, currentEventSuperHeld, currentEventModifierState };
 /* window-grabs.js END */

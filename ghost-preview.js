@@ -176,6 +176,10 @@ class GhostPreview {
 
     _place(g, slice, target) {
         try {
+            // Remember the slice rect: v0.724 Super+drop hit-tests the drop
+            // point against it (aim at what you see — a drop centered on a
+            // ghost slice reorders against that window).
+            g.slice = { x: slice.x, y: slice.y, width: slice.width, height: slice.height };
             g.box.set_position(slice.x, slice.y);
             g.box.set_size(Math.max(1, Math.floor(slice.width)), Math.max(1, Math.floor(slice.height)));
             let fr = null;
@@ -228,6 +232,14 @@ class GhostPreview {
                 g.clone.set_position(ox, oy);
             }
         } catch (e) {}
+    }
+
+    // v0.724: the on-screen slice rect of the ghost for `key`, or null when
+    // no ghost is showing. Callers use this to hit-test pointer drops against
+    // minimized windows' visible slivers.
+    sliceOf(key) {
+        const g = this._ghosts[String(key)];
+        return (g && g.slice) ? g.slice : null;
     }
 
     destroy(key) {

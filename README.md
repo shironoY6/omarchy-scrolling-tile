@@ -27,14 +27,19 @@ ghost sliver to switch into the window partially outside.
 - Manual reposition: a plain title-bar drag pins the window exactly where the
   drop left it (clamped to the work area, dropped y/height kept) and the
   neighbours reflow around it in strip order — earlier windows left, later
-  windows right — widening or narrowing to fill their side end-to-end. No
-  reorder, no snap-back. One pin per monitor; repositioning another window
+  windows right — KEEPING their widths (learned width override, else their
+  realized frame width; only windows with neither split the leftover evenly).
+  No stretching: an undershooting side leaves its gap at the outer edge, an
+  overflowing side keeps its widths and the windows past the work area become
+  crop slivers (minimized with a ghost); windows landing fully off-view park.
+  No reorder, no snap-back. One pin per monitor; repositioning another window
   replaces it; a click without travel pins nothing; it survives minimize and
   restore, and clears on Super+drag, on resizing the pinned window, on reset
   and when the window closes.
 - Reorder: Super+title-bar drag drops the window into the neighbour under the
-  drop center and the strip re-snaps to its slots (activation sliver included)
-  — the v0.722 behavior, unchanged.
+  drop center — visible windows by their frame, minimized windows by their
+  ghost sliver (aim at what you see) — and the strip re-snaps to its slots
+  (activation sliver included).
 
 Hotkeys are optional (`enableHotkeys`, default on, macOS-style Super keys):
 hotkeys.js dispatches presses straight into the same

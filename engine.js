@@ -224,13 +224,20 @@ class Engine {
             //                 neighbours reflow around it in strip order.
             // A title-bar click with no travel pins nothing (stray clicks
             // must not reflow the strip).
-            onMoveEnd: (w, op, superHeld) => {
+            onMoveEnd: (w, op, superHeld, evState) => {
                 const k = String(this.#windowKey(w));
                 this.#movingWindowKeys.delete(k);
                 const begin = this.#moveBeginRects.get(k);
                 this.#moveBeginRects.delete(k);
                 const ws = this.#wsIndex(w);
                 const mon = this.#monIndex(w);
+                if (this.#sdBool('debugRetileLog', false)) {
+                    let frDbg = null;
+                    try { frDbg = w.get_frame_rect(); } catch (e) {}
+                    global.log(`tile-DBG move-end ws=${ws} mon=${mon} key=${k} super=${!!superHeld} state=${evState}` +
+                        ` op=${op} begin=${begin ? `${Math.round(begin.x)},${Math.round(begin.y)}` : 'null'}` +
+                        ` end=${frDbg ? `${Math.round(frDbg.x)},${Math.round(frDbg.y)} ${frDbg.width}x${frDbg.height}` : 'null'}`);
+                }
                 if (ws === null || mon === null || !this.#isTilingEnabled(ws) || !this.#isScrolling(ws, mon)) return;
                 if (superHeld) {
                     this.#clearPin(ws, mon);
@@ -241,13 +248,21 @@ class Engine {
                 if (begin) {
                     let fr = null;
                     try { fr = w.get_frame_rect(); } catch (e) {}
-                    if (fr && Math.abs(fr.x - begin.x) < 4 && Math.abs(fr.y - begin.y) < 4) return;
+                    if (fr && Math.abs(fr.x - begin.x) < 4 && Math.abs(fr.y - begin.y) < 4) {
+                        if (this.#sdBool('debugRetileLog', false))
+                            global.log(`tile-DBG move-end: travel < 4px, no pin (key=${k})`);
+                        return;
+                    }
                 }
                 // Only strip candidates get a pin: a FLOATING window dragged
                 // here would park a pin under a key the strip never sees, and
                 // it would snap to that rect the moment the window is defloated.
                 const snap = this.#stripSnapshot(ws, mon);
-                if (!snap || snap.stripKeys.indexOf(k) < 0) return;
+                if (!snap || snap.stripKeys.indexOf(k) < 0) {
+                    if (this.#sdBool('debugRetileLog', false))
+                        global.log(`tile-DBG move-end: key=${k} not in strip [${snap ? snap.stripKeys : []}], no pin`);
+                    return;
+                }
                 this.#pinWindow(ws, mon, k, w);
                 this.#retileWorkspaceNow(ws, { forceRecompute: true });
             },
@@ -918,12 +933,24 @@ class Engine {
             const pinKey = pinSt ? String(pinSt.key) : null;
             const pinActive = !!pinKey && !pushKey && stripKeys.indexOf(pinKey) >= 0;
             if (pinActive) {
+                // v0.724: neighbours KEEP their widths around the pin — a
+                // learned override wins (planner side), else the realized
+                // frame width. Engine-minimized windows are EXCLUDED: their
+                // realized rect is the stale park copy, not a size the user
+                // chose, so they fall back to an even split of the leftover.
+                const realizedWidths = Object.create(null);
+                for (const k of stripKeys) {
+                    if (this.#engineMinimizedKeys.has(k)) continue;
+                    const r = snap.realizedByKey[k];
+                    if (r && Number.isFinite(r.width) && r.width > 0) realizedWidths[k] = r.width;
+                }
                 const reposition = computeRepositionLayout({
                     winKeys: stripKeys,
                     workArea: snap.workArea,
                     innerGap: snap.innerGap,
                     minWidth: this.#getMinTileSizePx(),
                     widthOverrides: snap.widthOverrides,
+                    realizedWidths,
                     pinnedKey: pinKey,
                     pinnedRect: pinSt.rect,
                 });
@@ -938,7 +965,7 @@ class Engine {
                     if (this.#sdBool('debugRetileLog', false)) {
                         const rk = Object.keys(reposition.rectByKey)
                             .map(k => `${k}@${Math.round(reposition.rectByKey[k].x)},${Math.round(reposition.rectByKey[k].width)}`).join(' ');
-                        global.log(`tile-DBG reposition mon=${mon} ws=${ws} pin=${pinKey} -> off=[${reposition.offscreenKeys}] rects {${rk}}`);
+                        global.log(`tile-DBG reposition mon=${mon} ws=${ws} pin=${pinKey} -> off=[${reposition.offscreenKeys}] cross=[${reposition.crossingKeys}] rects {${rk}}`);
                     }
                     this.#applyRects(snap, reposition, skipApplyKey);
                     this.#markStatusDirty();
@@ -1170,6 +1197,11 @@ class Engine {
             // Windows that refuse minimization keep the old lower/park behavior.
             if (needsMinimize && wu.canMinimize(w)) {
                 if (!wu.isMinimized(w)) {
+                    if (this.#sdBool('debugRetileLog', false)) {
+                        global.log(`tile-DBG minimize key=${k} (${isOffscreen ? 'offscreen' : 'crossing'}) ` +
+                            `rect=${Math.round(rect.x)},${Math.round(rect.y)} ${rect.width}x${rect.height} ` +
+                            `focus=${focusKey} engineMin=${engineMin}`);
+                    }
                     this.#minimizeEngineWindow(k, w, rect, wa, !isOffscreen, clip);
                     continue; // no geometry apply — it is hidden
                 }
@@ -1301,6 +1333,9 @@ class Engine {
     }
 
     #restoreEngineMinimized(key, w) {
+        if (this.#sdBool('debugRetileLog', false) && wu.isMinimized(w)) {
+            global.log(`tile-DBG restore key=${key}`);
+        }
         this.#engineMinimizedKeys.delete(key);
         if (this.#ghosts) this.#ghosts.destroy(key);
         if (wu.isMinimized(w)) {
@@ -1342,6 +1377,9 @@ class Engine {
     // the focus rule pans the strip to fully reveal the window ("transit in").
     #onGhostActivate(key) {
         const k = String(key);
+        if (this.#sdBool('debugRetileLog', false)) {
+            global.log(`tile-DBG ghost-activate key=${k}`);
+        }
         let w = null;
         try { w = this.#ghosts ? this.#ghosts.windowOf(k) : null; } catch (e) {}
         if (this.#ghosts) this.#ghosts.destroy(k);
@@ -1517,12 +1555,27 @@ class Engine {
             // off-view targets), and user-minimized windows are not in the
             // snapshot at all. Dropping "onto" any of those re-ordered the
             // strip to a slot the user never aimed at.
+            //
+            // v0.724 exception — AIM AT WHAT YOU SEE: an engine-minimized
+            // window's visible presence is its ghost sliver, so a drop whose
+            // center lands on the ghost slice reorders against that window.
+            // Parked/off-screen slots have no ghost (nothing visible to aim
+            // at) and stay skipped, as before.
             const wa = snap.workArea;
             const parkedSet = new Set((((this.#lastLayout[String(ws)] || Object.create(null))[String(mon)]) || {}).offscreenKeys || []);
             for (let i = 0; i < order.length; i++) {
                 const k = order[i];
                 if (k === key) continue;
-                if (this.#engineMinimizedKeys.has(k)) continue;
+                if (this.#engineMinimizedKeys.has(k)) {
+                    const gs = this.#ghosts ? this.#ghosts.sliceOf(k) : null;
+                    if (!gs) continue; // parked slot: no ghost, not a target
+                    if (cx >= gs.x && cx <= gs.x + gs.width && cy >= gs.y && cy <= gs.y + gs.height) {
+                        order.splice(order.indexOf(key), 1);
+                        order.splice(i, 0, key);
+                        break;
+                    }
+                    continue;
+                }
                 if (parkedSet.has(k)) continue;
                 const r = snap.realizedByKey[k];
                 if (!r || !Number.isFinite(r.x) || !Number.isFinite(r.y)) continue;

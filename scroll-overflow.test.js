@@ -1784,7 +1784,7 @@ test('order: sorting is stable and order-independent (input permutation gives th
 });
 
 // ---------------------------------------------------------------------------
-// v0.723: manual reposition (computeRepositionLayout)
+// v0.723/v0.724: manual reposition (computeRepositionLayout)
 // ---------------------------------------------------------------------------
 
 function reposition(opts) {
@@ -1837,20 +1837,104 @@ test('reposition: dropped rect is clamped into the work area', () => {
     assert.deepStrictEqual(rectOf(res, 'w1'), { x: 1620, y: 640, width: 300, height: 400 });
 });
 
-test('reposition: overflowing side parks from the far end, survivors fill exactly', () => {
+test('reposition: overflowing side keeps widths — the overflow becomes a sliver', () => {
     const res = reposition({
         winKeys: ['w0', 'w1', 'w2', 'w3'],
         pinnedKey: 'w0',
         pinnedRect: { x: 100, y: 0, width: 400, height: 1040 },
         minWidth: 500,
     });
-    // Right side: space 1420 for three windows at min 500 => 1500 > 1420.
-    // Park the FURTHEST from the pin (w3), then stretch the survivors to fill.
-    assert.deepStrictEqual(res.offscreenKeys, ['w3']);
-    assert.deepStrictEqual(rectOf(res, 'w1'), { x: 500, y: 0, width: 710, height: 1040 });
-    assert.deepStrictEqual(rectOf(res, 'w2'), { x: 1210, y: 0, width: 710, height: 1040 });
+    // v0.724: neighbours KEEP their widths (here: the even-split minimum of
+    // 500). The right side overflows (3 x 500 > 1420), so w3 reaches past the
+    // work area and is reported as crossing — the engine minimizes it and its
+    // visible sliver gets a ghost. Nothing is squeezed or parked.
+    assert.deepStrictEqual(res.offscreenKeys, []);
+    assert.deepStrictEqual(res.crossingKeys, ['w3']);
+    assert.deepStrictEqual(rectOf(res, 'w1'), { x: 500, y: 0, width: 500, height: 1040 });
+    assert.deepStrictEqual(rectOf(res, 'w2'), { x: 1000, y: 0, width: 500, height: 1040 });
+    // w3 keeps its 500px width and hangs 80px past the work-area edge.
+    assert.deepStrictEqual(rectOf(res, 'w3'), { x: 1500, y: 0, width: 500, height: 1040 });
+});
+
+test('reposition: kept widths undershooting leave the gap at the outer edge', () => {
+    const res = reposition({
+        winKeys: ['w0', 'w1', 'w2', 'w3'],
+        pinnedKey: 'w1',
+        pinnedRect: { x: 500, y: 100, width: 600, height: 800 },
+        realizedWidths: { w0: 200, w2: 300, w3: 250 },
+    });
+    assert.deepStrictEqual(res.offscreenKeys, []);
+    assert.deepStrictEqual(res.crossingKeys, []);
+    // Left side: w0 keeps 200 against 500 of space — no stretching, the
+    // 300px undershoot is wallpaper at the OUTER (left) edge.
+    assert.deepStrictEqual(rectOf(res, 'w0'), { x: 300, y: 0, width: 200, height: 1040 });
+    // Right side: 300 + 250 kept against 820 — 270px gap at the right edge.
+    assert.deepStrictEqual(rectOf(res, 'w2'), { x: 1100, y: 0, width: 300, height: 1040 });
+    assert.deepStrictEqual(rectOf(res, 'w3'), { x: 1400, y: 0, width: 250, height: 1040 });
+});
+
+test('reposition: override wins over realized width, realized over even split', () => {
+    const res = reposition({
+        winKeys: ['w0', 'w1', 'w2', 'w3'],
+        pinnedKey: 'w1',
+        pinnedRect: { x: 500, y: 100, width: 600, height: 800 },
+        widthOverrides: { w0: 350 },
+        realizedWidths: { w0: 200, w2: 300 },
+    });
+    // Override beats the realized width.
+    assert.deepStrictEqual(rectOf(res, 'w0'), { x: 150, y: 0, width: 350, height: 1040 });
+    // Realized width beats the even split.
+    assert.deepStrictEqual(rectOf(res, 'w2'), { x: 1100, y: 0, width: 300, height: 1040 });
+    // No width anywhere: w3 splits the leftover evenly (820 - 300 = 520).
+    assert.deepStrictEqual(rectOf(res, 'w3'), { x: 1400, y: 0, width: 520, height: 1040 });
+});
+
+test('reposition: overflow on both sides — slivers at both ends', () => {
+    const res = reposition({
+        winKeys: ['w0', 'w1', 'w2', 'w3'],
+        pinnedKey: 'w1',
+        pinnedRect: { x: 500, y: 100, width: 600, height: 800 },
+        realizedWidths: { w0: 700, w2: 600, w3: 500 },
+    });
+    assert.deepStrictEqual(res.offscreenKeys, []);
+    // Left: w0 (700) overhangs the left edge. Right: w2+w3 (1100) overhang the
+    // right edge. Both keep their widths; the overhangs are crossing slivers.
+    assert.deepStrictEqual(res.crossingKeys, ['w0', 'w3']);
+    assert.deepStrictEqual(rectOf(res, 'w0'), { x: -200, y: 0, width: 700, height: 1040 });
+    assert.deepStrictEqual(rectOf(res, 'w2'), { x: 1100, y: 0, width: 600, height: 1040 });
+    assert.deepStrictEqual(rectOf(res, 'w3'), { x: 1700, y: 0, width: 500, height: 1040 });
+});
+
+test('reposition: a window landing fully off-view parks, copies its neighbour', () => {
+    // Zero side space: the pin hugs the right edge, the kept width lands
+    // entirely outside the view -> parks, copying the pin rect (no placed
+    // neighbour on the side).
+    const res = reposition({
+        winKeys: ['w0', 'w1'],
+        pinnedKey: 'w0',
+        pinnedRect: { x: 1620, y: 0, width: 300, height: 1040 },
+        realizedWidths: { w1: 300 },
+    });
+    assert.deepStrictEqual(res.offscreenKeys, ['w1']);
+    assert.deepStrictEqual(res.crossingKeys, []);
+    assert.deepStrictEqual(rectOf(res, 'w1'), { x: 1620, y: 0, width: 300, height: 1040 });
+
+    // Cascade: a crossing window's overhang can push the NEXT window fully
+    // out of the view. Left side of a pin at x=900: w1 (1000) crosses the
+    // left edge, then w0's rect (100px, ending at x=-100) is fully off-view
+    // -> parks below the nearest placed neighbour.
+    const res2 = reposition({
+        winKeys: ['w0', 'w1', 'w2', 'w3'],
+        pinnedKey: 'w2',
+        pinnedRect: { x: 900, y: 100, width: 400, height: 800 },
+        realizedWidths: { w1: 1000, w0: 100, w3: 300 },
+    });
+    assert.deepStrictEqual(res2.crossingKeys, ['w1']);
+    assert.deepStrictEqual(res2.offscreenKeys, ['w0']);
+    assert.deepStrictEqual(rectOf(res2, 'w1'), { x: -100, y: 0, width: 1000, height: 1040 });
     // Parked window copies the nearest placed neighbour's rect (fake position).
-    assert.deepStrictEqual(rectOf(res, 'w3'), rectOf(res, 'w1'));
+    assert.deepStrictEqual(rectOf(res2, 'w0'), rectOf(res2, 'w1'));
+    assert.deepStrictEqual(rectOf(res2, 'w3'), { x: 1300, y: 0, width: 300, height: 1040 });
 });
 
 test('reposition: pin at an edge puts every window on the other side', () => {
