@@ -1202,6 +1202,15 @@ class Engine {
                 }
             }
             const focusPinned = (focusK && pinsByKey[String(focusK)]) ? String(focusK) : null;
+            // v0.736: THE DROP WINS. st.pin mirrors the most recent plain
+            // drop; the engine re-stamps it whenever a PINNED window is
+            // activated (activation is drop-equivalent — see
+            // #claimDropWinner). The planner treats the winner's fav rect
+            // as absolute: other colliding pins slide or park around it,
+            // so a fresh drop always re-tiles its neighbours instead of
+            // stacking on top of an older fav position.
+            const dropWinnerKey = (monStHere && monStHere.pin && pinsByKey[String(monStHere.pin.key)])
+                ? String(monStHere.pin.key) : null;
             const pinActive = Object.keys(pinsByKey).length > 0 && !pushKey;
             let pinPlan = null;
             if (pinActive) {
@@ -1234,6 +1243,7 @@ class Engine {
                     widthOverrides: snap.widthOverrides,
                     realizedByKey,
                     pinsByKey,
+                    dropWinnerKey,
                     parkMode: 'keep',
                 });
                 if (reposition) {
@@ -1247,10 +1257,10 @@ class Engine {
                     // this the clicked window flashed whole then the pin
                     // chain re-hung and re-minimized it 70 ms later.
                     const frP = focusK ? reposition.rectByKey[String(focusK)] : null;
-                    const focusPinDropped = reposition.pinDrops.indexOf(String(focusK || '')) >= 0;
-                    if (focusK && (!focusPinned || focusPinDropped) && !bandFit(frP)) {
+                    const focusPinParked = reposition.pinParks.indexOf(String(focusK || '')) >= 0;
+                    if (focusK && (!focusPinned || focusPinParked) && !bandFit(frP)) {
                         if (this.#sdBool('debugRetileLog', false))
-                            global.log(`tile-DBG reposition-yield mon=${mon} ws=${ws} pins=${Object.keys(pinsByKey).join(',')} drops=[${reposition.pinDrops}] focus=${focusK} plan-hangs-focus`);
+                            global.log(`tile-DBG reposition-yield mon=${mon} ws=${ws} pins=${Object.keys(pinsByKey).join(',')} winner=${dropWinnerKey || '-'} parks=[${reposition.pinParks}] focus=${focusK} plan-hangs-focus`);
                     } else {
                         this.#lastLayout[wsKey] = this.#lastLayout[wsKey] || Object.create(null);
                         this.#lastLayout[wsKey][monKey] = {
@@ -1262,7 +1272,7 @@ class Engine {
                         if (this.#sdBool('debugRetileLog', false)) {
                             const rk = Object.keys(reposition.rectByKey)
                                 .map(k => `${k}@${Math.round(reposition.rectByKey[k].x)},${Math.round(reposition.rectByKey[k].width)}`).join(' ');
-                            global.log(`tile-DBG reposition mon=${mon} ws=${ws} pins=${Object.keys(pinsByKey).join(',')} drops=[${reposition.pinDrops}] focusPin=${focusPinned || '-'} -> off=[${reposition.offscreenKeys}] cross=[${reposition.crossingKeys}] rects {${rk}}`);
+                            global.log(`tile-DBG reposition mon=${mon} ws=${ws} pins=${Object.keys(pinsByKey).join(',')} winner=${dropWinnerKey || '-'} parks=[${reposition.pinParks}] slides=[${reposition.pinSlides}] focusPin=${focusPinned || '-'} -> off=[${reposition.offscreenKeys}] cross=[${reposition.crossingKeys}] rects {${rk}}`);
                         }
                         this.#applyRects(snap, reposition, skipApplyKey);
                         this.#markStatusDirty();
@@ -1414,17 +1424,17 @@ class Engine {
                 minimizeOffscreen: this.#sdBool('minimizeOffscreenWindows', true),
             });
 
-            // v0.723/v0.727 -> v0.735: manual coords survive a push retile.
+            // v0.723/v0.727 -> v0.736: manual coords survive a push retile.
             // When the resize anchor is a neighbour of PINNED windows, those
             // windows keep their resolved rects while the push layout places
             // the rest around it (resizing a pinned window itself refreshes
             // its coord at grab end; during that grab the window is the
-            // skipped anchor). RESOLVED rects (v0.735 conflict handling) —
-            // dropped pins keep the plan's own run placement, never a raw
-            // re-stack.
+            // skipped anchor). RESOLVED rects (v0.736 conflict handling) —
+            // PARKED pins keep the scroll plan's own placement, never a raw
+            // re-stack onto a colliding fav rect.
             for (const pk in pinsByKey) {
                 if (pk === pushKey) continue;
-                if (pinPlan && pinPlan.pinDrops.indexOf(pk) >= 0) continue;
+                if (pinPlan && pinPlan.pinParks.indexOf(pk) >= 0) continue;
                 const pr = pinPlan ? (pinPlan.rectByKey[pk] || pinsByKey[pk]) : pinsByKey[pk];
                 if (strip.rectByKey[pk]) strip.rectByKey[pk] = pr;
             }
@@ -1784,6 +1794,8 @@ class Engine {
         try { w.unminimize(); } catch (e) { return; }
         const ws = this.#wsIndex(w);
         const mon = this.#monIndex(w);
+        // v0.736: ghost-click restore is drop-equivalent (see #claimDropWinner).
+        this.#claimDropWinner(ws, mon, k);
         // v0.727 (D): same activate pattern as #focusNeighborPointer —
         // Muffin processes unminimize asynchronously, so a bare focus() in
         // the same JS turn lands on a still-minimized window and stalls
@@ -1840,6 +1852,9 @@ class Engine {
                             this.#reconcileEngineMinimized();
                             this.#markEngineActivation(k);
                             const ws = this.#wsIndex(cand);
+                            // v0.736: a user restore (taskbar / Alt+Tab) of a
+                            // pinned window is drop-equivalent too.
+                            this.#claimDropWinner(ws, this.#monIndex(cand), k);
                             if (ws !== null) this.#retileWorkspaceNow(ws, { forceRecompute: true });
                         }
                         break;
@@ -2006,6 +2021,27 @@ class Engine {
             global.log(`tile-DBG coords ws=${st ? ws : '?'} mon=${mon} key=${key} rect=${JSON.stringify(rect)}`);
         }
         return true;
+    }
+
+    // v0.736: ACTIVATION IS DROP-EQUIVALENT. Bringing a pinned window back
+    // (ghost click, live-hang sliver click, taskbar/Alt+Tab restore) re-
+    // stamps the st.pin mirror with its remembered rect, so the NEXT
+    // retile sees it as the drop-winner and every conflicting fav yields
+    // to it. Without this a parked pin that lost a conflict would re-park
+    // on the first retile after its own restore (restore -> re-park
+    // oscillation — the v0.733 bug class). Coords memory itself is kept;
+    // only windows WITH a remembered rect claim.
+    #claimDropWinner(ws, mon, key) {
+        if (ws === null || mon === null || key === null || key === undefined) return;
+        const st = this.#monState(ws, mon, false);
+        if (!st || !st.coords) return;
+        const e = st.coords[String(key)];
+        if (!e) return;
+        st.pin = { key: String(key), rect: e };
+        this.#save('drop-claim');
+        if (this.#sdBool('debugRetileLog', false)) {
+            global.log(`tile-DBG drop-claim ws=${ws} mon=${mon} key=${key}`);
+        }
     }
 
     // Forget remembered coords (C: deliberate acts only). `keys` = array of
@@ -2301,6 +2337,11 @@ class Engine {
             // The press already stamped #lastActivateInputAt; re-stamp so the
             // focus rule sees intent, and stand in as the effective focus in
             // case focus has since drifted off the clicked window.
+            // v0.736: activation is drop-equivalent — a pinned window the
+            // user clicked becomes the drop-winner for the next retile, so
+            // a lost pin conflict resolves in its favour instead of re-
+            // parking it right after it comes back.
+            this.#claimDropWinner(p.ws, p.mon, p.key);
             this.#markEngineActivation(p.key);
             this.#scheduleRetile(p.ws, 'click-activate');
 

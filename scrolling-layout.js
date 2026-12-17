@@ -1280,7 +1280,10 @@ function monitorAtPoint(geoms, x, y) {
  *        live-hang anchor — overrides pinnedRect for the pinned window's slot,
  *        clamped to the view only on X (maximal edge visibility)
  * @param {'copy'|'keep'} [opts.parkMode='copy'] v0.727: see header
- * @returns {?{rectByKey: Object, keysInOrder: string[], offset: number, offscreenKeys: string[], crossingKeys: string[]}}
+ * @param {?string} opts.dropWinnerKey v0.736: key of the MOST RECENT drop (or
+ *        drop-equivalent activation) — its fav rect is absolute, every other
+ *        colliding pin slides to abut or parks (see the conflict block)
+ * @returns {?{rectByKey: Object, keysInOrder: string[], offset: number, offscreenKeys: string[], crossingKeys: string[], pinParks: string[], pinSlides: string[]}}
  *          null when the plan cannot be made (pin unknown / rect unusable)
  */
 function computeRepositionLayout(opts) {
@@ -1330,37 +1333,83 @@ function computeRepositionLayout(opts) {
         addPin(pinnedKey, clampPinRect(o.pinnedRect, wa));
     if (!Object.keys(pins).length) return null;
 
-    const out = { rectByKey: Object.create(null), keysInOrder: keyStr.slice(), offset: 0, offscreenKeys: [], crossingKeys: [], pinDrops: [] };
+    const out = { rectByKey: Object.create(null), keysInOrder: keyStr.slice(), offset: 0, offscreenKeys: [], crossingKeys: [], pinParks: [], pinSlides: [] };
 
-    // v0.735: PIN CONFLICT RESOLUTION. Overlapping fav positions are
-    // mutually unsatisfiable — tiling never stacks. In strip order every
-    // pin holds its exact rect unless it collides with an already-placed
-    // (strip-earlier) pin: then it slides to abut the blocker on the side
-    // it sits (right of it if its fav x is right of the blocker's, else
-    // left); if no fully-inside abut position exists the pin DROPS — the
-    // window degrades to a normal run member (crossing sliver / park per
-    // strip semantics). The first pin can never drop (nothing placed to
-    // collide with). Memory is NOT deleted by a drop: free the space and
-    // the fav position is honoured again.
+    // v0.735 -> v0.736: PIN CONFLICT RESOLUTION — THE DROP WINS. Overlapping
+    // fav positions are mutually unsatisfiable and tiling never stacks them
+    // (observed live under v0.735-shape honouring: Brave dropped at 2857 on
+    // top of OC's fav at 2437 — both honoured exactly, nothing re-tiled).
+    // The MOST RECENT DROP (opts.dropWinnerKey, the st.pin mirror; the
+    // engine also re-stamps it on activation of a pinned window — an
+    // activation is drop-equivalent) holds its exact rect absolutely. Every
+    // other pin yields to it, strip order breaking ties between losers: a
+    // yielding pin keeps its exact fav unless it collides with an already-
+    // placed pin — then it SLIDES to abut the blocker on the side it sits
+    // (right of a blocker it starts right of, else left; iterated, so a
+    // chain of blockers is walked clear), and before parking it also
+    // tries the opposite direction — the free space may be across. A slid
+    // rect that lands fully
+    // inside the view is adopted for this retile — memory untouched, the
+    // same slide recomputes deterministically every retile. With no fully-
+    // visible spot left the pin PARKS: reported in pinParks + offscreenKeys
+    // at a fake rect past the nearer view edge (the engine minimizes it;
+    // taskbar/Alt+Tab bring it back and that activation makes it the next
+    // drop-winner, resolving the conflict in its favour). The drop-winner
+    // can never slide or park: it is placed first, with nothing to collide
+    // with, and its rect is validated fully inside the work area.
+    const dropWinner = (o.dropWinnerKey !== null && o.dropWinnerKey !== undefined
+        && pins[String(o.dropWinnerKey)]) ? String(o.dropWinnerKey) : null;
+    const pinOrder = keyStr.filter((k) => pins[k]);
+    if (dropWinner) {
+        pinOrder.splice(pinOrder.indexOf(dropWinner), 1);
+        pinOrder.unshift(dropWinner);
+    }
+    const parkedPins = new Set();
     const placedPins = [];
-    for (let jj = 0; jj < n; jj++) {
-        const k = keyStr[jj];
-        if (!pins[k]) continue;
-        const p = { x: pins[k].x, y: pins[k].y, width: pins[k].width, height: pins[k].height };
+    const tryPlacePin = (orig, forcedDir) => {
+        const p = { x: orig.x, y: orig.y, width: orig.width, height: orig.height };
         for (let guard = 0; guard <= placedPins.length; guard++) {
-            const blocker = placedPins.find(q => q.x < p.x + p.width && p.x < q.x + q.width);
+            const blocker = placedPins.find((q) => q.x < p.x + p.width && p.x < q.x + q.width);
             if (!blocker) break;
-            if (p.x >= blocker.x) p.x = blocker.x + blocker.width;
+            if (forcedDir === 'right') p.x = blocker.x + blocker.width;
+            else if (forcedDir === 'left') p.x = blocker.x - p.width;
+            else if (p.x >= blocker.x) p.x = blocker.x + blocker.width;
             else p.x = blocker.x - p.width;
         }
-        const stillOver = placedPins.some(q => q.x < p.x + p.width && p.x < q.x + q.width);
-        if (stillOver || p.x < viewL || p.x + p.width > viewR) {
-            delete pins[k];
-            out.pinDrops.push(k);
-        } else {
+        if (placedPins.some((q) => q.x < p.x + p.width && p.x < q.x + q.width)) return null;
+        if (p.x < viewL || p.x + p.width > viewR) return null;
+        return p;
+    };
+    let parkEdgeR = viewR, parkEdgeL = viewL;
+    for (const k of pinOrder) {
+        const orig = pins[k];
+        // Natural side first (the fav sits right of a blocker it collides
+        // with → abut right, else left), then the opposite sides before
+        // any park — the free space may well be across.
+        let p = tryPlacePin(orig, null) || tryPlacePin(orig, 'right') || tryPlacePin(orig, 'left');
+        if (p) {
             pins[k] = p;
+            if (p.x !== orig.x) out.pinSlides.push(`${k}:${orig.x}->${p.x}`);
             placedPins.push(p);
+            continue;
         }
+        if (k === dropWinner) { // defensive: unreachable (winner collides with nothing)
+            pins[k] = orig;
+            placedPins.push(orig);
+            continue;
+        }
+        // Park: a fake rect fully past the nearer view edge at the window's
+        // own fav width — offscreenKeys makes the engine minimize it. Not a
+        // pin any more (runs never bound on it) but never placed in a run
+        // either (parkedPins skips it).
+        delete pins[k];
+        parkedPins.add(k);
+        out.pinParks.push(k);
+        const pr = (orig.x + orig.width / 2 >= (viewL + viewR) / 2)
+            ? (parkEdgeR += orig.width + 1, { x: parkEdgeR - orig.width - 1, y: wa.y, width: orig.width, height: wa.height })
+            : (parkEdgeL -= orig.width + 1, { x: parkEdgeL + 1, y: wa.y, width: orig.width, height: wa.height });
+        out.rectByKey[k] = pr;
+        out.offscreenKeys.push(k);
     }
 
     // v0.725: realized frame widths are UN-PADDED into cell widths — the same
@@ -1385,10 +1434,12 @@ function computeRepositionLayout(opts) {
     // Pinned windows sit at their remembered rect EXACTLY, no gap padding.
     for (const k of Object.keys(pins)) out.rectByKey[k] = pins[k];
 
-    // v0.734: the unpinned windows form RUNS between pins in strip order (a
-    // run before the first pin or after the last one is bounded by the view).
-    // Each run grows away from its preceding pin in strip direction — a
-    // leading run grows leftwards from the next pin; when strip order and
+    // v0.734/v0.736: the unpinned windows form RUNS between pins in strip
+    // order (a run before the first pin or after the last one is bounded by
+    // the view). Parked-conflict pins (parkedPins) are skipped entirely —
+    // they take their fake off-view rect, never a run slot, and never bound
+    // a run. Each run grows away from its preceding pin in strip direction —
+    // a leading run grows leftwards from the next pin; when strip order and
     // screen order disagree (the next pin sits fully left of the previous)
     // the run fills that gap right-to-left from the prev pin's left edge.
     // Widths are KEPT (v0.724: override > realized > even split of the run's
@@ -1397,9 +1448,9 @@ function computeRepositionLayout(opts) {
     // work-area overflow stays placed as a crossing sliver.
     let j = 0;
     while (j < n) {
-        if (pins[keyStr[j]]) { j++; continue; }
+        if (pins[keyStr[j]] || parkedPins.has(keyStr[j])) { j++; continue; }
         const i0 = j;
-        while (j < n && !pins[keyStr[j]]) j++;
+        while (j < n && !pins[keyStr[j]] && !parkedPins.has(keyStr[j])) j++;
         const i1 = j - 1;
         let prevPin = null, nextPin = null;
         for (let q = i0 - 1; q >= 0; q--) if (pins[keyStr[q]]) { prevPin = pins[keyStr[q]]; break; }

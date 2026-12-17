@@ -2107,8 +2107,8 @@ test('reposition v0.734: run past the band parks (live-hang keeps own slot)', ()
 });
 
 // v0.735: PIN CONFLICT RESOLUTION — overlapping favs never stack: the
-// strip-later pin slides to abut; unsatisfiable pins drop to run flow
-// (memory kept, honoured again when space frees).
+// strip-later pin slides to abut; pins with no fully-visible spot PARK
+// (engine minimizes them; activation re-drops them as the winner).
 test('reposition v0.735: overlapping pins slide to abut (right)', () => {
     const res = reposition({
         winKeys: ['w0', 'w1'],
@@ -2118,7 +2118,7 @@ test('reposition v0.735: overlapping pins slide to abut (right)', () => {
         },
     });
     assert.ok(res);
-    assert.deepStrictEqual(res.pinDrops, []);
+    assert.deepStrictEqual(res.pinParks, []);
     assert.deepStrictEqual(rectOf(res, 'w0'), { x: 0, y: 0, width: 600, height: 1040 });
     assert.deepStrictEqual(rectOf(res, 'w1'), { x: 600, y: 0, width: 600, height: 1040 });
 });
@@ -2132,14 +2132,15 @@ test('reposition v0.735: a fav left of its blocker slides left', () => {
         },
     });
     assert.ok(res);
-    assert.deepStrictEqual(res.pinDrops, []);
+    assert.deepStrictEqual(res.pinParks, []);
     assert.deepStrictEqual(rectOf(res, 'w1'), { x: 500, y: 0, width: 300, height: 1040 });
 });
 
-test('reposition v0.735: unsatisfiable pin drops — window takes the run, no stack, no hang', () => {
+test('reposition v0.736: unsatisfiable pin PARKS — fake off-view rect, no stack, no hang', () => {
     // Over-constrained like the live 5/7/4 case: the three favs cannot all
-    // fit the band. Strip-earlier pins hold; the colliding pin drops and
-    // the run fills the leftover evenly — everything stays fully visible.
+    // fit the band. Strip-earlier pins hold exact; the colliding pin finds
+    // no fully-visible abut either way and parks at its own width just past
+    // the right view edge (engine minimizes + offscreen treatment).
     const res = reposition({
         winKeys: ['w5', 'w7', 'w4'],
         pinsByKey: {
@@ -2149,12 +2150,52 @@ test('reposition v0.735: unsatisfiable pin drops — window takes the run, no st
         },
     });
     assert.ok(res);
-    assert.deepStrictEqual(res.pinDrops, ['w4']);
+    assert.deepStrictEqual(res.pinParks, ['w4']);
     assert.deepStrictEqual(rectOf(res, 'w5'), { x: 0, y: 0, width: 489, height: 1040 });
     assert.deepStrictEqual(rectOf(res, 'w7'), { x: 499, y: 0, width: 798, height: 1040 });
-    assert.deepStrictEqual(rectOf(res, 'w4'), { x: 1297, y: 0, width: 623, height: 1040 });
+    const r4 = rectOf(res, 'w4');
+    assert.strictEqual(r4.width, 965); // its OWN fav width, not a shrunk run share
+    assert.ok(r4.x >= 1920, `w4 parked fully past the right edge (${r4.x})`);
+    assert.deepStrictEqual(res.offscreenKeys, ['w4']);
     assert.deepStrictEqual(res.crossingKeys, []);
-    assert.deepStrictEqual(res.offscreenKeys, []);
+});
+
+// v0.736: THE DROP WINS — the most recent drop (dropWinnerKey) holds its
+// fav absolutely; strip-earlier colliding pins yield (slide, or park).
+test('reposition v0.736: drop-winner holds exact, the strip-earlier pin slides across', () => {
+    const res = reposition({
+        winKeys: ['wA', 'wB'],
+        pinsByKey: {
+            wA: { x: 0, y: 0, width: 600, height: 1040 },
+            wB: { x: 300, y: 0, width: 600, height: 1040 }, // the drop
+        },
+        dropWinnerKey: 'wB',
+    });
+    assert.ok(res);
+    assert.deepStrictEqual(res.pinParks, []);
+    assert.deepStrictEqual(rectOf(res, 'wB'), { x: 300, y: 0, width: 600, height: 1040 });
+    // wA cannot abut left (-300) — the opposite side is free and wins.
+    assert.deepStrictEqual(rectOf(res, 'wA'), { x: 900, y: 0, width: 600, height: 1040 });
+    assert.ok(res.pinSlides.some((s) => s.startsWith('wA:')), `slide reported: ${res.pinSlides}`);
+});
+
+test('reposition v0.736: winner flips the park — activation is drop-equivalent', () => {
+    const pins = {
+        wA: { x: 400, y: 0, width: 1200, height: 1040 },
+        wB: { x: 0, y: 0, width: 1000, height: 1040 }, // 2200 total: one must park
+    };
+    const r1 = reposition({ winKeys: ['wA', 'wB'], pinsByKey: pins, dropWinnerKey: 'wB' });
+    assert.ok(r1);
+    assert.deepStrictEqual(rectOf(r1, 'wB'), { x: 0, y: 0, width: 1000, height: 1040 });
+    assert.deepStrictEqual(r1.pinParks, ['wA']);
+    const r2 = reposition({ winKeys: ['wA', 'wB'], pinsByKey: pins, dropWinnerKey: 'wA' });
+    assert.ok(r2);
+    assert.deepStrictEqual(rectOf(r2, 'wA'), { x: 400, y: 0, width: 1200, height: 1040 });
+    assert.deepStrictEqual(r2.pinParks, ['wB']);
+    // wB's fav centre is left of the band centre -> parks off the left edge.
+    const rb = rectOf(r2, 'wB');
+    assert.strictEqual(rb.width, 1000);
+    assert.ok(rb.x + rb.width <= 0, `wB parked fully off the left edge (${rb.x})`);
 });
 
 test('clampPinRect: shrinks overhang, keeps position inside the area', () => {

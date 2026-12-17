@@ -50,11 +50,15 @@ ghost sliver to switch into the window partially outside.
   widths. A remembered position that does not hold its window FULLY inside
   the work area is CORRUPT memory — evicted on sight, so fav positions
   never hang a window off-view. Fav positions that OVERLAP each other are
-  mutually unsatisfiable: in strip order the earlier pins hold their exact
-  rects, a later colliding pin slides to abut its blocker, and a pin with
-  no fully-visible abut position DROPS for that retile (the window follows
-  normal strip flow; the memory itself is kept and honoured again when the
-  space frees). A focus with no remembered home that the
+  mutually unsatisfiable: THE MOST RECENT DROP WINS — it holds its exact
+  rect absolutely and every neighbour re-tiles around it (observed live: a
+  drop that stacked onto an older fav without moving anyone). Colliding
+  pins slide to abut — their own side first, the opposite side if that is
+  where the space is — and a pin with no fully-visible spot left PARKS:
+  minimized with its memory kept, back via taskbar/Alt+Tab, and activating
+  a pinned window is drop-equivalent: it becomes the winner of the next
+  retile, so the conflict resolves in its favour. A focus with no
+  remembered home that the
   plan would leave hanging YIELDS the pins for that retile: the strip pans
   and edge-pins the focus instead (the pins pause, never clear, and take
   over again once the focus is showable). Coords
