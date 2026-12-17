@@ -30,7 +30,10 @@
 // Yield (v0.727): if the FOCUSED window would hang in the anchor layout —
 // no coords of its own to go home to — the anchor yields for that retile and
 // the scroll path edge-pins the focused window whole (the spawn pattern);
-// the pin pauses, never clears, and self-restores on re-focus.
+// the pin pauses, never clears, and self-restores on re-focus. Strengthened
+// v0.733: the yield also fires when the ANCHOR PLAN itself would hang the
+// focused window (and the anchor is not its own exact home) — the focus
+// never hangs because of the arrangement, only because the user left it so.
 // Live-hang (v0.727): a crossing window whose cell majority stays on its own
 // monitor stays a REAL mapped window flanking off-screen (content keeps
 // animating, refocus is a plain click + reveal) instead of minimize+ghost;
@@ -1256,21 +1259,43 @@ class Engine {
                     parkMode: 'keep',
                 });
                 if (reposition) {
-                    this.#lastLayout[wsKey] = this.#lastLayout[wsKey] || Object.create(null);
-                    this.#lastLayout[wsKey][monKey] = {
-                        keysInOrder: reposition.keysInOrder.slice(),
-                        offset: 0,
-                        offscreenKeys: reposition.offscreenKeys.slice(),
-                        scroll: true,
-                    };
-                    if (this.#sdBool('debugRetileLog', false)) {
-                        const rk = Object.keys(reposition.rectByKey)
-                            .map(k => `${k}@${Math.round(reposition.rectByKey[k].x)},${Math.round(reposition.rectByKey[k].width)}`).join(' ');
-                        global.log(`tile-DBG reposition mon=${mon} ws=${ws} anchor=${anchorKey} -> off=[${reposition.offscreenKeys}] cross=[${reposition.crossingKeys}] rects {${rk}}`);
+                    // v0.733: THE ANCHOR MUST NOT HANG THE FOCUS. The A-yield
+                    // above only pauses the anchor when the focus is ALREADY
+                    // hanging at retile start — but the activation's own
+                    // settle makes it whole, so the settle re-tiles scheduled
+                    // by that activation's unminimize/move events let the
+                    // anchor chain resume, re-hang the window the user just
+                    // clicked into, and re-minimize it (observed: anchor=6
+                    // reposition retiles repeatedly overwrote the activation
+                    // layout 3@2719 with the hanging 3@3733; click -> flash
+                    // -> back to sliver, 70 ms apart). Focus rule restated:
+                    // the focused window never hangs because of the anchor
+                    // arrangement — if the PLAN places its cell off the band
+                    // (and the anchor is not its own exact home, which it
+                    // can't be: an exact home entry becomes the anchor), the
+                    // anchor pauses for THIS retile (state never cleared)
+                    // and the scroll path edge-pins the focus whole.
+                    const frP = focusK ? reposition.rectByKey[String(focusK)] : null;
+                    if (focusK && String(focusK) !== String(anchorKey) && !bandFit(frP)) {
+                        if (this.#sdBool('debugRetileLog', false))
+                            global.log(`tile-DBG reposition-yield mon=${mon} ws=${ws} anchor=${anchorKey} focus=${focusK} plan-hangs-focus`);
+                    } else {
+                        this.#lastLayout[wsKey] = this.#lastLayout[wsKey] || Object.create(null);
+                        this.#lastLayout[wsKey][monKey] = {
+                            keysInOrder: reposition.keysInOrder.slice(),
+                            offset: 0,
+                            offscreenKeys: reposition.offscreenKeys.slice(),
+                            scroll: true,
+                        };
+                        if (this.#sdBool('debugRetileLog', false)) {
+                            const rk = Object.keys(reposition.rectByKey)
+                                .map(k => `${k}@${Math.round(reposition.rectByKey[k].x)},${Math.round(reposition.rectByKey[k].width)}`).join(' ');
+                            global.log(`tile-DBG reposition mon=${mon} ws=${ws} anchor=${anchorKey} -> off=[${reposition.offscreenKeys}] cross=[${reposition.crossingKeys}] rects {${rk}}`);
+                        }
+                        this.#applyRects(snap, reposition, skipApplyKey);
+                        this.#markStatusDirty();
+                        continue;
                     }
-                    this.#applyRects(snap, reposition, skipApplyKey);
-                    this.#markStatusDirty();
-                    continue;
                 }
                 // Planner declined (unusable pin rect): fall through to the
                 // normal layout; the pin state stays but stops steering.
