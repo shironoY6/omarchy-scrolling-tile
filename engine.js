@@ -14,11 +14,30 @@
 // it (earlier windows left, later windows right) until they leave the screen.
 // A live MOVE grab skips the retile entirely — the pointer owns the window; the
 // release settles it.
-// Manual reposition (v0.723): the modifier at release splits the drag gestures.
-// Super held = reorder (drop-insert on the neighbour under the drop center,
-// then the strip re-snaps, as before). Plain drag = the window pins where it
-// was dropped (clamped to the work area, keeps the dropped y/height) and the
-// neighbours reflow around it in strip order — no reorder, no snap-back.
+// Manual reposition (v0.723, generalized v0.727): the modifier at release
+// splits the drag gestures. Super held = reorder (drop-insert on the neighbour
+// under the drop center, then the strip re-snaps, as before). Plain drag = the
+// window's manual rect is REMEMBERED (per-window coords table, replaces the
+// old single pin) and the neighbours reflow around it in strip order — no
+// reorder, no snap-back.
+// Manual coords (v0.727): every window remembers its last manual drop
+// (key -> rect); entries survive focus changes, yields and minimize/restore.
+// The reposition anchor is the FOCUSED window's coords when it has any
+// (activation is the most recent user intent), else the most recent manual
+// drop. Eviction is only by deliberate arrangement changes: startup wipe,
+// window close, reorder (swap-involved windows), and monitor changes that
+// leave a rect un-showable (checked lazily at anchor time).
+// Yield (v0.727): if the FOCUSED window would hang in the anchor layout —
+// no coords of its own to go home to — the anchor yields for that retile and
+// the scroll path edge-pins the focused window whole (the spawn pattern);
+// the pin pauses, never clears, and self-restores on re-focus.
+// Live-hang (v0.727): a crossing window whose cell majority stays on its own
+// monitor stays a REAL mapped window flanking off-screen (content keeps
+// animating, refocus is a plain click + reveal) instead of minimize+ghost;
+// parked slots and majority-elsewhere cells keep the ghost behavior.
+// Resize memory (v0.727): width overrides record the realized frame PLUS the
+// inner gap (cell-consistent — a drag to W comes back at W), and a resize
+// refreshes the window's manual coord instead of evicting it.
 //
 // Hotkeys are optional (enableHotkeys setting, default on): hotkeys.js
 // dispatches presses straight into the same
@@ -34,7 +53,7 @@ const Mainloop = imports.mainloop;
 const GLib = imports.gi.GLib;
 const Settings = imports.ui.settings;
 
-const { computeScrollLayout, realizedStripOverlaps, computeRevealEdgeShrink, compareWindowsByPosition, clampPinRect, computeRepositionLayout } = require('./scrolling-layout');
+const { computeScrollLayout, realizedStripOverlaps, computeRevealEdgeShrink, compareWindowsByPosition, clampPinRect, clampRectExact, computeRepositionLayout } = require('./scrolling-layout');
 const wu = require('./window-utils');
 const { TilingStateIO } = require('./tiling-state-io');
 const { connectWindowGrabs } = require('./window-grabs');
@@ -126,8 +145,12 @@ class Engine {
                         if (!monSt || typeof monSt !== 'object') continue;
                         monSt.order = null;
                         monSt.widths = Object.create(null);
-                        // v0.723: the manual-reposition pin is window-keyed
+                        // v0.727: the manual-coords table is window-keyed
                         // (stable sequence) like order/widths — session-scoped.
+                        monSt.coords = Object.create(null);
+                        // v0.723 (retired in v0.727): the single manual-reposition
+                        // pin. Kept only so an old state file's entry is dropped
+                        // on load instead of lingering.
                         monSt.pin = null;
                     }
                 }
@@ -198,10 +221,12 @@ class Engine {
                 const mon = this.#monIndex(w);
                 if (ws === null || mon === null || !this.#isTilingEnabled(ws) || !this.#isScrolling(ws, mon)) return;
                 this.#recordWidthOverride(ws, mon, k, w);
-                // v0.723: resizing the pinned window invalidates the pin — the
-                // dropped rect no longer describes it, and the push retile
-                // below re-places the strip anyway.
-                this.#clearPin(ws, mon, k);
+                // v0.727: resizing REFRESHES the window's manual coord to the
+                // new rect instead of evicting it (supersedes v0.723's
+                // clear-pin-on-resize). The push retile below re-places the
+                // strip with the window as anchor; a later activation returns
+                // it to the resized rect.
+                this.#pinWindow(ws, mon, k, w);
                 // Settle with the PUSH anchor: the resized window keeps the
                 // position the grab left it at; neighbours follow in order.
                 this.#retileWorkspaceNow(ws, { forceRecompute: true, pushKey: k });
@@ -240,8 +265,11 @@ class Engine {
                 }
                 if (ws === null || mon === null || !this.#isTilingEnabled(ws) || !this.#isScrolling(ws, mon)) return;
                 if (superHeld) {
-                    this.#clearPin(ws, mon);
+                    // v0.727 (C): the reorder evicts the swap pair's coords
+                    // (inside #dropInsertOrder); the mover gets a FRESH coord
+                    // at the drop point, so its activation restores there.
                     this.#dropInsertOrder(ws, mon, k, w);
+                    this.#pinWindow(ws, mon, k, w);
                     this.#retileWorkspaceNow(ws, { forceRecompute: true });
                     return;
                 }
@@ -406,7 +434,7 @@ class Engine {
         if (!side.monitors || typeof side.monitors !== 'object') side.monitors = Object.create(null);
         let monSt = side.monitors[String(mon)];
         if (!monSt && create) {
-            monSt = { scrolling: this.#sdBool('scrollingDefaultEnabled', true), widths: Object.create(null), order: null, orderIdent: null, pin: null };
+            monSt = { scrolling: this.#sdBool('scrollingDefaultEnabled', true), widths: Object.create(null), order: null, orderIdent: null, coords: Object.create(null), pin: null };
             side.monitors[String(mon)] = monSt;
         }
         if (monSt) {
@@ -423,9 +451,9 @@ class Engine {
             if (monSt.orderIdent === undefined) monSt.orderIdent = null;
             else if (!Array.isArray(monSt.orderIdent)) monSt.orderIdent = null;
             else monSt.orderIdent = monSt.orderIdent.filter(k => typeof k === 'string' && k);
-            // v0.723: the manual-reposition pin. One per (ws, mon): { key,
-            // rect } with the dropped frame rect. Validate whatever the state
-            // file carries — a malformed pin must degrade to "no pin".
+            // v0.723: the manual-reposition pin (retired v0.727 in favour of
+            // the coords table below). Validate whatever the state file
+            // carries — a malformed pin must degrade to "no pin".
             if (monSt.pin === undefined) monSt.pin = null;
             else if (monSt.pin === null) { /* ok */ }
             else if (typeof monSt.pin !== 'object' || typeof monSt.pin.key !== 'string' || !monSt.pin.key
@@ -433,6 +461,25 @@ class Engine {
                 || !Number.isFinite(monSt.pin.rect.x) || !Number.isFinite(monSt.pin.rect.y)
                 || !Number.isFinite(monSt.pin.rect.width) || !Number.isFinite(monSt.pin.rect.height)
                 || monSt.pin.rect.width <= 0 || monSt.pin.rect.height <= 0) monSt.pin = null;
+            // v0.727: MANUAL COORDS. key -> rect: every window's last manual
+            // drop (plain title-bar drag) or resize-finalized rect, clamped.
+            // Activating a window with an entry goes to its coords — the user's
+            // remembered decision — instead of the edge snap. Entries are only
+            // evicted by deliberate arrangement changes (startup wipe, close,
+            // reorder involving the window, monitor change that makes the rect
+            // un-showable). Malformed entries degrade to "no entry".
+            if (monSt.coords === undefined) monSt.coords = Object.create(null);
+            else if (!monSt.coords || typeof monSt.coords !== 'object' || Array.isArray(monSt.coords))
+                monSt.coords = Object.create(null);
+            else {
+                for (const ck of Object.keys(monSt.coords)) {
+                    const r = monSt.coords[ck];
+                    if (!r || typeof r !== 'object'
+                        || !Number.isFinite(r.x) || !Number.isFinite(r.y)
+                        || !Number.isFinite(r.width) || !Number.isFinite(r.height)
+                        || r.width <= 0 || r.height <= 0) delete monSt.coords[ck];
+                }
+            }
         }
         return monSt || null;
     }
@@ -850,6 +897,7 @@ class Engine {
         return {
             ws, mon, wins, winByKey,
             monSt, workArea, innerGap: eg.innerGap,
+            monitor: this.#monitorBounds(mon),
             stripKeys, winKeys, realizedByKey, focusIndex,
             widthOverrides: (monSt && monSt.widths) || null,
             prevOffset: ((this.#scrollOffsets[String(ws)] && this.#scrollOffsets[String(ws)][String(mon)]) || 0),
@@ -929,9 +977,67 @@ class Engine {
             // gate, no pan: the pin IS the arrangement. A live push retile
             // (resize grab) does not take this path — but it still honours
             // the pin (see the clamp below the planner call).
-            const pinSt = (snap.monSt && snap.monSt.pin) ? snap.monSt.pin : null;
-            const pinKey = pinSt ? String(pinSt.key) : null;
-            const pinActive = !!pinKey && !pushKey && stripKeys.indexOf(pinKey) >= 0;
+            // v0.723/v0.727: MANUAL COORDS. A plain title-bar drag recorded
+            // the dropped rect for its window (per-window coords table,
+            // replacing v0.723's single pin). The reposition anchor is the
+            // FOCUSED window's coords when it has them AND the entry fits the
+            // work area exactly (B: restoring AT the remembered coords, never
+            // edge-snapped); otherwise the most recent manual drop anchors
+            // (legacy pin, when that window is still in the strip).
+            // YIELD (A): the anchor only steers a retile whose focus is
+            // already fully visible — activating a not-fully-visible window
+            // without exact coords of its own yields the anchor for this
+            // retile (state is NEVER cleared) and the scroll path edge-pins
+            // the focus instead. Stale entries (a monitor change made the
+            // rect unshowable) are evicted at anchor time (C).
+            const monStHere = snap.monSt || null;
+            const coordsTbl = (monStHere && monStHere.coords) ? monStHere.coords : null;
+            const focusK = snap.focusIndex !== null ? stripKeys[snap.focusIndex] : null;
+            const bandFit = (r) => !!(r && Number.isFinite(r.x) && Number.isFinite(r.width)
+                && r.x >= snap.workArea.x && r.x + r.width <= snap.workArea.x + snap.workArea.width);
+            let anchorKey = null, anchorRect = null;
+            if (coordsTbl && focusK && coordsTbl[String(focusK)]) {
+                const rawE = coordsTbl[String(focusK)];
+                const c = clampRectExact(rawE, snap.workArea);
+                if (!c) {
+                    delete coordsTbl[String(focusK)]; // malformed entry
+                } else if (!c.exact) {
+                    // C: the remembered rect can no longer be shown on this
+                    // monitor as-is. It survives while the RAW rect still
+                    // lands on the monitor at all (the arrangement will hang
+                    // it live at the edge); fully off-monitor (a shrink, a
+                    // layout change) means unshowable: evict.
+                    const mb0 = this.#monitorBounds(mon);
+                    if (mb0 && !intersectRect(rawE, mb0)) delete coordsTbl[String(focusK)];
+                } else {
+                    anchorKey = String(focusK);
+                    anchorRect = rawE;
+                }
+            }
+            if (!anchorKey) {
+                const pinSt = (monStHere && monStHere.pin) ? monStHere.pin : null;
+                const pinKey = pinSt ? String(pinSt.key) : null;
+                if (pinKey && stripKeys.indexOf(pinKey) >= 0) {
+                    const c = clampRectExact(pinSt.rect, snap.workArea);
+                    if (!c) {
+                        if (monStHere) monStHere.pin = null;
+                    } else if (c.exact) {
+                        anchorKey = pinKey;
+                        anchorRect = pinSt.rect;
+                    } else {
+                        const mb0 = this.#monitorBounds(mon);
+                        if (mb0 && !intersectRect(pinSt.rect, mb0)) monStHere.pin = null;
+                        else { anchorKey = pinKey; anchorRect = pinSt.rect; } // hang anchor
+                    }
+                }
+            }
+            // A: YIELD. Activation not fully visible + the anchor is not the
+            // focus's own exact home -> the anchor pauses for this retile.
+            if (anchorKey && focusK && String(anchorKey) !== String(focusK)) {
+                const frF = focusK ? realizedByKey[String(focusK)] : null;
+                if (!bandFit(frF)) anchorKey = null;
+            }
+            const pinActive = !!anchorKey && !pushKey;
             if (pinActive) {
                 // v0.724: neighbours KEEP their widths around the pin — a
                 // learned override wins (planner side), else the realized frame
@@ -954,6 +1060,11 @@ class Engine {
                     const r = snap.realizedByKey[k];
                     if (r && Number.isFinite(r.width) && r.width > 0) realizedByKey[k] = r;
                 }
+                // A hang anchor (only reachable via the surviving pin path —
+                // coords entries are stored clamped) overhangs the band: the
+                // planner gets a band-clamped live-hang anchor so the window
+                // sits edge-visible and neighbours flank it.
+                const cExact = clampRectExact(anchorRect, snap.workArea);
                 const reposition = computeRepositionLayout({
                     winKeys: stripKeys,
                     workArea: snap.workArea,
@@ -961,8 +1072,10 @@ class Engine {
                     minWidth: this.#getMinTileSizePx(),
                     widthOverrides: snap.widthOverrides,
                     realizedByKey,
-                    pinnedKey: pinKey,
-                    pinnedRect: pinSt.rect,
+                    pinnedKey: anchorKey,
+                    pinnedRect: anchorRect,
+                    anchorRect: (cExact && !cExact.exact) ? cExact.clamped : null,
+                    parkMode: 'keep',
                 });
                 if (reposition) {
                     this.#lastLayout[wsKey] = this.#lastLayout[wsKey] || Object.create(null);
@@ -975,7 +1088,7 @@ class Engine {
                     if (this.#sdBool('debugRetileLog', false)) {
                         const rk = Object.keys(reposition.rectByKey)
                             .map(k => `${k}@${Math.round(reposition.rectByKey[k].x)},${Math.round(reposition.rectByKey[k].width)}`).join(' ');
-                        global.log(`tile-DBG reposition mon=${mon} ws=${ws} pin=${pinKey} -> off=[${reposition.offscreenKeys}] cross=[${reposition.crossingKeys}] rects {${rk}}`);
+                        global.log(`tile-DBG reposition mon=${mon} ws=${ws} anchor=${anchorKey} -> off=[${reposition.offscreenKeys}] cross=[${reposition.crossingKeys}] rects {${rk}}`);
                     }
                     this.#applyRects(snap, reposition, skipApplyKey);
                     this.#markStatusDirty();
@@ -1126,14 +1239,15 @@ class Engine {
                 minimizeOffscreen: this.#sdBool('minimizeOffscreenWindows', true),
             });
 
-            // v0.723: a live pin survives a push retile. When the resize
-            // anchor is a NEIGHBOUR of the pinned window, the pinned window
-            // keeps its dropped rect while the push layout places the rest
-            // around it (resizing the pinned window itself clears the pin at
-            // grab end; during that grab the window is the skipped anchor).
-            if (pinKey && pinKey !== pushKey && strip.rectByKey[pinKey]) {
-                const pr = clampPinRect(pinSt.rect, snap.workArea);
-                if (pr) strip.rectByKey[pinKey] = pr;
+            // v0.723/v0.727: a live anchor (manual coords) survives a push
+            // retile. When the resize anchor is a NEIGHBOUR of an anchored
+            // window, that window keeps its remembered rect while the push
+            // layout places the rest around it (resizing the anchored window
+            // itself refreshes its coord at grab end; during that grab the
+            // window is the skipped anchor).
+            if (anchorKey && anchorKey !== pushKey && strip.rectByKey[anchorKey]) {
+                const pr = clampPinRect(anchorRect, snap.workArea);
+                if (pr) strip.rectByKey[anchorKey] = pr;
             }
 
             this.#scrollOffsets[wsKey] = this.#scrollOffsets[wsKey] || Object.create(null);
@@ -1187,7 +1301,17 @@ class Engine {
 
             const isFocus = (focusKey === k);
             const isOffscreen = offscreenSet.has(k);
-            const needsMinimize = minimizeOn && !isFocus && (isOffscreen || crossingSet.has(k));
+            const isCrossing = crossingSet.has(k);
+            // v0.727: LIVE HANG. A crossing slot whose strict MAJORITY stays
+            // inside this strip's own MONITOR — and whose overhang does not
+            // reach into ANOTHER monitor — is not minimized: the real window
+            // keeps its slot hanging past the work-area edge (hyprland-like
+            // flanking; refocus is a native click on the visible slice + the
+            // usual reveal pan). Crossing slots that overhang onto another
+            // monitor, and fully parked (off-view) slots, keep the v0.723
+            // minimize + ghost treatment.
+            const crossingHang = isCrossing && !isOffscreen && this.#slotLiveHangable(rect, snap.monitor);
+            const needsMinimize = minimizeOn && !isFocus && (isOffscreen || (isCrossing && !crossingHang));
             const engineMin = this.#engineMinimizedKeys.has(k);
 
             // Engine-minimized window whose slot is fully on screen again:
@@ -1205,6 +1329,15 @@ class Engine {
             // Minimize pass: a non-focused window whose tile is not fully in the
             // work area is minimized and a ghost marks its spot (hyprland-like).
             // Windows that refuse minimization keep the old lower/park behavior.
+            if (crossingHang) {
+                // v0.727: this window hangs live instead — an old ghost from a
+                // pre-v0.727 arrangement is retired so no click target remains.
+                if (this.#ghosts) this.#ghosts.destroy(k);
+                if (this.#sdBool('debugRetileLog', false)) {
+                    global.log(`tile-DBG live-hang key=${k} rect=${Math.round(rect.x)},${Math.round(rect.y)} ` +
+                        `${Math.round(rect.width)}x${Math.round(rect.height)} focus=${focusKey}`);
+                }
+            }
             if (needsMinimize && wu.canMinimize(w)) {
                 if (!wu.isMinimized(w)) {
                     if (this.#sdBool('debugRetileLog', false)) {
@@ -1243,11 +1376,21 @@ class Engine {
             try { wu.snapToRect(w, rect); } catch (e) {}
         }
 
-        // Lowering pass: only for windows the engine did NOT minimize (a
-        // minimized window has no on-screen presence). Covers crossing windows
-        // that refuse minimization and the focused window, which is never
-        // minimized. Crossing-first then parked keeps the stack order right:
-        // parked windows belong BELOW the window whose rect they copy.
+        // Lowering pass: never for a minimized window (no on-screen presence).
+        // Covers crossing windows, parked/off-view windows that refused
+        // minimization, and LIVE-HUNG windows — a kept-visible window hanging
+        // past the work-area edge (v0.727) that is in neither flag list. The
+        // focused window is never in these sets (focus is fully visible), so
+        // it keeps its place above the flanking stack.
+        const hangSet = new Set();
+        for (const k in strip.rectByKey) {
+            const rect = strip.rectByKey[k];
+            if (!rect) continue;
+            const cx = rect.x + rect.width / 2, cy = rect.y + rect.height / 2;
+            if (cx >= wa.x && cx <= wa.x + wa.width && cy >= wa.y && cy <= wa.y + wa.height) continue;
+            if (focusKey === k) continue;
+            hangSet.add(k);
+        }
         for (const k of strip.crossingKeys) {
             if (this.#engineMinimizedKeys.has(k)) continue;
             const w = snap.winByKey[k];
@@ -1255,6 +1398,12 @@ class Engine {
             try { w.lower(); } catch (e) {}
         }
         for (const k of strip.offscreenKeys) {
+            if (this.#engineMinimizedKeys.has(k)) continue;
+            const w = snap.winByKey[k];
+            if (!w) continue;
+            try { w.lower(); } catch (e) {}
+        }
+        for (const k of hangSet) {
             if (this.#engineMinimizedKeys.has(k)) continue;
             const w = snap.winByKey[k];
             if (!w) continue;
@@ -1360,6 +1509,37 @@ class Engine {
         }
     }
 
+    // v0.727: LIVE HANG predicate for a crossing slot rect. True when the
+    // window may stay a real mapped window hanging past the work-area edge:
+    //  - a STRICT MAJORITY of the rect's width lies inside the strip's own
+    //    monitor (monB, from #monitorBounds) — the overhang is off-VIEW, not
+    //    off-MONITOR;
+    //  - the rect does NOT reach into any other monitor (1px seam tolerance) —
+    //    an overhang onto a neighbouring monitor is the user-rejected case:
+    //    that window minimizes + ghosts instead.
+    // Fully parked (off-view) slots are handled by the caller via the
+    // offscreen flag and never reach this predicate.
+    #slotLiveHangable(rect, monB) {
+        if (!rect || !monB || !(rect.width > 0)) return false;
+        try {
+            const rx0 = rect.x, rx1 = rect.x + rect.width;
+            const ownW = Math.max(0, Math.min(rx1, monB.x + monB.width) - Math.max(rx0, monB.x));
+            if (ownW * 2 <= rect.width) return false; // majority must stay on own monitor
+            const n = global.display.get_n_monitors();
+            for (let i = 0; i < n; i++) {
+                const g = global.display.get_monitor_geometry(i);
+                if (!g) continue;
+                // skip the strip's own monitor (geometry-identity match)
+                if (g.x === monB.x && g.y === monB.y && g.width === monB.width && g.height === monB.height) continue;
+                const ox = Math.max(0, Math.min(rx1, g.x + g.width) - Math.max(rx0, g.x));
+                if (ox > 1) return false; // overhang reaches a neighbour monitor
+            }
+            return true;
+        } catch (e) {
+            return false;
+        }
+    }
+
     #restoreEngineMinimized(key, w) {
         if (this.#sdBool('debugRetileLog', false) && wu.isMinimized(w)) {
             global.log(`tile-DBG restore key=${key}`);
@@ -1415,12 +1595,37 @@ class Engine {
         if (!w) return;
         this.#suppressGeomUntilByKey[k] = Date.now() + SUPPRESS_MS * 3;
         try { w.unminimize(); } catch (e) { return; }
-        try { w.focus(global.get_current_time ? global.get_current_time() : 0); } catch (e) {}
         const ws = this.#wsIndex(w);
         const mon = this.#monIndex(w);
-        if (ws !== null && mon !== null && this.#isTilingEnabled(ws) && this.#isScrolling(ws, mon)) {
-            this.#retileWorkspaceNow(ws, { forceRecompute: true });
-        }
+        // v0.727 (D): same activate pattern as #focusNeighborPointer —
+        // Muffin processes unminimize asynchronously, so a bare focus() in
+        // the same JS turn lands on a still-minimized window and stalls
+        // (observed race: ghost click left focus on the stage). Short delay
+        // first, activate, force the pan, then re-assert while focus is
+        // null and the target is still live.
+        Mainloop.timeout_add(150, () => {
+            try {
+                const now = global.get_current_time ? global.get_current_time() : 0;
+                if (typeof w.activate === 'function') w.activate(now);
+                else w.focus(now);
+            } catch (e) {}
+            if (ws !== null && mon !== null && this.#isTilingEnabled(ws) && this.#isScrolling(ws, mon)) {
+                this.#retileWorkspaceNow(ws, { forceRecompute: true });
+            }
+            return false;
+        });
+        const reassert = (delay) => Mainloop.timeout_add(delay, () => {
+            try {
+                if (!this.#focusWindow() && w && !wu.isMinimized(w)) {
+                    const now = global.get_current_time ? global.get_current_time() : 0;
+                    if (typeof w.activate === 'function') w.activate(now);
+                    else w.focus(now);
+                }
+            } catch (e) {}
+            return false;
+        });
+        reassert(600);
+        reassert(1200);
     }
 
     // Engine-minimized windows that left their strip (restored elsewhere, moved,
@@ -1467,8 +1672,14 @@ class Engine {
                 if (st && Array.isArray(st.order) && st.order.indexOf(key) >= 0)
                     st.order = st.order.filter(x => x !== key);
                 if (st && st.widths && st.widths[key] !== undefined) delete st.widths[key];
-                // v0.723: a closed window takes its pin with it.
-                if (st && st.pin && String(st.pin.key) === key) { st.pin = null; this.#save('pin-clear'); }
+                // v0.723/v0.727: a closed window takes its manual coord and
+                // pin mirror with it.
+                if (st) {
+                    let gone = false;
+                    if (st.coords && st.coords[key]) { delete st.coords[key]; gone = true; }
+                    if (st.pin && String(st.pin.key) === key) { st.pin = null; gone = true; }
+                    if (gone) this.#save('pin-clear');
+                }
             }
             const wf = this.#state.windowFlags[key];
             if (wf) delete this.#state.windowFlags[key];
@@ -1523,16 +1734,26 @@ class Engine {
             const fr = w.get_frame_rect();
             if (!fr) return;
             const k = String(key);
-            const val = Math.max(1, Math.floor(fr.width));
+            // v0.727 (F): overrides are CELL widths — the planner pads the
+            // inner gap out of them when placing (keptCellWidth un-pads
+            // realized frames the same way). Recording the raw FRAME width
+            // made a window dragged to W come back at W - innerGap and made
+            // keyboard resizeStep grow the frame by only one step from the
+            // pre-gap baseline. Record frame + innerGap.
+            const eg = this.#effectiveGaps(ws);
+            const val = Math.max(1, Math.floor(fr.width) + Math.max(0, Math.floor(eg.innerGap || 0)));
             if (st.widths[k] !== val) { st.widths[k] = val; this.#save('scroll-width-override'); }
         } catch (e) {}
     }
 
-    // v0.723: MANUAL REPOSITION pin — one per (ws, mon). { key, rect } where
-    // rect is the dropped frame rect (absolute screen coords). Set by a plain
-    // title-bar drag; repositioning any other window replaces it; cleared by
-    // Super+drag (reorder), by resizing the pinned window, by reset-layout,
-    // and when the pinned window closes.
+    // v0.723/v0.727: MANUAL COORDS — a plain title-bar drag records the
+    // dropped frame rect (absolute, clamped into the work area) in the
+    // per-window coords table st.coords[key]. st.pin keeps a mirror of the
+    // MOST RECENT drop ({ key, rect }) so the legacy state schema and the
+    // "most recent drop anchors" fallback keep working. Activation restores
+    // a window AT its entry (never edge-snapped); entries are evicted only
+    // by deliberate acts (close, reorder swap, layout reset) or when a
+    // monitor change makes the rect unshowable — never on focus changes.
     #pinWindow(ws, mon, key, w) {
         const st = this.#monState(ws, mon, true);
         if (!st) return false;
@@ -1541,22 +1762,48 @@ class Engine {
         if (!fr || !Number.isFinite(fr.x) || !Number.isFinite(fr.y)
             || !Number.isFinite(fr.width) || !Number.isFinite(fr.height)
             || fr.width <= 0 || fr.height <= 0) return false;
-        st.pin = {
-            key: String(key),
-            rect: { x: fr.x, y: fr.y, width: Math.floor(fr.width), height: Math.floor(fr.height) },
+        const eg = this.#effectiveGaps(ws);
+        const wa = wu.getTilingWorkArea(mon, eg.outerGap);
+        const rect = clampPinRect(fr, wa || fr) || {
+            x: Math.floor(fr.x), y: Math.floor(fr.y),
+            width: Math.floor(fr.width), height: Math.floor(fr.height),
         };
+        if (!st.coords) st.coords = Object.create(null);
+        st.coords[String(key)] = rect;
+        st.pin = { key: String(key), rect };
         this.#save('pin-window');
         if (this.#sdBool('debugRetileLog', false)) {
-            global.log(`tile-DBG pin ws=${ws} mon=${mon} key=${key} rect=${JSON.stringify(st.pin.rect)}`);
+            global.log(`tile-DBG coords ws=${st ? ws : '?'} mon=${mon} key=${key} rect=${JSON.stringify(rect)}`);
         }
         return true;
     }
 
+    // Forget remembered coords (C: deliberate acts only). `keys` = array of
+    // window keys; also clears the pin mirror when it points at one of them.
+    #forgetCoords(ws, mon, keys) {
+        const st = this.#monState(ws, mon, false);
+        if (!st) return;
+        let touched = false;
+        for (const key of keys || []) {
+            if (st.coords && st.coords[String(key)]) { delete st.coords[String(key)]; touched = true; }
+            if (st.pin && String(st.pin.key) === String(key)) { st.pin = null; touched = true; }
+        }
+        if (touched) this.#save('coords-forget');
+    }
+
     #clearPin(ws, mon, onlyKey) {
         const st = this.#monState(ws, mon, false);
-        if (!st || !st.pin) return false;
-        if (onlyKey !== undefined && onlyKey !== null && String(st.pin.key) !== String(onlyKey)) return false;
-        st.pin = null;
+        if (!st) return false;
+        let did = false;
+        if (onlyKey !== undefined && onlyKey !== null) {
+            if (st.coords && st.coords[String(onlyKey)]) { delete st.coords[String(onlyKey)]; did = true; }
+            if (st.pin && String(st.pin.key) === String(onlyKey)) { st.pin = null; did = true; }
+        } else if (st.pin) {
+            if (st.coords && st.coords[String(st.pin.key)]) delete st.coords[String(st.pin.key)];
+            st.pin = null;
+            did = true;
+        }
+        if (!did) return false;
         this.#save('pin-clear');
         if (this.#sdBool('debugRetileLog', false)) {
             global.log(`tile-DBG pin-clear ws=${ws} mon=${mon}${onlyKey ? ` key=${onlyKey}` : ''}`);
@@ -1591,6 +1838,10 @@ class Engine {
             // at) and stay skipped, as before.
             const wa = snap.workArea;
             const parkedSet = new Set((((this.#lastLayout[String(ws)] || Object.create(null))[String(mon)]) || {}).offscreenKeys || []);
+            // v0.727 (C): a reorder is a deliberate act — the pair involved
+            // (mover + the window its slot was taken from) loses its manual
+            // coords; the mover is re-pinned at the drop point by the caller.
+            let partnerKey = null;
             for (let i = 0; i < order.length; i++) {
                 const k = order[i];
                 if (k === key) continue;
@@ -1598,6 +1849,7 @@ class Engine {
                     const gs = this.#ghosts ? this.#ghosts.sliceOf(k) : null;
                     if (!gs) continue; // parked slot: no ghost, not a target
                     if (cx >= gs.x && cx <= gs.x + gs.width && cy >= gs.y && cy <= gs.y + gs.height) {
+                        partnerKey = k;
                         order.splice(order.indexOf(key), 1);
                         order.splice(i, 0, key);
                         break;
@@ -1610,11 +1862,13 @@ class Engine {
                 // Off-view rects are not drop targets: nothing visible to aim at.
                 if (r.x + r.width <= wa.x || r.x >= wa.x + wa.width) continue;
                 if (cx >= r.x && cx <= r.x + r.width && cy >= r.y && cy <= r.y + r.height) {
+                    partnerKey = k;
                     order.splice(order.indexOf(key), 1);
                     order.splice(i, 0, key);
                     break;
                 }
             }
+            this.#forgetCoords(ws, mon, partnerKey ? [key, partnerKey] : [key]);
         }
         if (String(st.order) !== String(order)) {
             try {
@@ -1869,6 +2123,9 @@ class Engine {
         const b = order.indexOf(snap.stripKeys[idx]);
         if (a < 0 || b < 0) return false;
         const tmp = order[a]; order[a] = order[b]; order[b] = tmp;
+        // v0.727 (C): a keyboard swap is a deliberate reorder — the swapped
+        // pair loses its manual coords.
+        this.#forgetCoords(ws, mon, [order[a], order[b]]);
         try {
             global.log(`tile-ORDER swap ws=${ws} mon=${mon} focus=${snap.stripKeys[snap.focusIndex]} ` +
                 `dir=${dir}: ${JSON.stringify(order)}`);
@@ -1976,6 +2233,7 @@ class Engine {
                 mon.orderIdent = null;
                 mon.widths = Object.create(null);
                 mon.pin = null; // v0.723: reset clears the manual-reposition pin
+                mon.coords = Object.create(null); // v0.727: and the coords table
             }
         }
         delete this.#lastLayout[String(ws)];

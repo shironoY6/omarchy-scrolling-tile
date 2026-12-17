@@ -1136,6 +1136,28 @@ function clampPinRect(rect, workArea) {
 }
 
 /**
+ * v0.727: YIELD GATE support — clamp a rect into the view band on X exactly as
+ * clampPinRect does, then report whether the clamp was a NO-OP. The reposition
+ * branch uses this on the focused window's coords entry: an unclamped entry
+ * (x >= wa.x, x + width <= wa.x + wa.width) can be restored exactly where the
+ * user left it; a clamped one cannot, and the activation yields to the scroll
+ * path for this retile instead of dragging the remembered layout around a
+ * position the window was never at.
+ *
+ * @param {{x:number,y:number,width:number,height:number}} rect coords entry rect
+ * @param {{x:number,y:number,width:number,height:number}} workArea tiling work area
+ * @returns {?{clamped: {x:number,y:number,width:number,height:number}, exact: boolean}}
+ *          null when the entry carries no usable geometry
+ */
+function clampRectExact(rect, workArea) {
+    const c = clampPinRect(rect, workArea);
+    if (!c) return null;
+    if (!rect || !Number.isFinite(Number(rect.x)) || !Number.isFinite(Number(rect.width))) return null;
+    const exact = Math.floor(Number(rect.x)) === c.x && Math.floor(Number(rect.width)) === c.width;
+    return { clamped: c, exact };
+}
+
+/**
  * v0.723/v0.724: MANUAL REPOSITION layout. The pinned window keeps its dropped
  * rect EXACTLY (clamped to the work area, no inner-gap padding — "stays
  * exactly where dropped"); the other strip windows reflow around it keeping
@@ -1163,6 +1185,16 @@ function clampPinRect(rect, workArea) {
  * The focused window is NOT special here: the pin IS the arrangement and the
  * planner takes no focus input.
  *
+ * v0.727: two additions —
+ *  - opts.anchorRect: when the PINNED window's own coords entry overhangs the
+ *    view band, the anchor is clamped to show it maximally (the caller proved
+ *    the overhang is live-hangable: same-monitor majority). The clamped rect
+ *    is what the neighbours flank.
+ *  - opts.parkMode: 'copy' (default, legacy) copies the nearest neighbour's
+ *    rect onto parked windows (fake positions for minimized ghosts); 'keep'
+ *    parks them at their OWN slots beyond the band edge — live-hangable
+ *    windows the caller keeps mapped, hanging off-view.
+ *
  * @param {object} opts
  * @param {*[]} opts.winKeys strip keys, in strip order
  * @param {{x:number,y:number,width:number,height:number}} opts.workArea
@@ -1175,6 +1207,10 @@ function clampPinRect(rect, workArea) {
  *        neither an override nor a realized rect split the leftover
  * @param {string} opts.pinnedKey the pinned window's key
  * @param {{x:number,y:number,width:number,height:number}} opts.pinnedRect dropped frame rect (absolute)
+ * @param {?{x:number,y:number,width:number,height:number}} opts.anchorRect v0.727:
+ *        live-hang anchor — overrides pinnedRect for the pinned window's slot,
+ *        clamped to the view only on X (maximal edge visibility)
+ * @param {'copy'|'keep'} [opts.parkMode='copy'] v0.727: see header
  * @returns {?{rectByKey: Object, keysInOrder: string[], offset: number, offscreenKeys: string[], crossingKeys: string[]}}
  *          null when the plan cannot be made (pin unknown / rect unusable)
  */
@@ -1193,6 +1229,26 @@ function computeRepositionLayout(opts) {
     const innerGap = Math.max(0, Math.floor(Number(o.innerGap) || 0));
     const overrides = (o.widthOverrides && typeof o.widthOverrides === 'object') ? o.widthOverrides : null;
     const realized = (o.realizedByKey && typeof o.realizedByKey === 'object') ? o.realizedByKey : null;
+    const parkKeep = o.parkMode === 'keep';
+
+    // v0.727: a live-hang anchor overrides the clamped pin rect. The caller
+    // passes it only after proving the overhang stays on the strip's own
+    // monitor; the clamp here only pins the anchor INTO the band (the window
+    // sits at the edge showing as much of itself as possible), never back
+    // inside like clampPinRect's full containment does.
+    const viewL0 = wa.x, viewR0 = wa.x + wa.width;
+    let anchor = null;
+    if (o.anchorRect) {
+        const ar = o.anchorRect;
+        const aw = Math.floor(Number(ar.width)), ah = Math.floor(Number(ar.height));
+        if (Number.isFinite(aw) && Number.isFinite(ah) && aw > 0 && ah > 0) {
+            let ax = Math.floor(Number(ar.x));
+            if (ax + aw > viewR0) ax = viewR0 - aw;
+            if (ax < viewL0) ax = viewL0;
+            anchor = { x: ax, y: Math.floor(Number(ar.y)) || wa.y, width: aw, height: ah };
+        }
+    }
+    if (!anchor) anchor = pinRect;
 
     // v0.725: realized frame widths are UN-PADDED into cell widths — the same
     // reconstruction computeScrollLayout() does (v0.698): applyInnerGapsToRect()
@@ -1217,15 +1273,16 @@ function computeRepositionLayout(opts) {
     const out = { rectByKey: Object.create(null), keysInOrder: [], offset: 0, offscreenKeys: [], crossingKeys: [] };
     for (let j = 0; j < n; j++) out.keysInOrder.push(String(keys[j]));
 
-    // The pin: exactly where it was dropped (clamped), no gap padding.
-    out.rectByKey[pinnedKey] = pinRect;
+    // The pin / anchor: exactly where it was dropped (clamped) or the
+    // live-hang anchor, no gap padding.
+    out.rectByKey[pinnedKey] = anchor;
 
     // Two sides around the pin. `idxs` are strip indices in strip order;
     // the LEFT side is filled right-to-left ending at the pin's left edge,
     // the RIGHT side left-to-right starting at the pin's right edge.
     const sides = [
-        { idxs: [], space: pinRect.x - wa.x, dir: 'left' },
-        { idxs: [], space: (wa.x + wa.width) - (pinRect.x + pinRect.width), dir: 'right' },
+        { idxs: [], space: anchor.x - wa.x, dir: 'left' },
+        { idxs: [], space: (wa.x + wa.width) - (anchor.x + anchor.width), dir: 'right' },
     ];
     for (let j = 0; j < n; j++) {
         if (j === pinIdx) continue;
@@ -1275,11 +1332,24 @@ function computeRepositionLayout(opts) {
         const parkedIdx = [];
         let nearest = null;
         if (side.dir === 'left') {
-            let edge = pinRect.x;
+            let edge = anchor.x;
             for (let i = m - 1; i >= 0; i--) {
                 const k = String(keys[side.idxs[i]]);
                 const rect = { x: edge - widths[i], y: wa.y, width: widths[i], height: wa.height };
-                if (rect.x + rect.width <= viewL) { parkedIdx.push(i); continue; }
+                if (rect.x + rect.width <= viewL) {
+                    if (parkKeep) {
+                        // v0.727 live-hang park: the window keeps its OWN slot
+                        // (it may sit fully off-view) instead of copying a
+                        // neighbour's rect — the caller decides ghost vs hang.
+                        const pr0 = applyInnerGapsToRect(rect, wa, innerGap);
+                        out.rectByKey[k] = pr0;
+                        out.offscreenKeys.push(k);
+                        if (pr0.x < viewL - EPS || pr0.x + pr0.width > viewR + EPS) out.crossingKeys.push(k);
+                        edge = rect.x;
+                        continue;
+                    }
+                    parkedIdx.push(i); continue;
+                }
                 if (!nearest) nearest = rect;
                 out.rectByKey[k] = applyInnerGapsToRect(rect, wa, innerGap);
                 const pr = out.rectByKey[k];
@@ -1287,11 +1357,21 @@ function computeRepositionLayout(opts) {
                 edge = rect.x;
             }
         } else {
-            let edge = pinRect.x + pinRect.width;
+            let edge = anchor.x + anchor.width;
             for (let i = 0; i < m; i++) {
                 const k = String(keys[side.idxs[i]]);
                 const rect = { x: edge, y: wa.y, width: widths[i], height: wa.height };
-                if (rect.x >= viewR) { parkedIdx.push(i); continue; }
+                if (rect.x >= viewR) {
+                    if (parkKeep) {
+                        const pr0 = applyInnerGapsToRect(rect, wa, innerGap);
+                        out.rectByKey[k] = pr0;
+                        out.offscreenKeys.push(k);
+                        if (pr0.x < viewL - EPS || pr0.x + pr0.width > viewR + EPS) out.crossingKeys.push(k);
+                        edge = rect.x + rect.width;
+                        continue;
+                    }
+                    parkedIdx.push(i); continue;
+                }
                 if (!nearest) nearest = rect;
                 out.rectByKey[k] = applyInnerGapsToRect(rect, wa, innerGap);
                 const pr = out.rectByKey[k];
@@ -1300,10 +1380,10 @@ function computeRepositionLayout(opts) {
             }
         }
 
-        // Parked windows copy the nearest placed neighbour's rect wholesale
-        // (fake position — the caller minimizes them); with no placed
-        // neighbour on the side they copy the pin rect.
-        const parkRect = nearest || { x: pinRect.x, y: pinRect.y, width: pinRect.width, height: pinRect.height };
+        // Parked windows (copy mode) copy the nearest placed neighbour's rect
+        // wholesale (fake position — the caller minimizes them); with no placed
+        // neighbour on the side they copy the anchor rect.
+        const parkRect = nearest || { x: anchor.x, y: anchor.y, width: anchor.width, height: anchor.height };
         for (const i of parkedIdx) {
             const k = String(keys[side.idxs[i]]);
             out.rectByKey[k] = { x: parkRect.x, y: parkRect.y, width: parkRect.width, height: parkRect.height };
@@ -1314,5 +1394,5 @@ function computeRepositionLayout(opts) {
     return out;
 }
 
-module.exports = { computeScrollLayout, realizedStripOverlaps, computeRevealEdgeShrink, minOnscreenBandPx, compareWindowsByPosition, clampPinRect, computeRepositionLayout };
+module.exports = { computeScrollLayout, realizedStripOverlaps, computeRevealEdgeShrink, minOnscreenBandPx, compareWindowsByPosition, clampPinRect, clampRectExact, computeRepositionLayout };
 /* scrolling-layout.js END */

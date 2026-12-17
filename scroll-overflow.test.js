@@ -34,7 +34,7 @@ global.imports = { gi: { Meta: {} }, ui: { main: {} }, mainloop: {} };
 
 const test = require('node:test');
 const assert = require('node:assert');
-const { computeScrollLayout, computeRevealEdgeShrink, minOnscreenBandPx, compareWindowsByPosition, clampPinRect, computeRepositionLayout } = require('./scrolling-layout');
+const { computeScrollLayout, computeRevealEdgeShrink, minOnscreenBandPx, compareWindowsByPosition, clampPinRect, clampRectExact, computeRepositionLayout } = require('./scrolling-layout');
 
 const WA = { x: 0, y: 0, width: 1920, height: 1040 };
 
@@ -2039,4 +2039,85 @@ test('clampPinRect: shrinks overhang, keeps position inside the area', () => {
         { x: 0, y: 0, width: 1920, height: 1040 });
     assert.strictEqual(clampPinRect(null, WA), null);
     assert.strictEqual(clampPinRect({ x: 0, y: 0, width: 0, height: 0 }, WA), null);
+});
+
+// ---------------------------------------------------------------------------
+// v0.727: clampRectExact + reposition parkMode/anchorRect
+// ---------------------------------------------------------------------------
+
+test('clampRectExact: inside the area is exact, overhang is clamped', () => {
+    const a = clampRectExact({ x: 500, y: 100, width: 600, height: 800 }, WA);
+    assert.ok(a);
+    assert.strictEqual(a.exact, true);
+    assert.deepStrictEqual(a.clamped, { x: 500, y: 100, width: 600, height: 800 });
+    const b = clampRectExact({ x: 1500, y: 100, width: 600, height: 800 }, WA);
+    assert.ok(b);
+    assert.strictEqual(b.exact, false);
+    assert.deepStrictEqual(b.clamped, { x: 1320, y: 100, width: 600, height: 800 });
+    assert.strictEqual(clampRectExact(null, WA), null);
+    assert.strictEqual(clampRectExact({ x: 0, y: 0, width: 0, height: 5 }, WA), null);
+});
+
+test('reposition parkMode=keep: parked windows keep their OWN slot, not a copy', () => {
+    const res = reposition({
+        winKeys: ['w0', 'w1'],
+        pinnedKey: 'w0',
+        pinnedRect: { x: 1620, y: 0, width: 300, height: 1040 },
+        parkMode: 'keep',
+    });
+    assert.ok(res);
+    assert.deepStrictEqual(rectOf(res, 'w0'), { x: 1620, y: 0, width: 300, height: 1040 });
+    // w1 parks RIGHT of the band edge at its own slot (negative space -> zero
+    // leftover; with an even share floor of minWidth it sits past viewR).
+    assert.deepStrictEqual(res.offscreenKeys, ['w1']);
+    const r1 = rectOf(res, 'w1');
+    assert.ok(r1.x >= 1920, `parked slot stays past the band edge: x=${r1.x}`);
+    assert.notDeepStrictEqual(r1, rectOf(res, 'w0')); // NOT the anchor copy
+});
+
+test('reposition parkMode default stays copy (legacy)', () => {
+    const res = reposition({
+        winKeys: ['w0', 'w1'],
+        pinnedKey: 'w0',
+        pinnedRect: { x: 1620, y: 0, width: 300, height: 1040 },
+    });
+    assert.deepStrictEqual(rectOf(res, 'w1'), rectOf(res, 'w0')); // wholesale copy
+});
+
+test('reposition anchorRect: overhanging anchor clamps to the band edge, neighbours flank inland', () => {
+    // The live-hang case: remembered coords sit past the band edge (proved
+    // same-monitor by the caller). The anchor shows as much as possible at
+    // the right edge; the neighbour gets a kept slot to its left.
+    const res = reposition({
+        winKeys: ['w1', 'w0'],
+        pinnedKey: 'w0',
+        pinnedRect: { x: 1500, y: 100, width: 600, height: 800 }, // clamped -> 1320
+        anchorRect: { x: 1500, y: 100, width: 600, height: 800 },
+        realizedByKey: { w1: { x: 100, y: 0, width: 400, height: 1040 } },
+        parkMode: 'keep',
+    });
+    assert.ok(res);
+    // anchor: x clamped to viewR - width = 1320, y/height kept as-is.
+    assert.deepStrictEqual(rectOf(res, 'w0'), { x: 1320, y: 100, width: 600, height: 800 });
+    // neighbour keeps its realized width (400 cell) flanking the anchor's left.
+    const r1 = rectOf(res, 'w1');
+    assert.strictEqual(r1.width, 400);
+    assert.ok(r1.x + r1.width <= 1320 + 8);
+});
+
+test('reposition anchorRect: fully off-view anchor keeps the anchor at the band edge and parks the rest (keep)', () => {
+    const res = reposition({
+        winKeys: ['w0', 'w1', 'w2'],
+        pinnedKey: 'w0',
+        pinnedRect: { x: 2000, y: 0, width: 300, height: 1040 },
+        anchorRect: { x: 2000, y: 0, width: 300, height: 1040 },
+        parkMode: 'keep',
+    });
+    assert.ok(res);
+    // anchor clamped INTO the band edge (live-hang edge placement)
+    assert.deepStrictEqual(rectOf(res, 'w0'), { x: 1620, y: 0, width: 300, height: 1040 });
+    assert.deepStrictEqual(res.offscreenKeys, ['w1', 'w2']);
+    // parked windows have their own (past-edge) slots, distinct from the anchor
+    const a = rectOf(res, 'w1'), b = rectOf(res, 'w2');
+    assert.ok(a.x >= 1920 && b.x > a.x, `own slots past the band: ${JSON.stringify(a)} ${JSON.stringify(b)}`);
 });
