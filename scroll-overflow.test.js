@@ -34,7 +34,7 @@ global.imports = { gi: { Meta: {} }, ui: { main: {} }, mainloop: {} };
 
 const test = require('node:test');
 const assert = require('node:assert');
-const { computeScrollLayout, computeRevealEdgeShrink, minOnscreenBandPx, compareWindowsByPosition } = require('./scrolling-layout');
+const { computeScrollLayout, computeRevealEdgeShrink, minOnscreenBandPx, compareWindowsByPosition, clampPinRect, computeRepositionLayout } = require('./scrolling-layout');
 
 const WA = { x: 0, y: 0, width: 1920, height: 1040 };
 
@@ -1781,4 +1781,136 @@ test('order: sorting is stable and order-independent (input permutation gives th
     assert.deepStrictEqual(p1, [5, 6, 1]);
     assert.deepStrictEqual(p2, p1);
     assert.deepStrictEqual(p3, p1);
+});
+
+// ---------------------------------------------------------------------------
+// v0.723: manual reposition (computeRepositionLayout)
+// ---------------------------------------------------------------------------
+
+function reposition(opts) {
+    return computeRepositionLayout(Object.assign({ workArea: WA, innerGap: 0, minWidth: 40 }, opts));
+}
+
+test('reposition: pin keeps its dropped rect, neighbours reflow in strip order', () => {
+    const res = reposition({
+        winKeys: ['w0', 'w1', 'w2', 'w3'],
+        pinnedKey: 'w1',
+        pinnedRect: { x: 500, y: 100, width: 600, height: 800 },
+    });
+    assert.ok(res);
+    // Strip order in, strip order out — reposition never reorders.
+    assert.deepStrictEqual(res.keysInOrder, ['w0', 'w1', 'w2', 'w3']);
+    assert.deepStrictEqual(res.offscreenKeys, []);
+    assert.deepStrictEqual(res.crossingKeys, []);
+    assert.strictEqual(res.offset, 0);
+    // The pin: exactly where it was dropped (clamped, y/height kept).
+    assert.deepStrictEqual(rectOf(res, 'w1'), { x: 500, y: 100, width: 600, height: 800 });
+    // Left side (earlier in order): fills right-to-left from the pin, evenly.
+    assert.deepStrictEqual(rectOf(res, 'w0'), { x: 0, y: 0, width: 500, height: 1040 });
+    // Right side (later in order): fills left-to-right from the pin, evenly.
+    assert.deepStrictEqual(rectOf(res, 'w2'), { x: 1100, y: 0, width: 410, height: 1040 });
+    assert.deepStrictEqual(rectOf(res, 'w3'), { x: 1510, y: 0, width: 410, height: 1040 });
+});
+
+test('reposition: width overrides win on each side', () => {
+    const res = reposition({
+        winKeys: ['w0', 'w1', 'w2', 'w3'],
+        pinnedKey: 'w1',
+        pinnedRect: { x: 500, y: 100, width: 600, height: 800 },
+        widthOverrides: { w0: 300, w3: 500 },
+    });
+    assert.deepStrictEqual(rectOf(res, 'w0'), { x: 200, y: 0, width: 300, height: 1040 });
+    assert.deepStrictEqual(rectOf(res, 'w2'), { x: 1100, y: 0, width: 320, height: 1040 });
+    assert.deepStrictEqual(rectOf(res, 'w3'), { x: 1420, y: 0, width: 500, height: 1040 });
+});
+
+test('reposition: dropped rect is clamped into the work area', () => {
+    const res = reposition({
+        winKeys: ['w0', 'w1'],
+        pinnedKey: 'w0',
+        pinnedRect: { x: 1800, y: 900, width: 300, height: 400 },
+    });
+    // x clamped to wa.width - width, y clamped to wa.height - height.
+    assert.deepStrictEqual(rectOf(res, 'w0'), { x: 1620, y: 640, width: 300, height: 400 });
+    // The pin sits at the right edge: the remaining side has zero space and parks.
+    assert.deepStrictEqual(res.offscreenKeys, ['w1']);
+    assert.deepStrictEqual(rectOf(res, 'w1'), { x: 1620, y: 640, width: 300, height: 400 });
+});
+
+test('reposition: overflowing side parks from the far end, survivors fill exactly', () => {
+    const res = reposition({
+        winKeys: ['w0', 'w1', 'w2', 'w3'],
+        pinnedKey: 'w0',
+        pinnedRect: { x: 100, y: 0, width: 400, height: 1040 },
+        minWidth: 500,
+    });
+    // Right side: space 1420 for three windows at min 500 => 1500 > 1420.
+    // Park the FURTHEST from the pin (w3), then stretch the survivors to fill.
+    assert.deepStrictEqual(res.offscreenKeys, ['w3']);
+    assert.deepStrictEqual(rectOf(res, 'w1'), { x: 500, y: 0, width: 710, height: 1040 });
+    assert.deepStrictEqual(rectOf(res, 'w2'), { x: 1210, y: 0, width: 710, height: 1040 });
+    // Parked window copies the nearest placed neighbour's rect (fake position).
+    assert.deepStrictEqual(rectOf(res, 'w3'), rectOf(res, 'w1'));
+});
+
+test('reposition: pin at an edge puts every window on the other side', () => {
+    const leftPinned = reposition({
+        winKeys: ['w0', 'w1', 'w2'],
+        pinnedKey: 'w0',
+        pinnedRect: { x: 0, y: 0, width: 640, height: 1040 },
+    });
+    assert.deepStrictEqual(rectOf(leftPinned, 'w1'), { x: 640, y: 0, width: 640, height: 1040 });
+    assert.deepStrictEqual(rectOf(leftPinned, 'w2'), { x: 1280, y: 0, width: 640, height: 1040 });
+
+    // Pin at the right edge: the left side fills right-to-left, strip order kept.
+    const rightPinned = reposition({
+        winKeys: ['w0', 'w1', 'w2'],
+        pinnedKey: 'w2',
+        pinnedRect: { x: 1280, y: 0, width: 640, height: 1040 },
+    });
+    assert.deepStrictEqual(rectOf(rightPinned, 'w0'), { x: 0, y: 0, width: 640, height: 1040 });
+    assert.deepStrictEqual(rectOf(rightPinned, 'w1'), { x: 640, y: 0, width: 640, height: 1040 });
+    assert.deepStrictEqual(rectOf(rightPinned, 'w2'), { x: 1280, y: 0, width: 640, height: 1040 });
+});
+
+test('reposition: inner gap pads the neighbours, never the pin', () => {
+    const res = reposition({
+        winKeys: ['w0', 'w1', 'w2'],
+        pinnedKey: 'w1',
+        pinnedRect: { x: 500, y: 0, width: 600, height: 1040 },
+        innerGap: 18,
+    });
+    // Pin untouched: the dropped rect is sacred.
+    assert.deepStrictEqual(rectOf(res, 'w1'), { x: 500, y: 0, width: 600, height: 1040 });
+    // w0 touches the left/top/bottom work-area edges: only its inner (right)
+    // edge is padded (ceil(18/2) = 9).
+    assert.deepStrictEqual(rectOf(res, 'w0'), { x: 0, y: 0, width: 491, height: 1040 });
+    // w2 touches the right edge: only its inner (left) edge is padded.
+    assert.deepStrictEqual(rectOf(res, 'w2'), { x: 1109, y: 0, width: 811, height: 1040 });
+});
+
+test('reposition: unusable input declines with null', () => {
+    const base = {
+        winKeys: ['w0', 'w1'],
+        pinnedKey: 'w0',
+        pinnedRect: { x: 100, y: 0, width: 400, height: 1040 },
+    };
+    assert.strictEqual(reposition(Object.assign({}, base, { pinnedKey: null })), null);
+    assert.strictEqual(reposition(Object.assign({}, base, { pinnedKey: 'nope' })), null);
+    assert.strictEqual(reposition(Object.assign({}, base, { winKeys: [] })), null);
+    assert.strictEqual(reposition(Object.assign({}, base, { workArea: null })), null);
+    assert.strictEqual(reposition(Object.assign({}, base, { pinnedRect: { x: 0, y: 0, width: 0, height: 100 } })), null);
+    assert.strictEqual(reposition(Object.assign({}, base, { pinnedRect: null })), null);
+});
+
+test('clampPinRect: shrinks overhang, keeps position inside the area', () => {
+    assert.deepStrictEqual(clampPinRect({ x: -50, y: 10, width: 200, height: 100 }, WA),
+        { x: 0, y: 10, width: 200, height: 100 });
+    assert.deepStrictEqual(clampPinRect({ x: 1900, y: 10, width: 200, height: 100 }, WA),
+        { x: 1720, y: 10, width: 200, height: 100 });
+    // Over-sized in both axes: fills the work area, so (10,10) is not feasible.
+    assert.deepStrictEqual(clampPinRect({ x: 10, y: 10, width: 5000, height: 5000 }, WA),
+        { x: 0, y: 0, width: 1920, height: 1040 });
+    assert.strictEqual(clampPinRect(null, WA), null);
+    assert.strictEqual(clampPinRect({ x: 0, y: 0, width: 0, height: 0 }, WA), null);
 });

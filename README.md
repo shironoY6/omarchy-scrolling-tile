@@ -23,7 +23,18 @@ ghost sliver to switch into the window partially outside.
 - Push-on-resize: the window under a live resize grab keeps the position the
   grab left it at; the neighbours are placed end-to-end around it, so its new
   width pushes them away (earlier windows left, later windows right). A live
-  MOVE grab skips the retile; the drop settles order (insert) and the layout.
+  MOVE grab skips the retile; the drop settles the layout.
+- Manual reposition: a plain title-bar drag pins the window exactly where the
+  drop left it (clamped to the work area, dropped y/height kept) and the
+  neighbours reflow around it in strip order — earlier windows left, later
+  windows right — widening or narrowing to fill their side end-to-end. No
+  reorder, no snap-back. One pin per monitor; repositioning another window
+  replaces it; a click without travel pins nothing; it survives minimize and
+  restore, and clears on Super+drag, on resizing the pinned window, on reset
+  and when the window closes.
+- Reorder: Super+title-bar drag drops the window into the neighbour under the
+  drop center and the strip re-snaps to its slots (activation sliver included)
+  — the v0.722 behavior, unchanged.
 
 Hotkeys are optional (`enableHotkeys`, default on, macOS-style Super keys):
 hotkeys.js dispatches presses straight into the same
@@ -49,8 +60,7 @@ the hotkey owner.
 
 Actions accepted in command.json: focus-neighbor, focus-edge (dir W/E +
 monitorX, for screen-edge click strips), swap-neighbor, resize-step,
-pan (dir L/R, bundled steps, step px, pointer x), toggle-scrolling,
-reveal-edge, open-terminal, toggle-tiling, toggle-gaps,
+toggle-scrolling, reveal-edge, open-terminal, toggle-tiling, toggle-gaps,
 retile (arg=force), reset-layout, toggle-float, defloat-all, show-status,
 notify, dump-geometry, dump-stats, perf-reset, perf-ab.
 
@@ -66,20 +76,11 @@ autostart entry pointing at this engine's hooks dir; `--no-edge` skips
 it, and missing gcc/X11 headers only downgrade the install — the engine
 itself never needs the helper.
 
-The same helper carries the pan gesture: hold LMB+RMB over a window and
-drag to pan that monitor's scrolling strip (conveyor metaphor — mouse
-right scrolls the later windows into view). The helper grabs the pointer
-for the drag so window drags and text selection stay out of the gesture;
-when another client already owns the pointer (typically the context menu
-the right press opens) it retries every ~60 ms and dismisses the menu with
-a synthetic Escape, then grabs. One step of travel is `--pan-step-px`
-(default 96, 0 disables the gesture). The pan stays where you left it after
-release; the next focus-driven retile re-anchors as usual.
-
-Pure model modules are reused verbatim from hyprmon (scrolling-layout.js,
-window-utils.js, tiling-state-io.js, window-grabs.js, forced-float-rules.js);
-`scroll-overflow.test.js` runs them (the one side-state test is dropped: the
-engine keeps that state inline in engine.js).
+Model modules come from hyprmon: tiling-state-io.js and forced-float-rules.js
+are reused verbatim; scrolling-layout.js, window-utils.js and window-grabs.js
+are extended here (reposition planner, minimized-window gates, Super detection
+at grab end). `scroll-overflow.test.js` runs them (the one side-state test is
+dropped: the engine keeps that state inline in engine.js).
 
 Install: `./install.sh` (copy by default, `--symlink` for dev mode,
 `--no-hotkeys` seeds enableHotkeys off, `--no-edge` skips the edge-click

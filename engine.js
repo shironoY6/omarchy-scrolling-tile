@@ -13,7 +13,12 @@
 // strip order around it, so the width it gains pushes the neighbours away from
 // it (earlier windows left, later windows right) until they leave the screen.
 // A live MOVE grab skips the retile entirely — the pointer owns the window; the
-// release (drop-insert order + force retile) settles it.
+// release settles it.
+// Manual reposition (v0.723): the modifier at release splits the drag gestures.
+// Super held = reorder (drop-insert on the neighbour under the drop center,
+// then the strip re-snaps, as before). Plain drag = the window pins where it
+// was dropped (clamped to the work area, keeps the dropped y/height) and the
+// neighbours reflow around it in strip order — no reorder, no snap-back.
 //
 // Hotkeys are optional (enableHotkeys setting, default on): hotkeys.js
 // dispatches presses straight into the same
@@ -29,7 +34,7 @@ const Mainloop = imports.mainloop;
 const GLib = imports.gi.GLib;
 const Settings = imports.ui.settings;
 
-const { computeScrollLayout, realizedStripOverlaps, computeRevealEdgeShrink, compareWindowsByPosition } = require('./scrolling-layout');
+const { computeScrollLayout, realizedStripOverlaps, computeRevealEdgeShrink, compareWindowsByPosition, clampPinRect, computeRepositionLayout } = require('./scrolling-layout');
 const wu = require('./window-utils');
 const { TilingStateIO } = require('./tiling-state-io');
 const { connectWindowGrabs } = require('./window-grabs');
@@ -69,6 +74,7 @@ class Engine {
     #lastLayout = Object.create(null);    // wsKey -> monKey -> { keysInOrder, offset, offscreenKeys }
     #scrollOffsets = Object.create(null); // wsKey -> monKey -> prev offset
     #movingWindowKeys = new Set();
+    #moveBeginRects = new Map();          // key -> frame rect at move-grab begin (drag-distance check)
     #resizingWindowKeys = new Set();
     #suppressGeomUntilByKey = Object.create(null);
     #forcedFloatRules = null;
@@ -120,6 +126,9 @@ class Engine {
                         if (!monSt || typeof monSt !== 'object') continue;
                         monSt.order = null;
                         monSt.widths = Object.create(null);
+                        // v0.723: the manual-reposition pin is window-keyed
+                        // (stable sequence) like order/widths — session-scoped.
+                        monSt.pin = null;
                     }
                 }
             }
@@ -189,18 +198,57 @@ class Engine {
                 const mon = this.#monIndex(w);
                 if (ws === null || mon === null || !this.#isTilingEnabled(ws) || !this.#isScrolling(ws, mon)) return;
                 this.#recordWidthOverride(ws, mon, k, w);
+                // v0.723: resizing the pinned window invalidates the pin — the
+                // dropped rect no longer describes it, and the push retile
+                // below re-places the strip anyway.
+                this.#clearPin(ws, mon, k);
                 // Settle with the PUSH anchor: the resized window keeps the
                 // position the grab left it at; neighbours follow in order.
                 this.#retileWorkspaceNow(ws, { forceRecompute: true, pushKey: k });
             },
-            onMoveBegin: (w) => { this.#movingWindowKeys.add(String(this.#windowKey(w))); },
-            onMoveEnd: (w) => {
+            onMoveBegin: (w) => {
+                const k = String(this.#windowKey(w));
+                this.#movingWindowKeys.add(k);
+                try {
+                    const fr = w.get_frame_rect();
+                    if (fr) this.#moveBeginRects.set(k, { x: fr.x, y: fr.y });
+                } catch (e) {}
+            },
+            // v0.723: the modifier at RELEASE splits the two drag gestures
+            // (empirically verified: plain state=16, Super state=80, bit 64).
+            //   Super held  = reorder gesture, unchanged from v0.722:
+            //                 drop-insert on the neighbour under the drop
+            //                 center, then the strip re-snaps. Clears the pin.
+            //   plain drag  = MANUAL REPOSITION: the window pins where the
+            //                 drop left it (no reorder, no snap-back); the
+            //                 neighbours reflow around it in strip order.
+            // A title-bar click with no travel pins nothing (stray clicks
+            // must not reflow the strip).
+            onMoveEnd: (w, op, superHeld) => {
                 const k = String(this.#windowKey(w));
                 this.#movingWindowKeys.delete(k);
+                const begin = this.#moveBeginRects.get(k);
+                this.#moveBeginRects.delete(k);
                 const ws = this.#wsIndex(w);
                 const mon = this.#monIndex(w);
                 if (ws === null || mon === null || !this.#isTilingEnabled(ws) || !this.#isScrolling(ws, mon)) return;
-                this.#dropInsertOrder(ws, mon, k, w);
+                if (superHeld) {
+                    this.#clearPin(ws, mon);
+                    this.#dropInsertOrder(ws, mon, k, w);
+                    this.#retileWorkspaceNow(ws, { forceRecompute: true });
+                    return;
+                }
+                if (begin) {
+                    let fr = null;
+                    try { fr = w.get_frame_rect(); } catch (e) {}
+                    if (fr && Math.abs(fr.x - begin.x) < 4 && Math.abs(fr.y - begin.y) < 4) return;
+                }
+                // Only strip candidates get a pin: a FLOATING window dragged
+                // here would park a pin under a key the strip never sees, and
+                // it would snap to that rect the moment the window is defloated.
+                const snap = this.#stripSnapshot(ws, mon);
+                if (!snap || snap.stripKeys.indexOf(k) < 0) return;
+                this.#pinWindow(ws, mon, k, w);
                 this.#retileWorkspaceNow(ws, { forceRecompute: true });
             },
         });
@@ -221,7 +269,6 @@ class Engine {
             focusEdgeMonitor: (monitorX, dir, monitorHint) => this.#focusEdgeMonitor(monitorX, dir, monitorHint),
             swapNeighbor: (ws, mon, dir) => this.#swapNeighbor(ws, this.#hookMonitor(mon), dir),
             resizeStep: (ws, mon, sign) => this.#resizeStep(ws, this.#hookMonitor(mon), sign),
-            panStrip: (ws, mon, dir, steps, stepPx, x) => this.#panStrip(ws, mon, dir, steps, stepPx, x),
             openTerminal: () => this.#openTerminal(),
             toggleFloatFocused: () => this.#toggleFloatFocused(),
             defloatAllWindows: () => this.#defloatAllWindows(),
@@ -344,7 +391,7 @@ class Engine {
         if (!side.monitors || typeof side.monitors !== 'object') side.monitors = Object.create(null);
         let monSt = side.monitors[String(mon)];
         if (!monSt && create) {
-            monSt = { scrolling: this.#sdBool('scrollingDefaultEnabled', true), widths: Object.create(null), order: null, orderIdent: null };
+            monSt = { scrolling: this.#sdBool('scrollingDefaultEnabled', true), widths: Object.create(null), order: null, orderIdent: null, pin: null };
             side.monitors[String(mon)] = monSt;
         }
         if (monSt) {
@@ -361,6 +408,16 @@ class Engine {
             if (monSt.orderIdent === undefined) monSt.orderIdent = null;
             else if (!Array.isArray(monSt.orderIdent)) monSt.orderIdent = null;
             else monSt.orderIdent = monSt.orderIdent.filter(k => typeof k === 'string' && k);
+            // v0.723: the manual-reposition pin. One per (ws, mon): { key,
+            // rect } with the dropped frame rect. Validate whatever the state
+            // file carries — a malformed pin must degrade to "no pin".
+            if (monSt.pin === undefined) monSt.pin = null;
+            else if (monSt.pin === null) { /* ok */ }
+            else if (typeof monSt.pin !== 'object' || typeof monSt.pin.key !== 'string' || !monSt.pin.key
+                || !monSt.pin.rect || typeof monSt.pin.rect !== 'object'
+                || !Number.isFinite(monSt.pin.rect.x) || !Number.isFinite(monSt.pin.rect.y)
+                || !Number.isFinite(monSt.pin.rect.width) || !Number.isFinite(monSt.pin.rect.height)
+                || monSt.pin.rect.width <= 0 || monSt.pin.rect.height <= 0) monSt.pin = null;
         }
         return monSt || null;
     }
@@ -850,6 +907,47 @@ class Engine {
             const monKey = String(mon);
             const prevLayout = (this.#lastLayout[wsKey] && this.#lastLayout[wsKey][monKey]) || null;
 
+            // v0.723: MANUAL REPOSITION. A plain title-bar drag pinned a
+            // window on this monitor (no modifier at release). While the pin
+            // is live the pinned window keeps its dropped rect and the
+            // neighbours reflow around it in strip order — no focus snap, no
+            // gate, no pan: the pin IS the arrangement. A live push retile
+            // (resize grab) does not take this path — but it still honours
+            // the pin (see the clamp below the planner call).
+            const pinSt = (snap.monSt && snap.monSt.pin) ? snap.monSt.pin : null;
+            const pinKey = pinSt ? String(pinSt.key) : null;
+            const pinActive = !!pinKey && !pushKey && stripKeys.indexOf(pinKey) >= 0;
+            if (pinActive) {
+                const reposition = computeRepositionLayout({
+                    winKeys: stripKeys,
+                    workArea: snap.workArea,
+                    innerGap: snap.innerGap,
+                    minWidth: this.#getMinTileSizePx(),
+                    widthOverrides: snap.widthOverrides,
+                    pinnedKey: pinKey,
+                    pinnedRect: pinSt.rect,
+                });
+                if (reposition) {
+                    this.#lastLayout[wsKey] = this.#lastLayout[wsKey] || Object.create(null);
+                    this.#lastLayout[wsKey][monKey] = {
+                        keysInOrder: reposition.keysInOrder.slice(),
+                        offset: 0,
+                        offscreenKeys: reposition.offscreenKeys.slice(),
+                        scroll: true,
+                    };
+                    if (this.#sdBool('debugRetileLog', false)) {
+                        const rk = Object.keys(reposition.rectByKey)
+                            .map(k => `${k}@${Math.round(reposition.rectByKey[k].x)},${Math.round(reposition.rectByKey[k].width)}`).join(' ');
+                        global.log(`tile-DBG reposition mon=${mon} ws=${ws} pin=${pinKey} -> off=[${reposition.offscreenKeys}] rects {${rk}}`);
+                    }
+                    this.#applyRects(snap, reposition, skipApplyKey);
+                    this.#markStatusDirty();
+                    continue;
+                }
+                // Planner declined (unusable pin rect): fall through to the
+                // normal layout; the pin state stays but stops steering.
+            }
+
             // Membership stable: same window set as the remembered layout, or
             // the live strip matching the persisted order (fresh load).
             let membershipStable = false;
@@ -990,6 +1088,16 @@ class Engine {
                 snapPeekPx: Math.max(0, Math.floor(this.#sdNum('snapPeekPx', 72))),
                 minimizeOffscreen: this.#sdBool('minimizeOffscreenWindows', true),
             });
+
+            // v0.723: a live pin survives a push retile. When the resize
+            // anchor is a NEIGHBOUR of the pinned window, the pinned window
+            // keeps its dropped rect while the push layout places the rest
+            // around it (resizing the pinned window itself clears the pin at
+            // grab end; during that grab the window is the skipped anchor).
+            if (pinKey && pinKey !== pushKey && strip.rectByKey[pinKey]) {
+                const pr = clampPinRect(pinSt.rect, snap.workArea);
+                if (pr) strip.rectByKey[pinKey] = pr;
+            }
 
             this.#scrollOffsets[wsKey] = this.#scrollOffsets[wsKey] || Object.create(null);
             this.#scrollOffsets[wsKey][monKey] = strip.offset;
@@ -1293,6 +1401,8 @@ class Engine {
                 if (st && Array.isArray(st.order) && st.order.indexOf(key) >= 0)
                     st.order = st.order.filter(x => x !== key);
                 if (st && st.widths && st.widths[key] !== undefined) delete st.widths[key];
+                // v0.723: a closed window takes its pin with it.
+                if (st && st.pin && String(st.pin.key) === key) { st.pin = null; this.#save('pin-clear'); }
             }
             const wf = this.#state.windowFlags[key];
             if (wf) delete this.#state.windowFlags[key];
@@ -1350,6 +1460,42 @@ class Engine {
             const val = Math.max(1, Math.floor(fr.width));
             if (st.widths[k] !== val) { st.widths[k] = val; this.#save('scroll-width-override'); }
         } catch (e) {}
+    }
+
+    // v0.723: MANUAL REPOSITION pin — one per (ws, mon). { key, rect } where
+    // rect is the dropped frame rect (absolute screen coords). Set by a plain
+    // title-bar drag; repositioning any other window replaces it; cleared by
+    // Super+drag (reorder), by resizing the pinned window, by reset-layout,
+    // and when the pinned window closes.
+    #pinWindow(ws, mon, key, w) {
+        const st = this.#monState(ws, mon, true);
+        if (!st) return false;
+        let fr = null;
+        try { fr = w.get_frame_rect(); } catch (e) {}
+        if (!fr || !Number.isFinite(fr.x) || !Number.isFinite(fr.y)
+            || !Number.isFinite(fr.width) || !Number.isFinite(fr.height)
+            || fr.width <= 0 || fr.height <= 0) return false;
+        st.pin = {
+            key: String(key),
+            rect: { x: fr.x, y: fr.y, width: Math.floor(fr.width), height: Math.floor(fr.height) },
+        };
+        this.#save('pin-window');
+        if (this.#sdBool('debugRetileLog', false)) {
+            global.log(`tile-DBG pin ws=${ws} mon=${mon} key=${key} rect=${JSON.stringify(st.pin.rect)}`);
+        }
+        return true;
+    }
+
+    #clearPin(ws, mon, onlyKey) {
+        const st = this.#monState(ws, mon, false);
+        if (!st || !st.pin) return false;
+        if (onlyKey !== undefined && onlyKey !== null && String(st.pin.key) !== String(onlyKey)) return false;
+        st.pin = null;
+        this.#save('pin-clear');
+        if (this.#sdBool('debugRetileLog', false)) {
+            global.log(`tile-DBG pin-clear ws=${ws} mon=${mon}${onlyKey ? ` key=${onlyKey}` : ''}`);
+        }
+        return true;
     }
 
     // Drop-insert: the point the grab released at decides the slot. The grabbed
@@ -1678,45 +1824,6 @@ class Engine {
         return true;
     }
 
-    // v0.722: LMB+RMB drag = pan the scrolling strip (conveyor: mouse right
-    // brings later windows into view). The helper grabs the pointer and sends
-    // one command per step of travel; here the pan anchor moves by that many
-    // steps and a holdAnchor retile re-lays the strip — widths, order and
-    // focus untouched, only the offset moves (the same "keep the pan" contract
-    // as reveal). The layout clamps the offset to [0, maxOffset], so steps at
-    // the strip ends are harmless. Monitor: the one under the pointer when the
-    // command carries x, else the focused window's monitor. The pan STAYS
-    // panned — the next focus-driven retile re-anchors normally.
-    #panStrip(ws, mon, dir, steps, stepPx, pointerX) {
-        if (mon === null && Number.isFinite(pointerX)) {
-            const nMon = global.display.get_n_monitors();
-            for (let m = 0; m < nMon; m++) {
-                const b = this.#monitorBounds(m);
-                if (!b) continue;
-                const right = b.right || (b.x + b.width);
-                if (pointerX >= b.x && pointerX < right) { mon = m; break; }
-            }
-        }
-        if (mon === null || mon === undefined || !Number.isFinite(Number(mon))) mon = this.#hookMonitor(null);
-        else mon = Math.floor(Number(mon));
-        if (!this.#isScrolling(ws, mon)) return false;
-
-        const step = Math.max(8, Math.floor(Number(stepPx) || this.#sdNum('panStepPx', 96)));
-        const n = Math.max(1, Math.floor(Number(steps) || 1));
-        const wsKey = String(ws);
-        const monKey = String(mon);
-        this.#scrollOffsets[wsKey] = this.#scrollOffsets[wsKey] || Object.create(null);
-        const cur = Number(this.#scrollOffsets[wsKey][monKey]);
-        const base = Number.isFinite(cur) ? cur : 0;
-        const delta = ((dir === 'left') ? -step : step) * n;
-        this.#scrollOffsets[wsKey][monKey] = base + delta;
-        if (this.#sdBool('debugRetileLog', false)) {
-            global.log(`tile-DBG pan mon=${mon} ws=${ws} dir=${dir} steps=${n} step=${step} ${base} -> ${base + delta}`);
-        }
-        this.#retileWorkspaceNow(ws, { forceRecompute: true, holdAnchor: true });
-        return true;
-    }
-
     #openTerminal() {
         const cmd = this.#sdStr('terminalCommand', 'gnome-terminal');
         if (!cmd) return false;
@@ -1787,6 +1894,7 @@ class Engine {
                 mon.order = null;
                 mon.orderIdent = null;
                 mon.widths = Object.create(null);
+                mon.pin = null; // v0.723: reset clears the manual-reposition pin
             }
         }
         delete this.#lastLayout[String(ws)];

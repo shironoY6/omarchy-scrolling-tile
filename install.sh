@@ -196,7 +196,7 @@ install_edge_helper() {
   mkdir -p "$BIN_DIR"
   # Build to a temp name + atomic rename: a running hyprmon-edge holds the
   # old binary open, and renaming over a running executable fails (ETXTBSY).
-  if ! gcc -O2 -Wall -o "$BIN_DIR/.hyprmon-edge.new" "$SCRIPT_DIR/hyprmon-edge.c" -lX11 -lXrandr -ldl; then
+  if ! gcc -O2 -Wall -o "$BIN_DIR/.hyprmon-edge.new" "$SCRIPT_DIR/hyprmon-edge.c" -lX11 -lXrandr; then
     rm -f "$BIN_DIR/.hyprmon-edge.new"
     echo "ERROR: hyprmon-edge.c failed to build; leaving any previous binary untouched."
     return 0

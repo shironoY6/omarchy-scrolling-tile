@@ -3,6 +3,32 @@
 const Clutter = imports.gi.Clutter;
 const Meta = imports.gi.Meta;
 
+// v0.723: Super-key detection at grab end. Muffin treats Super+drag exactly
+// like a plain drag (its pointer path never looks at modifiers), so the ONLY
+// place the difference survives is the modifier state of the release event.
+// `grab-op-end` is emitted synchronously inside the current-event push/pop
+// window (muffin display.c), so Clutter.get_current_event() is the release
+// event here. MOD4_MASK (bit 64) = Super/Windows. Empirically verified live:
+// plain drags read 16 (NumLock lock bit), Super drags 80.
+const CLUTTER_MOD4_MASK_FALLBACK = 64;
+
+function superModifierMask() {
+    try {
+        if (Clutter.ModifierType && Number.isFinite(Clutter.ModifierType.MOD4_MASK))
+            return Clutter.ModifierType.MOD4_MASK;
+    } catch (e) {}
+    return CLUTTER_MOD4_MASK_FALLBACK;
+}
+
+function currentEventSuperHeld() {
+    try {
+        const ev = Clutter.get_current_event();
+        if (ev && typeof ev.get_state === 'function')
+            return (ev.get_state() & superModifierMask()) !== 0;
+    } catch (e) {}
+    return false;
+}
+
 function isResizeGrabOp(op) {
     try {
         if (Meta.GrabOp.RESIZING !== undefined && op === Meta.GrabOp.RESIZING) return true;
@@ -56,7 +82,7 @@ function connectWindowGrabs(signalManager, handlers) {
         }
 
         if (isMoveGrabOp(op)) {
-            try { if (typeof h.onMoveEnd === 'function') h.onMoveEnd(window, op); } catch (e) {}
+            try { if (typeof h.onMoveEnd === 'function') h.onMoveEnd(window, op, currentEventSuperHeld()); } catch (e) {}
             return Clutter.EVENT_PROPAGATE;
         }
 
@@ -64,5 +90,5 @@ function connectWindowGrabs(signalManager, handlers) {
     });
 }
 
-module.exports = { connectWindowGrabs, isResizeGrabOp, isMoveGrabOp };
+module.exports = { connectWindowGrabs, isResizeGrabOp, isMoveGrabOp, currentEventSuperHeld };
 /* window-grabs.js END */
