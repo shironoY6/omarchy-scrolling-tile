@@ -49,6 +49,7 @@
 const Main = imports.ui.main;
 const Meta = imports.gi.Meta;
 const Clutter = imports.gi.Clutter;
+const Cinnamon = imports.gi.Cinnamon;   // get_event_state(ev) — modifier state on events
 const Mainloop = imports.mainloop;
 const GLib = imports.gi.GLib;
 const Settings = imports.ui.settings;
@@ -263,9 +264,24 @@ class Engine {
         // those focuses asynchronously, with no event in scope by the time the
         // notify lands); plain typing must NOT turn a later hover into an
         // activation.
+        // v0.732: THE API FIX. Muffin's Clutter names the event-type getter
+        // `type()` (C: clutter_event_type) — `get_event_type()` is GNOME
+        // Shell's name and does NOT exist here (verified against Muffin's
+        // Clutter-0.typelib). v0.730/0.731 fell back to `ev.type`, which is
+        // the function OBJECT, so every comparison below was false and this
+        // whole handler never ran — click-activation shipped dead and the
+        // try/catch kept it silent. Same trap for modifiers: there is no
+        // get_modifiers; Muffin's own JS reads Cinnamon.get_event_state(ev).
+        // get_button() and get_coords() DO exist (Cinnamon overview.js /
+        // dnd.js use them on captured events verbatim).
         this.#connect(global.stage, 'captured-event', (actor, ev) => {
             try {
-                const t = (ev && ev.get_event_type) ? ev.get_event_type() : (ev && ev.type);
+                let t = null;
+                if (ev) {
+                    if (typeof ev.type === 'function') t = ev.type();
+                    else if (typeof ev.get_event_type === 'function') t = ev.get_event_type();
+                    else if (typeof ev.type === 'number') t = ev.type;
+                }
                 if (t === Clutter.EventType.BUTTON_PRESS || t === Clutter.EventType.BUTTON_RELEASE) {
                     this.#lastActivateInputAt = Date.now();
                     // v0.730: a press can BE the activation. Under
@@ -279,12 +295,20 @@ class Engine {
                     if (t === Clutter.EventType.BUTTON_PRESS) this.#onClickActivate(ev);
                     else this.#finishClickActivation();
                 } else if (t === Clutter.EventType.KEY_PRESS || t === Clutter.EventType.KEY_RELEASE) {
-                    const m = ev.get_modifiers ? ev.get_modifiers() : 0;
+                    let m = 0;
+                    try {
+                        if (Cinnamon.get_event_state) m = Cinnamon.get_event_state(ev);
+                        else if (typeof ev.get_modifiers === 'function') m = ev.get_modifiers();
+                    } catch (e) { m = 0; }
                     const mod1 = Clutter.ModifierType.MOD1_MASK !== undefined
                         ? Clutter.ModifierType.MOD1_MASK : Clutter.ModifierType.META_1_MASK;
                     if (m & (mod1 | Clutter.ModifierType.CONTROL_MASK)) this.#lastActivateInputAt = Date.now();
                 }
-            } catch (e) {}
+            } catch (e) {
+                // Never swallow silently again: this exact catch hid the
+                // dead handler through two whole releases.
+                if (this.#sdBool('debugRetileLog', false)) global.logError(`tile-DBG captured-event boom: ${e}`);
+            }
             return false; // never consume
         });
 
@@ -674,14 +698,22 @@ class Engine {
         try {
             const ev = Clutter.get_current_event ? Clutter.get_current_event() : null;
             if (ev) {
-                const t = ev.get_event_type ? ev.get_event_type() : ev.type;
+                // v0.732: Muffin Clutter reads type via type() and modifiers
+                // via Cinnamon.get_event_state — get_event_type/get_modifiers
+                // do not exist (this branch silently never matched before).
+                let t = null;
+                if (typeof ev.type === 'function') t = ev.type();
+                else if (typeof ev.get_event_type === 'function') t = ev.get_event_type();
+                else if (typeof ev.type === 'number') t = ev.type;
                 if (t === Clutter.EventType.KEY_PRESS || t === Clutter.EventType.KEY_RELEASE) return true;
-                if (ev.get_modifiers) {
-                    const m = ev.get_modifiers();
-                    const mod1 = Clutter.ModifierType.MOD1_MASK !== undefined
-                        ? Clutter.ModifierType.MOD1_MASK : Clutter.ModifierType.META_1_MASK;
-                    if (m & (mod1 | Clutter.ModifierType.CONTROL_MASK)) return true;
-                }
+                let m = 0;
+                try {
+                    if (Cinnamon.get_event_state) m = Cinnamon.get_event_state(ev);
+                    else if (typeof ev.get_modifiers === 'function') m = ev.get_modifiers();
+                } catch (e) { m = 0; }
+                const mod1 = Clutter.ModifierType.MOD1_MASK !== undefined
+                    ? Clutter.ModifierType.MOD1_MASK : Clutter.ModifierType.META_1_MASK;
+                if (m & (mod1 | Clutter.ModifierType.CONTROL_MASK)) return true;
             }
         } catch (e) {}
         return false;
