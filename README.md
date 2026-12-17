@@ -49,7 +49,12 @@ ghost sliver to switch into the window partially outside.
   run leaves its gap at the outer edge, an overflowing run keeps its
   widths. A remembered position that does not hold its window FULLY inside
   the work area is CORRUPT memory — evicted on sight, so fav positions
-  never hang a window off-view. A focus with no remembered home that the
+  never hang a window off-view. Fav positions that OVERLAP each other are
+  mutually unsatisfiable: in strip order the earlier pins hold their exact
+  rects, a later colliding pin slides to abut its blocker, and a pin with
+  no fully-visible abut position DROPS for that retile (the window follows
+  normal strip flow; the memory itself is kept and honoured again when the
+  space frees). A focus with no remembered home that the
   plan would leave hanging YIELDS the pins for that retile: the strip pans
   and edge-pins the focus instead (the pins pause, never clear, and take
   over again once the focus is showable). Coords

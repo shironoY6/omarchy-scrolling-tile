@@ -1330,6 +1330,39 @@ function computeRepositionLayout(opts) {
         addPin(pinnedKey, clampPinRect(o.pinnedRect, wa));
     if (!Object.keys(pins).length) return null;
 
+    const out = { rectByKey: Object.create(null), keysInOrder: keyStr.slice(), offset: 0, offscreenKeys: [], crossingKeys: [], pinDrops: [] };
+
+    // v0.735: PIN CONFLICT RESOLUTION. Overlapping fav positions are
+    // mutually unsatisfiable — tiling never stacks. In strip order every
+    // pin holds its exact rect unless it collides with an already-placed
+    // (strip-earlier) pin: then it slides to abut the blocker on the side
+    // it sits (right of it if its fav x is right of the blocker's, else
+    // left); if no fully-inside abut position exists the pin DROPS — the
+    // window degrades to a normal run member (crossing sliver / park per
+    // strip semantics). The first pin can never drop (nothing placed to
+    // collide with). Memory is NOT deleted by a drop: free the space and
+    // the fav position is honoured again.
+    const placedPins = [];
+    for (let jj = 0; jj < n; jj++) {
+        const k = keyStr[jj];
+        if (!pins[k]) continue;
+        const p = { x: pins[k].x, y: pins[k].y, width: pins[k].width, height: pins[k].height };
+        for (let guard = 0; guard <= placedPins.length; guard++) {
+            const blocker = placedPins.find(q => q.x < p.x + p.width && p.x < q.x + q.width);
+            if (!blocker) break;
+            if (p.x >= blocker.x) p.x = blocker.x + blocker.width;
+            else p.x = blocker.x - p.width;
+        }
+        const stillOver = placedPins.some(q => q.x < p.x + p.width && p.x < q.x + q.width);
+        if (stillOver || p.x < viewL || p.x + p.width > viewR) {
+            delete pins[k];
+            out.pinDrops.push(k);
+        } else {
+            pins[k] = p;
+            placedPins.push(p);
+        }
+    }
+
     // v0.725: realized frame widths are UN-PADDED into cell widths — the same
     // reconstruction computeScrollLayout() does (v0.698): applyInnerGapsToRect()
     // pads every non-touching edge by gapHalf, so the frame width is cell minus
@@ -1348,8 +1381,6 @@ function computeRepositionLayout(opts) {
         const padR = (Math.abs((r.x + r.width) - (wa.x + wa.width)) <= EPS) ? 0 : gapHalfB;
         return Math.max(minW, rw + padL + padR);
     };
-
-    const out = { rectByKey: Object.create(null), keysInOrder: keyStr.slice(), offset: 0, offscreenKeys: [], crossingKeys: [] };
 
     // Pinned windows sit at their remembered rect EXACTLY, no gap padding.
     for (const k of Object.keys(pins)) out.rectByKey[k] = pins[k];

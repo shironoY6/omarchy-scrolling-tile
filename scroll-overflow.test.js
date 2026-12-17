@@ -2106,6 +2106,57 @@ test('reposition v0.734: run past the band parks (live-hang keeps own slot)', ()
     assert.ok(r4.x >= 1920, `w4 parked own slot beyond the band (${r4.x})`);
 });
 
+// v0.735: PIN CONFLICT RESOLUTION — overlapping favs never stack: the
+// strip-later pin slides to abut; unsatisfiable pins drop to run flow
+// (memory kept, honoured again when space frees).
+test('reposition v0.735: overlapping pins slide to abut (right)', () => {
+    const res = reposition({
+        winKeys: ['w0', 'w1'],
+        pinsByKey: {
+            w0: { x: 0, y: 0, width: 600, height: 1040 },
+            w1: { x: 500, y: 0, width: 600, height: 1040 }, // 1100 total fits
+        },
+    });
+    assert.ok(res);
+    assert.deepStrictEqual(res.pinDrops, []);
+    assert.deepStrictEqual(rectOf(res, 'w0'), { x: 0, y: 0, width: 600, height: 1040 });
+    assert.deepStrictEqual(rectOf(res, 'w1'), { x: 600, y: 0, width: 600, height: 1040 });
+});
+
+test('reposition v0.735: a fav left of its blocker slides left', () => {
+    const res = reposition({
+        winKeys: ['w0', 'w1'],
+        pinsByKey: {
+            w0: { x: 800, y: 0, width: 400, height: 1040 },
+            w1: { x: 700, y: 0, width: 300, height: 1040 },
+        },
+    });
+    assert.ok(res);
+    assert.deepStrictEqual(res.pinDrops, []);
+    assert.deepStrictEqual(rectOf(res, 'w1'), { x: 500, y: 0, width: 300, height: 1040 });
+});
+
+test('reposition v0.735: unsatisfiable pin drops — window takes the run, no stack, no hang', () => {
+    // Over-constrained like the live 5/7/4 case: the three favs cannot all
+    // fit the band. Strip-earlier pins hold; the colliding pin drops and
+    // the run fills the leftover evenly — everything stays fully visible.
+    const res = reposition({
+        winKeys: ['w5', 'w7', 'w4'],
+        pinsByKey: {
+            w5: { x: 0, y: 0, width: 489, height: 1040 },
+            w7: { x: 499, y: 0, width: 798, height: 1040 },
+            w4: { x: 919, y: 0, width: 965, height: 1040 }, // overlaps w7, no abut fits
+        },
+    });
+    assert.ok(res);
+    assert.deepStrictEqual(res.pinDrops, ['w4']);
+    assert.deepStrictEqual(rectOf(res, 'w5'), { x: 0, y: 0, width: 489, height: 1040 });
+    assert.deepStrictEqual(rectOf(res, 'w7'), { x: 499, y: 0, width: 798, height: 1040 });
+    assert.deepStrictEqual(rectOf(res, 'w4'), { x: 1297, y: 0, width: 623, height: 1040 });
+    assert.deepStrictEqual(res.crossingKeys, []);
+    assert.deepStrictEqual(res.offscreenKeys, []);
+});
+
 test('clampPinRect: shrinks overhang, keeps position inside the area', () => {
     assert.deepStrictEqual(clampPinRect({ x: -50, y: 10, width: 200, height: 100 }, WA),
         { x: 0, y: 10, width: 200, height: 100 });

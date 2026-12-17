@@ -1203,6 +1203,7 @@ class Engine {
             }
             const focusPinned = (focusK && pinsByKey[String(focusK)]) ? String(focusK) : null;
             const pinActive = Object.keys(pinsByKey).length > 0 && !pushKey;
+            let pinPlan = null;
             if (pinActive) {
                 // v0.724: neighbours KEEP their widths around the pin — a
                 // learned override wins (planner side), else the realized frame
@@ -1236,6 +1237,7 @@ class Engine {
                     parkMode: 'keep',
                 });
                 if (reposition) {
+                    pinPlan = reposition;
                     // v0.733/v0.734: THE ARRANGEMENT MUST NOT HANG THE FOCUS.
                     // If the PLAN places the focused window's cell off the
                     // band — and the focus has no pin of its own (a pinned
@@ -1245,9 +1247,10 @@ class Engine {
                     // this the clicked window flashed whole then the pin
                     // chain re-hung and re-minimized it 70 ms later.
                     const frP = focusK ? reposition.rectByKey[String(focusK)] : null;
-                    if (focusK && !focusPinned && !bandFit(frP)) {
+                    const focusPinDropped = reposition.pinDrops.indexOf(String(focusK || '')) >= 0;
+                    if (focusK && (!focusPinned || focusPinDropped) && !bandFit(frP)) {
                         if (this.#sdBool('debugRetileLog', false))
-                            global.log(`tile-DBG reposition-yield mon=${mon} ws=${ws} pins=${Object.keys(pinsByKey).join(',')} focus=${focusK} plan-hangs-focus`);
+                            global.log(`tile-DBG reposition-yield mon=${mon} ws=${ws} pins=${Object.keys(pinsByKey).join(',')} drops=[${reposition.pinDrops}] focus=${focusK} plan-hangs-focus`);
                     } else {
                         this.#lastLayout[wsKey] = this.#lastLayout[wsKey] || Object.create(null);
                         this.#lastLayout[wsKey][monKey] = {
@@ -1259,7 +1262,7 @@ class Engine {
                         if (this.#sdBool('debugRetileLog', false)) {
                             const rk = Object.keys(reposition.rectByKey)
                                 .map(k => `${k}@${Math.round(reposition.rectByKey[k].x)},${Math.round(reposition.rectByKey[k].width)}`).join(' ');
-                            global.log(`tile-DBG reposition mon=${mon} ws=${ws} pins=${Object.keys(pinsByKey).join(',')} focusPin=${focusPinned || '-'} -> off=[${reposition.offscreenKeys}] cross=[${reposition.crossingKeys}] rects {${rk}}`);
+                            global.log(`tile-DBG reposition mon=${mon} ws=${ws} pins=${Object.keys(pinsByKey).join(',')} drops=[${reposition.pinDrops}] focusPin=${focusPinned || '-'} -> off=[${reposition.offscreenKeys}] cross=[${reposition.crossingKeys}] rects {${rk}}`);
                         }
                         this.#applyRects(snap, reposition, skipApplyKey);
                         this.#markStatusDirty();
@@ -1411,15 +1414,19 @@ class Engine {
                 minimizeOffscreen: this.#sdBool('minimizeOffscreenWindows', true),
             });
 
-            // v0.723/v0.727 -> v0.734: manual coords survive a push retile.
+            // v0.723/v0.727 -> v0.735: manual coords survive a push retile.
             // When the resize anchor is a neighbour of PINNED windows, those
-            // windows keep their remembered rects while the push layout
-            // places the rest around it (resizing a pinned window itself
-            // refreshes its coord at grab end; during that grab the window
-            // is the skipped anchor).
+            // windows keep their resolved rects while the push layout places
+            // the rest around it (resizing a pinned window itself refreshes
+            // its coord at grab end; during that grab the window is the
+            // skipped anchor). RESOLVED rects (v0.735 conflict handling) —
+            // dropped pins keep the plan's own run placement, never a raw
+            // re-stack.
             for (const pk in pinsByKey) {
                 if (pk === pushKey) continue;
-                if (strip.rectByKey[pk]) strip.rectByKey[pk] = pinsByKey[pk];
+                if (pinPlan && pinPlan.pinDrops.indexOf(pk) >= 0) continue;
+                const pr = pinPlan ? (pinPlan.rectByKey[pk] || pinsByKey[pk]) : pinsByKey[pk];
+                if (strip.rectByKey[pk]) strip.rectByKey[pk] = pr;
             }
 
             this.#scrollOffsets[wsKey] = this.#scrollOffsets[wsKey] || Object.create(null);
