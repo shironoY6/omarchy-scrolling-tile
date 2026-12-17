@@ -34,7 +34,7 @@ global.imports = { gi: { Meta: {} }, ui: { main: {} }, mainloop: {} };
 
 const test = require('node:test');
 const assert = require('node:assert');
-const { computeScrollLayout, computeRevealEdgeShrink, minOnscreenBandPx, compareWindowsByPosition, clampPinRect, clampRectExact, computeRepositionLayout } = require('./scrolling-layout');
+const { computeScrollLayout, computeRevealEdgeShrink, minOnscreenBandPx, compareWindowsByPosition, clampPinRect, clampRectExact, computeRepositionLayout, rectFullyInWorkArea, keyAtPoint } = require('./scrolling-layout');
 
 const WA = { x: 0, y: 0, width: 1920, height: 1040 };
 
@@ -2120,4 +2120,50 @@ test('reposition anchorRect: fully off-view anchor keeps the anchor at the band 
     // parked windows have their own (past-edge) slots, distinct from the anchor
     const a = rectOf(res, 'w1'), b = rectOf(res, 'w2');
     assert.ok(a.x >= 1920 && b.x > a.x, `own slots past the band: ${JSON.stringify(a)} ${JSON.stringify(b)}`);
+});
+
+// ---------------- v0.730: click-activation hit-test helpers ----------------
+
+test('click hit-test: a live-hang sliver point resolves to the hanging window', () => {
+    // rects are the frame rects CLIPPED to the clickable area (engine does
+    // this via getUsableScreenArea): mon1 usable x=1920..3840 y=80..1080.
+    // key 7 hangs past work-area viewR=3822 but stays live to x=3840.
+    const rects = {
+        '7': { x: 3003, y: 80, width: 837, height: 1000 }, // clipped sliver is clickable
+        '5': { x: 1938, y: 80, width: 1047, height: 1000 }, // whole
+    };
+    assert.strictEqual(keyAtPoint(rects, 3810, 500), '7'); // the visible slice
+    assert.strictEqual(keyAtPoint(rects, 2500, 500), '5');
+    assert.strictEqual(keyAtPoint(rects, 3842, 500), null); // off the clipped rect
+    assert.strictEqual(keyAtPoint(rects, 1800, 500), null); // before the frame
+    assert.strictEqual(keyAtPoint(rects, 2500, 40), null);  // above, in the panel
+});
+
+test('click hit-test: overlapping rects resolve to the smallest area, then key order', () => {
+    const rects = {
+        '3': { x: 2767, y: 58, width: 1055, height: 1004 },
+        '9': { x: 3600, y: 300, width: 200, height: 200 },
+    };
+    assert.strictEqual(keyAtPoint(rects, 3700, 400), '9');
+    const ties = { 'a': { x: 0, y: 0, width: 100, height: 100 }, 'b': { x: 0, y: 0, width: 100, height: 100 } };
+    assert.strictEqual(keyAtPoint(ties, 50, 50), 'a');
+});
+
+test('click hit-test: malformed/empty rect maps never match', () => {
+    const rects = { '1': null, '2': { x: 0, y: 0, width: 0, height: 10 }, '3': { x: NaN, y: 0, width: 5, height: 5 } };
+    assert.strictEqual(keyAtPoint(rects, 0, 0), null);
+    assert.strictEqual(keyAtPoint(null, 0, 0), null);
+    assert.strictEqual(keyAtPoint({ '4': { x: 0, y: 0, width: 10, height: 10 } }, NaN, 5), null);
+});
+
+test('fully-visible predicate: inside with tolerance; hanging or short is not fully inside', () => {
+    const wa = { x: 1938, y: 58, width: 1884, height: 1004 }; // viewL..viewR=3822
+    assert.strictEqual(rectFullyInWorkArea({ x: 2032, y: 58, width: 1029, height: 1004 }, wa), true);
+    assert.strictEqual(rectFullyInWorkArea({ x: 1936, y: 58, width: 100, height: 1004 }, wa), true);  // 2px clamp jitter
+    assert.strictEqual(rectFullyInWorkArea({ x: 3003, y: 58, width: 1038, height: 1004 }, wa), false); // hangs right
+    assert.strictEqual(rectFullyInWorkArea({ x: 1745, y: 58, width: 1030, height: 1004 }, wa), false); // hangs left
+    assert.strictEqual(rectFullyInWorkArea({ x: 2000, y: 56, width: 100, height: 100 }, wa), true);    // y jitter 2px
+    assert.strictEqual(rectFullyInWorkArea({ x: 2000, y: 55, width: 100, height: 100 }, wa), false);   // y jitter 3px
+    assert.strictEqual(rectFullyInWorkArea(null, wa), false);
+    assert.strictEqual(rectFullyInWorkArea({ x: 0, y: 0, width: 10, height: 10 }, null), false);
 });

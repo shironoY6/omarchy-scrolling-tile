@@ -22,6 +22,13 @@ ghost sliver to switch into the window partially outside.
   window gives it the native focus (so you can type into it), but the strip
   does not move — no reveal, no coord restore, no pan. A real activation (a
   button press, a hotkey, Alt+Tab) is what runs the focus rule.
+- Clicking a window that hangs past the work-area edge activates it — the
+  press itself, not a focus change: under focus-follows-mouse the hover
+  already focused the window, so the click produces no event for the engine
+  to see. It returns whole at its remembered coords (edge-pinned when it
+  has none), and the pointer follows the window if the pan slid it out from
+  under the cursor. Clicking a FULLY VISIBLE window never moves the layout
+  — a side-by-side copy/paste arrangement survives clicking either window.
 - An engine-minimized window that the user brings back (taskbar click,
   Alt+Tab) stays back: the engine notices the escape and reflows the strip
   around it instead of re-hiding it.
@@ -47,11 +54,11 @@ ghost sliver to switch into the window partially outside.
   survive minimize, restore and focus changes; they are forgotten only by
   deliberate acts: reset, window close, reorder (both swap partners), or
   a monitor change that leaves the rect fully off-monitor. A click without
-  travel records nothing. A window crossing the work-area edge stays a
-  real window hanging off-view (click its visible slice to focus +
-  reveal) as long as its majority stays on its own monitor; crossing
-  slots that reach into another monitor or sit fully off-view minimize
-  with a ghost sliver instead.
+  travel records nothing. A window crossing the work-area edge stays a real
+  window hanging off-view (its visible slice is clickable, see the
+  click-activation rule above) as long as its majority stays on its own
+  monitor; crossing slots that reach into another monitor or sit fully
+  off-view minimize with a ghost sliver instead.
 - Reorder: Super+title-bar drag drops the window into the neighbour under the
   drop center — visible windows by their frame, minimized windows by their
   ghost sliver (aim at what you see) — and the strip re-snaps to its slots

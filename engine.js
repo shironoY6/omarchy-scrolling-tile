@@ -53,7 +53,7 @@ const Mainloop = imports.mainloop;
 const GLib = imports.gi.GLib;
 const Settings = imports.ui.settings;
 
-const { computeScrollLayout, realizedStripOverlaps, computeRevealEdgeShrink, compareWindowsByPosition, clampPinRect, clampRectExact, computeRepositionLayout } = require('./scrolling-layout');
+const { computeScrollLayout, realizedStripOverlaps, computeRevealEdgeShrink, compareWindowsByPosition, clampPinRect, clampRectExact, computeRepositionLayout, rectFullyInWorkArea, keyAtPoint } = require('./scrolling-layout');
 const wu = require('./window-utils');
 const { TilingStateIO } = require('./tiling-state-io');
 const { connectWindowGrabs } = require('./window-grabs');
@@ -131,6 +131,11 @@ class Engine {
     #activationTargetUntil = 0;
     // v0.728: pending user-restore rechecks (key -> Mainloop source id).
     #engineMinRecheckTimers = Object.create(null);
+    // v0.730: pending click-activation (press -> release). Pressing a strip
+    // window that hangs past the work-area edge activates it even though
+    // focus-follows-mouse already focused it (no focus notify follows the
+    // click). Held until release, where a drag (grab in flight) vetoes it.
+    #pendingClickActivation = null; // { ws, mon, key, pressX, pressY, at }
 
     #perfStats = {
         retiles: 0, focusRetiles: 0, retileScheduled: 0,
@@ -263,6 +268,16 @@ class Engine {
                 const t = (ev && ev.get_event_type) ? ev.get_event_type() : (ev && ev.type);
                 if (t === Clutter.EventType.BUTTON_PRESS || t === Clutter.EventType.BUTTON_RELEASE) {
                     this.#lastActivateInputAt = Date.now();
+                    // v0.730: a press can BE the activation. Under
+                    // focus-follows-mouse a click on a hanging window's
+                    // sliver changes nothing observable — the hover already
+                    // focused it, so no focus notify follows and the
+                    // engine (driven by notify::focus-window) never sees
+                    // the click. Hit-test the press point against the
+                    // strip windows instead. Never consume: the press
+                    // still reaches the app.
+                    if (t === Clutter.EventType.BUTTON_PRESS) this.#onClickActivate(ev);
+                    else this.#finishClickActivation();
                 } else if (t === Clutter.EventType.KEY_PRESS || t === Clutter.EventType.KEY_RELEASE) {
                     const m = ev.get_modifiers ? ev.get_modifiers() : 0;
                     const mod1 = Clutter.ModifierType.MOD1_MASK !== undefined
@@ -2119,6 +2134,132 @@ class Engine {
         this.#markEngineActivation(t.key); // v0.728b: keyboard activation is an activation
         try { t.w.focus(global.get_current_time ? global.get_current_time() : Date.now()); } catch (e) { return false; }
         return true;
+    }
+
+    // v0.730: CLICK IS AN ACTIVATION — even when focus never changes.
+    // Under focus-follows-mouse the hover onto a live-hang window's visible
+    // slice already focused it, so the click that follows produces NO focus
+    // notify and the engine (driven by notify::focus-window) is deaf to it:
+    // observed as "clicking Brave just activates the UI, the strip never
+    // moves". So the press itself is hit-tested against the strip windows'
+    // REALIZED frame rects (a live-hang window's slice is inside its frame
+    // rect; ghosted windows are skipped — their ghost actor has its own
+    // click path). Scope, per the user's copy/paste rule: only a window NOT
+    // fully inside the work area activates on click; clicking a fully
+    // visible window never moves the arrangement. The activation lands on
+    // RELEASE so a title-bar drag (grab in flight) vetoes it — the drop
+    // path settles drags with fresh coords instead.
+    #onClickActivate(ev) {
+        this.#pendingClickActivation = null;
+        try {
+            const btn = ev.get_button ? ev.get_button() : (ev.button !== undefined ? ev.button : 1);
+            if (btn !== 1) return; // left click only
+            let x = null, y = null;
+            if (ev.get_coords) { const c = ev.get_coords(); if (c) { x = c[0]; y = c[1]; } }
+            if (x === null && ev.x !== undefined) { x = ev.x; y = ev.y; }
+            if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+
+            const mon = (typeof global.display.get_monitor_at_point === 'function')
+                ? global.display.get_monitor_at_point(x, y) : null;
+            if (mon === null || mon < 0) return;
+            const ws = this.#activeWsIndex();
+            if (ws === null || !this.#isTilingEnabled(ws) || !this.#isScrolling(ws, mon)) return;
+
+            const snap = this.#stripSnapshot(ws, mon);
+            if (!snap || !snap.stripKeys || !snap.stripKeys.length) return;
+            const eg = this.#effectiveGaps(ws);
+            const workArea = wu.getTilingWorkArea(mon, eg.outerGap);
+            if (!workArea) return;
+
+            // Realized frame rects CLIPPED to the clickable area; ghosted
+            // (engine-min) windows are hidden there — the park rect is a
+            // fake copy of a neighbour's slot, and the ghost actor handles
+            // those clicks.
+            const usable = wu.getUsableScreenArea(mon); // panel excluded
+            const rects = Object.create(null);
+            for (const k of snap.stripKeys.map(String)) {
+                if (this.#engineMinimizedKeys.has(k)) continue;
+                if (this.#movingWindowKeys.has(k) || this.#resizingWindowKeys.has(k)) continue;
+                const w = snap.winByKey[k];
+                if (!w || wu.isMinimized(w)) continue;
+                const r = w.get_frame_rect();
+                if (!r || !usable) continue;
+                const x1 = Math.max(r.x, usable.x), y1 = Math.max(r.y, usable.y);
+                const x2 = Math.min(r.x + r.width, usable.x + usable.width);
+                const y2 = Math.min(r.y + r.height, usable.y + usable.height);
+                if (x2 <= x1 || y2 <= y1) continue;
+                rects[k] = { x: x1, y: y1, width: x2 - x1, height: y2 - y1 };
+            }
+            const key = keyAtPoint(rects, x, y);
+            if (key === null) return;
+            // fully-visible windows must NOT disturb the layout
+            if (rectFullyInWorkArea(rects[key], workArea)) return;
+            this.#pendingClickActivation = { ws, mon, key, pressX: x, pressY: y, at: Date.now() };
+        } catch (e) {}
+    }
+
+    #finishClickActivation() {
+        const p = this.#pendingClickActivation;
+        this.#pendingClickActivation = null;
+        if (!p) return;
+        if (Date.now() - p.at > 3000) return; // stale
+        try {
+            const w = this.#windowByKey(p.ws, p.key);
+            if (!w) return;
+            // A drag took the press (title-bar move / resize): its drop or
+            // resize-end settles the layout — do not double-handle.
+            if (this.#movingWindowKeys.has(p.key) || this.#resizingWindowKeys.has(p.key)) return;
+            if (this.#engineMinimizedKeys.has(p.key)) return;
+            if (wu.isMinimized(w)) return;
+            const eg = this.#effectiveGaps(p.ws);
+            const workArea = wu.getTilingWorkArea(p.mon, eg.outerGap);
+            const r = w.get_frame_rect();
+            if (!workArea || !r) return;
+            if (rectFullyInWorkArea(r, workArea)) return; // something already fixed it
+
+            if (this.#sdBool('debugRetileLog', false)) {
+                global.log(`tile-DBG click-activate key=${p.key} ws=${p.ws} mon=${p.mon} ` +
+                    `rect=${Math.round(r.x)},${Math.round(r.y)} ${Math.round(r.width)}x${Math.round(r.height)}`);
+            }
+            // The press already stamped #lastActivateInputAt; re-stamp so the
+            // focus rule sees intent, and stand in as the effective focus in
+            // case focus has since drifted off the clicked window.
+            this.#markEngineActivation(p.key);
+            this.#scheduleRetile(p.ws, 'click-activate');
+
+            // Pointer follow-through: the reveal may slide the work-area edge
+            // past the cursor (or move the window out from under it) and
+            // focus-follows-mouse would hand focus to a neighbour on the next
+            // jiggle. Warp onto the visible slice, but only when the window
+            // actually moved and this window is still focused.
+            const preRect = { x: r.x, y: r.y, width: r.width, height: r.height };
+            const key = String(p.key);
+            Mainloop.timeout_add(PTR_TRANSITION_DELAY_MS, () => {
+                try {
+                    const fw = this.#focusWindow();
+                    if (!fw || String(this.#windowKey(fw)) !== key) return false;
+                    const nr = fw.get_frame_rect();
+                    if (!nr) return false;
+                    if (Math.abs(nr.x - preRect.x) < 4 && Math.abs(nr.y - preRect.y) < 4
+                        && Math.abs(nr.width - preRect.width) < 4) return false; // did not move
+                    const g = global.display.get_monitor_geometry(p.mon);
+                    if (!g) return false;
+                    const x1 = Math.max(nr.x, g.x);
+                    const y1 = Math.max(nr.y, g.y);
+                    const x2 = Math.min(nr.x + nr.width, g.x + g.width);
+                    const y2 = Math.min(nr.y + nr.height, g.y + g.height);
+                    if (x2 <= x1 || y2 <= y1) return false;
+                    // Already under the cursor? nothing to do.
+                    if (p.pressX >= x1 && p.pressX < x2 && p.pressY >= y1 && p.pressY < y2) return false;
+                    const seat = Clutter.get_default_backend().get_default_seat();
+                    if (seat && typeof seat.warp_pointer === 'function') {
+                        seat.warp_pointer(Math.floor((x1 + x2) / 2), Math.floor((y1 + y2) / 2));
+                        try { if (typeof global.sync_pointer === 'function') global.sync_pointer(); } catch (e2) {}
+                    }
+                } catch (e) {}
+                return false;
+            });
+        } catch (e) {}
     }
 
     // "Transition into" the neighbour (plain Super+Left/Right): activate —

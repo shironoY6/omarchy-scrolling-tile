@@ -1158,6 +1158,55 @@ function clampRectExact(rect, workArea) {
 }
 
 /**
+ * v0.730: is a rect FULLY inside the work area (within tol px)? This is the
+ * click-activation predicate: a fully-visible strip window clicked anywhere
+ * must NOT move the arrangement (side-by-side copy/paste layouts get
+ * disrupted by surprise retiles); only windows hanging past the work-area
+ * edge activate through a click.
+ */
+function rectFullyInWorkArea(rect, workArea, tol = 2) {
+    const t = Math.max(0, Math.floor(Number(tol) || 0));
+    const r = rect && Number.isFinite(Number(rect.x)) && Number.isFinite(Number(rect.y))
+        && Number.isFinite(Number(rect.width)) && Number.isFinite(Number(rect.height))
+        ? { x: Math.floor(rect.x), y: Math.floor(rect.y), width: Math.floor(rect.width), height: Math.floor(rect.height) }
+        : null;
+    const a = workArea && Number.isFinite(Number(workArea.x)) && Number.isFinite(Number(workArea.y))
+        && Number.isFinite(Number(workArea.width)) && Number.isFinite(Number(workArea.height))
+        ? { x: Math.floor(workArea.x), y: Math.floor(workArea.y), width: Math.floor(workArea.width), height: Math.floor(workArea.height) }
+        : null;
+    if (!r || !a || r.width <= 0 || r.height <= 0) return false;
+    return r.x >= a.x - t && r.y >= a.y - t
+        && r.x + r.width <= a.x + a.width + t
+        && r.y + r.height <= a.y + a.height + t;
+}
+
+/**
+ * v0.730: hit-test — which strip window owns this point. rects is key ->
+ * REALIZED frame rect only (parked/fake rects must never be hit: their owner
+ * is not clickable there). A live-hang window's visible sliver IS inside its
+ * frame rect, so it hits naturally. Deterministic on overlap: smallest
+ * containing area wins, then the key order for equal areas.
+ * @returns {?string} the winning key, or null when no rect contains the point
+ */
+function keyAtPoint(rectsByKey, x, y) {
+    const px = Number(x), py = Number(y);
+    if (!Number.isFinite(px) || !Number.isFinite(py) || !rectsByKey) return null;
+    let bestKey = null, bestArea = Infinity;
+    for (const key in rectsByKey) {
+        const r = rectsByKey[key];
+        if (!r || !Number.isFinite(Number(r.x)) || !Number.isFinite(Number(r.y))
+            || !Number.isFinite(Number(r.width)) || !Number.isFinite(Number(r.height))) continue;
+        if (r.width <= 0 || r.height <= 0) continue;
+        if (px < r.x || px >= r.x + r.width || py < r.y || py >= r.y + r.height) continue;
+        const area = r.width * r.height;
+        if (area < bestArea || (area === bestArea && bestKey !== null && String(key) < String(bestKey))) {
+            bestKey = String(key); bestArea = area;
+        }
+    }
+    return bestKey;
+}
+
+/**
  * v0.723/v0.724: MANUAL REPOSITION layout. The pinned window keeps its dropped
  * rect EXACTLY (clamped to the work area, no inner-gap padding — "stays
  * exactly where dropped"); the other strip windows reflow around it keeping
@@ -1394,5 +1443,5 @@ function computeRepositionLayout(opts) {
     return out;
 }
 
-module.exports = { computeScrollLayout, realizedStripOverlaps, computeRevealEdgeShrink, minOnscreenBandPx, compareWindowsByPosition, clampPinRect, clampRectExact, computeRepositionLayout };
+module.exports = { computeScrollLayout, realizedStripOverlaps, computeRevealEdgeShrink, minOnscreenBandPx, compareWindowsByPosition, clampPinRect, clampRectExact, computeRepositionLayout, rectFullyInWorkArea, keyAtPoint };
 /* scrolling-layout.js END */
