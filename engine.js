@@ -1213,6 +1213,7 @@ class Engine {
                 ? String(monStHere.pin.key) : null;
             const pinActive = Object.keys(pinsByKey).length > 0 && !pushKey;
             let pinPlan = null;
+            let pinYielded = false;
             if (pinActive) {
                 // v0.724: neighbours KEEP their widths around the pin — a
                 // learned override wins (planner side), else the realized frame
@@ -1259,6 +1260,7 @@ class Engine {
                     const frP = focusK ? reposition.rectByKey[String(focusK)] : null;
                     const focusPinParked = reposition.pinParks.indexOf(String(focusK || '')) >= 0;
                     if (focusK && (!focusPinned || focusPinParked) && !bandFit(frP)) {
+                        pinYielded = true; // v0.737: the re-pin overlay below MUST honour the yield
                         if (this.#sdBool('debugRetileLog', false))
                             global.log(`tile-DBG reposition-yield mon=${mon} ws=${ws} pins=${Object.keys(pinsByKey).join(',')} winner=${dropWinnerKey || '-'} parks=[${reposition.pinParks}] focus=${focusK} plan-hangs-focus`);
                     } else {
@@ -1424,7 +1426,7 @@ class Engine {
                 minimizeOffscreen: this.#sdBool('minimizeOffscreenWindows', true),
             });
 
-            // v0.723/v0.727 -> v0.736: manual coords survive a push retile.
+            // v0.723/v0.727 -> v0.737: manual coords survive a push retile.
             // When the resize anchor is a neighbour of PINNED windows, those
             // windows keep their resolved rects while the push layout places
             // the rest around it (resizing a pinned window itself refreshes
@@ -1432,7 +1434,13 @@ class Engine {
             // skipped anchor). RESOLVED rects (v0.736 conflict handling) —
             // PARKED pins keep the scroll plan's own placement, never a raw
             // re-stack onto a colliding fav rect.
-            for (const pk in pinsByKey) {
+            // v0.737: NEVER after a yield. The yield means the pins PAUSED
+            // and the scroll layout edge-pinned the focus — stamping the
+            // pin rect back on top landed the pinned window right over the
+            // just-revealed focus (observed: OC stamped at 2393 on top of
+            // Brave edge-pinned at 2713: overlap, focus only reachable as
+            // a sliver / Super+Right).
+            if (!pinYielded) for (const pk in pinsByKey) {
                 if (pk === pushKey) continue;
                 if (pinPlan && pinPlan.pinParks.indexOf(pk) >= 0) continue;
                 const pr = pinPlan ? (pinPlan.rectByKey[pk] || pinsByKey[pk]) : pinsByKey[pk];
