@@ -212,9 +212,11 @@ class Engine {
             // the focus (or the user deliberately activated something else),
             // the transitional protection is over.
             const tgt = this.#activeTargetKey();
+            let isTarget = false;
             if (tgt && fw) {
                 const fk = String(this.#windowKey(fw));
-                if (fk === tgt || this.#activationIsIntentional()) this.#clearActivationTarget();
+                isTarget = (fk === tgt);
+                if (isTarget || this.#activationIsIntentional()) this.#clearActivationTarget();
             }
             if (!fw) return;
             const k = String(this.#windowKey(fw));
@@ -227,8 +229,10 @@ class Engine {
             // v0.728: HOVER IS NOT ACTIVATION. Pointer-motion focus keeps
             // the native focus (typing works) but the strip does not move:
             // no reveal, no coord restore, no pan. A later click on the same
-            // window (or a hotkey) activates properly.
-            if (!this.#activationIsIntentional()) {
+            // window (or a hotkey) activates properly. A focus landing on the
+            // window an engine command is activating is an activation too,
+            // however late the notify arrives.
+            if (!isTarget && !this.#activationIsIntentional()) {
                 if (this.#sdBool('debugRetileLog', false)) {
                     global.log(`tile-DBG hover-focus key=${k} ws=${ws} mon=${mon} (no retile)`);
                 }
@@ -249,11 +253,22 @@ class Engine {
         // v0.728: stamp real input (button presses anywhere on the stage —
         // includes panel/taskbar clicks) as "user activating". The focus rule
         // fires only for these, never for pointer-motion (hover) focus.
+        // Key events count only with Alt/Ctrl held (Alt+Tab & friends, and
+        // keyboard switchers handled outside this extension — Muffin applies
+        // those focuses asynchronously, with no event in scope by the time the
+        // notify lands); plain typing must NOT turn a later hover into an
+        // activation.
         this.#connect(global.stage, 'captured-event', (actor, ev) => {
             try {
                 const t = (ev && ev.get_event_type) ? ev.get_event_type() : (ev && ev.type);
-                if (t === Clutter.EventType.BUTTON_PRESS || t === Clutter.EventType.BUTTON_RELEASE)
+                if (t === Clutter.EventType.BUTTON_PRESS || t === Clutter.EventType.BUTTON_RELEASE) {
                     this.#lastActivateInputAt = Date.now();
+                } else if (t === Clutter.EventType.KEY_PRESS || t === Clutter.EventType.KEY_RELEASE) {
+                    const m = ev.get_modifiers ? ev.get_modifiers() : 0;
+                    const mod1 = Clutter.ModifierType.MOD1_MASK !== undefined
+                        ? Clutter.ModifierType.MOD1_MASK : Clutter.ModifierType.META_1_MASK;
+                    if (m & (mod1 | Clutter.ModifierType.CONTROL_MASK)) this.#lastActivateInputAt = Date.now();
+                }
             } catch (e) {}
             return false; // never consume
         });
@@ -663,6 +678,18 @@ class Engine {
         if (this.#sdBool('debugRetileLog', false)) {
             global.log(`tile-DBG activate-target key=${this.#activationTargetKey}`);
         }
+    }
+
+    // v0.728b: an ENGINE-issued activation (hotkey focus-neighbor, ghost click,
+    // edge-monitor jump) must count as intentional. Muffin applies activate()
+    // asynchronously, so the focus notify that follows arrives with no Clutter
+    // event in scope and no button press behind it — the hover gate would eat
+    // the focus rule (observed: Super+Alt+Right to Brave logged hover-focus and
+    // never snapped it to the edge). Stamp the input clock and stand the target
+    // in; call this everywhere the engine activates a window.
+    #markEngineActivation(key) {
+        this.#lastActivateInputAt = Date.now();
+        this.#setActivationTarget(key);
     }
 
     #clearActivationTarget() {
@@ -1704,7 +1731,7 @@ class Engine {
         if (this.#ghosts) this.#ghosts.destroy(k);
         this.#engineMinimizedKeys.delete(k);
         if (!w) return;
-        this.#setActivationTarget(k); // v0.728: protect the restore through the async window
+        this.#markEngineActivation(k); // v0.728: protect the restore through the async window
         this.#suppressGeomUntilByKey[k] = Date.now() + SUPPRESS_MS * 3;
         try { w.unminimize(); } catch (e) { return; }
         const ws = this.#wsIndex(w);
@@ -1716,6 +1743,7 @@ class Engine {
         // first, activate, force the pan, then re-assert while focus is
         // null and the target is still live.
         Mainloop.timeout_add(150, () => {
+            this.#markEngineActivation(k);
             try {
                 const now = global.get_current_time ? global.get_current_time() : 0;
                 if (typeof w.activate === 'function') w.activate(now);
@@ -1729,6 +1757,7 @@ class Engine {
         const reassert = (delay) => Mainloop.timeout_add(delay, () => {
             try {
                 if (!this.#focusWindow() && w && !wu.isMinimized(w)) {
+                    this.#markEngineActivation(k);
                     const now = global.get_current_time ? global.get_current_time() : 0;
                     if (typeof w.activate === 'function') w.activate(now);
                     else w.focus(now);
@@ -1761,7 +1790,7 @@ class Engine {
                                 global.log(`tile-DBG engine-min escaped key=${k} (user restore)`);
                             }
                             this.#reconcileEngineMinimized();
-                            this.#setActivationTarget(k);
+                            this.#markEngineActivation(k);
                             const ws = this.#wsIndex(cand);
                             if (ws !== null) this.#retileWorkspaceNow(ws, { forceRecompute: true });
                         }
@@ -2061,7 +2090,7 @@ class Engine {
         // focus landing on the Cinnamon stage).
         if (this.#engineMinimizedKeys.has(t.key)) {
             this.#restoreEngineMinimized(t.key, t.w);
-            this.#setActivationTarget(t.key); // v0.728: stand in during the async restore
+            this.#markEngineActivation(t.key); // v0.728: stand in during the async restore
             // Same async-unminimize caveat as #focusNeighborPointer: the
             // focus call must wait for Muffin to finish unminimizing or it
             // lands on a still-minimized window and focus dies. The
@@ -2069,6 +2098,7 @@ class Engine {
             // #focusNeighborPointer).
             const w = t.w;
             Mainloop.timeout_add(150, () => {
+                this.#markEngineActivation(t.key);
                 try { w.focus(global.get_current_time ? global.get_current_time() : Date.now()); } catch (e) {}
                 this.#retileWorkspaceNow(ws, { forceRecompute: true });
                 return false;
@@ -2076,6 +2106,7 @@ class Engine {
             const reassert = (delay) => Mainloop.timeout_add(delay, () => {
                 try {
                     if (!this.#focusWindow() && w && !wu.isMinimized(w)) {
+                        this.#markEngineActivation(t.key);
                         w.focus(global.get_current_time ? global.get_current_time() : Date.now());
                     }
                 } catch (e) {}
@@ -2085,6 +2116,7 @@ class Engine {
             reassert(1200);
             return true;
         }
+        this.#markEngineActivation(t.key); // v0.728b: keyboard activation is an activation
         try { t.w.focus(global.get_current_time ? global.get_current_time() : Date.now()); } catch (e) { return false; }
         return true;
     }
@@ -2101,6 +2133,7 @@ class Engine {
     #focusNeighborPointer(ws, mon, dir) {
         const t = this.#neighborTarget(ws, mon, dir);
         if (!t) return false;
+        this.#markEngineActivation(t.key); // v0.728b: this is an activation, not a hover
         // Ghosted target: unminimize, then ACTIVATE — a bare w.focus() after
         // unminimize does not stick under focus-follows-mouse (which is why
         // the ghost-click routine, designed for a real click ON the window's
@@ -2110,7 +2143,6 @@ class Engine {
         // drops to hover/desktop and the next retile re-ghosts it.
         if (this.#engineMinimizedKeys.has(t.key)) {
             this.#restoreEngineMinimized(t.key, t.w);
-            this.#setActivationTarget(t.key); // v0.728: stand in during the async restore
             // Muffin processes unminimize asynchronously: activating the
             // window in the SAME JS turn lands on a still-minimized window,
             // clears focus (get_focus_window -> null, the Cinnamon stage
@@ -2119,6 +2151,7 @@ class Engine {
             // only stops sticking with no gap at all.
             const w = t.w;
             Mainloop.timeout_add(150, () => {
+                this.#markEngineActivation(t.key);
                 try {
                     const now = global.get_current_time ? global.get_current_time() : 0;
                     if (typeof w.activate === 'function') w.activate(now);
@@ -2138,6 +2171,7 @@ class Engine {
             const reassert = (delay) => Mainloop.timeout_add(delay, () => {
                 try {
                     if (!this.#focusWindow() && w && !wu.isMinimized(w)) {
+                        this.#markEngineActivation(t.key);
                         const now = global.get_current_time ? global.get_current_time() : 0;
                         if (typeof w.activate === 'function') w.activate(now);
                         else w.focus(now);
@@ -2255,6 +2289,7 @@ class Engine {
             if (score < bestScore) { best = w; bestScore = score; }
         }
         if (!best) return;
+        this.#markEngineActivation(this.#windowKey(best)); // v0.728b: edge-strip click is an activation
         try {
             best.focus(global.get_current_time ? global.get_current_time() : Date.now());
         } catch (e) {}
