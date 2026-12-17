@@ -934,15 +934,25 @@ class Engine {
             const pinActive = !!pinKey && !pushKey && stripKeys.indexOf(pinKey) >= 0;
             if (pinActive) {
                 // v0.724: neighbours KEEP their widths around the pin — a
-                // learned override wins (planner side), else the realized
-                // frame width. Engine-minimized windows are EXCLUDED: their
-                // realized rect is the stale park copy, not a size the user
-                // chose, so they fall back to an even split of the leftover.
-                const realizedWidths = Object.create(null);
+                // learned override wins (planner side), else the realized frame
+                // width (the planner un-pads the inner-gap padding back into a
+                // cell width, v0.725). Engine-minimized windows: exclude ONLY
+                // the parked ones — #minimizeEngineWindow snaps a parked window
+                // wholesale onto its neighbour's rect, so its frame is a fake
+                // position/size and it falls back to an even split of the
+                // leftover. A CROSSING slot's frame IS the real applied rect
+                // (the snap happens before the minimize), so it keeps its real
+                // width and is re-planned — overflow then re-crosses into a
+                // sliver ghost instead of being resized to an even share.
+                const parkedSet = new Set(
+                    (prevLayout && Array.isArray(prevLayout.offscreenKeys))
+                        ? prevLayout.offscreenKeys.map(String)
+                        : []);
+                const realizedByKey = Object.create(null);
                 for (const k of stripKeys) {
-                    if (this.#engineMinimizedKeys.has(k)) continue;
+                    if (this.#engineMinimizedKeys.has(k) && parkedSet.has(k)) continue;
                     const r = snap.realizedByKey[k];
-                    if (r && Number.isFinite(r.width) && r.width > 0) realizedWidths[k] = r.width;
+                    if (r && Number.isFinite(r.width) && r.width > 0) realizedByKey[k] = r;
                 }
                 const reposition = computeRepositionLayout({
                     winKeys: stripKeys,
@@ -950,7 +960,7 @@ class Engine {
                     innerGap: snap.innerGap,
                     minWidth: this.#getMinTileSizePx(),
                     widthOverrides: snap.widthOverrides,
-                    realizedWidths,
+                    realizedByKey,
                     pinnedKey: pinKey,
                     pinnedRect: pinSt.rect,
                 });

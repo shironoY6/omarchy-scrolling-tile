@@ -1861,7 +1861,7 @@ test('reposition: kept widths undershooting leave the gap at the outer edge', ()
         winKeys: ['w0', 'w1', 'w2', 'w3'],
         pinnedKey: 'w1',
         pinnedRect: { x: 500, y: 100, width: 600, height: 800 },
-        realizedWidths: { w0: 200, w2: 300, w3: 250 },
+        realizedByKey: { w0: { x: 0, width: 200 }, w2: { x: 0, width: 300 }, w3: { x: 0, width: 250 } },
     });
     assert.deepStrictEqual(res.offscreenKeys, []);
     assert.deepStrictEqual(res.crossingKeys, []);
@@ -1879,7 +1879,7 @@ test('reposition: override wins over realized width, realized over even split', 
         pinnedKey: 'w1',
         pinnedRect: { x: 500, y: 100, width: 600, height: 800 },
         widthOverrides: { w0: 350 },
-        realizedWidths: { w0: 200, w2: 300 },
+        realizedByKey: { w0: { x: 0, width: 200 }, w2: { x: 0, width: 300 } },
     });
     // Override beats the realized width.
     assert.deepStrictEqual(rectOf(res, 'w0'), { x: 150, y: 0, width: 350, height: 1040 });
@@ -1894,7 +1894,7 @@ test('reposition: overflow on both sides — slivers at both ends', () => {
         winKeys: ['w0', 'w1', 'w2', 'w3'],
         pinnedKey: 'w1',
         pinnedRect: { x: 500, y: 100, width: 600, height: 800 },
-        realizedWidths: { w0: 700, w2: 600, w3: 500 },
+        realizedByKey: { w0: { x: 0, width: 700 }, w2: { x: 0, width: 600 }, w3: { x: 0, width: 500 } },
     });
     assert.deepStrictEqual(res.offscreenKeys, []);
     // Left: w0 (700) overhangs the left edge. Right: w2+w3 (1100) overhang the
@@ -1913,7 +1913,7 @@ test('reposition: a window landing fully off-view parks, copies its neighbour', 
         winKeys: ['w0', 'w1'],
         pinnedKey: 'w0',
         pinnedRect: { x: 1620, y: 0, width: 300, height: 1040 },
-        realizedWidths: { w1: 300 },
+        realizedByKey: { w1: { x: 0, width: 300 } },
     });
     assert.deepStrictEqual(res.offscreenKeys, ['w1']);
     assert.deepStrictEqual(res.crossingKeys, []);
@@ -1927,7 +1927,7 @@ test('reposition: a window landing fully off-view parks, copies its neighbour', 
         winKeys: ['w0', 'w1', 'w2', 'w3'],
         pinnedKey: 'w2',
         pinnedRect: { x: 900, y: 100, width: 400, height: 800 },
-        realizedWidths: { w1: 1000, w0: 100, w3: 300 },
+        realizedByKey: { w1: { x: 0, width: 1000 }, w0: { x: 0, width: 100 }, w3: { x: 0, width: 300 } },
     });
     assert.deepStrictEqual(res2.crossingKeys, ['w1']);
     assert.deepStrictEqual(res2.offscreenKeys, ['w0']);
@@ -1971,6 +1971,48 @@ test('reposition: inner gap pads the neighbours, never the pin', () => {
     assert.deepStrictEqual(rectOf(res, 'w0'), { x: 0, y: 0, width: 491, height: 1040 });
     // w2 touches the right edge: only its inner (left) edge is padded.
     assert.deepStrictEqual(rectOf(res, 'w2'), { x: 1109, y: 0, width: 811, height: 1040 });
+});
+
+test('reposition: realized widths are un-padded — kept width survives repeated runs (v0.725)', () => {
+    // The realistic feedback: a neighbour applied at cell (900, 310) with
+    // innerGap 18 realizes frame (909, 292) — 9px padding on both inner
+    // edges. The reposition must reconstruct cell 310 from that frame, so
+    // the applied frame stays 292. Feeding the RAW frame width as the cell
+    // width would plan 292 and apply 274 — shaving 18px off EVERY reposition
+    // run (the shrink feedback loop computeScrollLayout fixed in v0.698).
+    const opts = {
+        winKeys: ['w0', 'w1'],
+        pinnedKey: 'w1',
+        pinnedRect: { x: 1200, y: 0, width: 600, height: 1040 },
+        innerGap: 18,
+    };
+    let res = reposition(Object.assign({}, opts, {
+        realizedByKey: { w0: { x: 909, y: 0, width: 292, height: 1040 } },
+    }));
+    assert.deepStrictEqual(rectOf(res, 'w0'), { x: 899, y: 0, width: 292, height: 1040 });
+    // Feed the applied rect back: the second run must be a fixed point.
+    res = reposition(Object.assign({}, opts, {
+        realizedByKey: { w0: rectOf(res, 'w0') },
+    }));
+    assert.deepStrictEqual(rectOf(res, 'w0'), { x: 899, y: 0, width: 292, height: 1040 });
+});
+
+test('reposition: un-padded kept width overhangs as a sliver, not a squeeze (v0.725)', () => {
+    // Neighbour cell 700 realized as frame 682 (gap 18). Against only 400px
+    // of left space the kept cell must OVERHANG: rect (-300, 700) still
+    // intersects the view, so it stays placed, applies at (-291, 682) and is
+    // reported crossing — the engine minimizes it and ghosts the visible
+    // sliver. It is never squeezed into the side, never parked.
+    const res = reposition({
+        winKeys: ['w0', 'w1'],
+        pinnedKey: 'w1',
+        pinnedRect: { x: 400, y: 0, width: 600, height: 1040 },
+        innerGap: 18,
+        realizedByKey: { w0: { x: 100, y: 0, width: 682, height: 1040 } },
+    });
+    assert.deepStrictEqual(res.offscreenKeys, []);
+    assert.deepStrictEqual(res.crossingKeys, ['w0']);
+    assert.deepStrictEqual(rectOf(res, 'w0'), { x: -291, y: 0, width: 682, height: 1040 });
 });
 
 test('reposition: unusable input declines with null', () => {

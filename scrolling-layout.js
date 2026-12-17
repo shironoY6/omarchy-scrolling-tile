@@ -1145,7 +1145,12 @@ function clampPinRect(rect, workArea) {
  *
  * v0.724: neighbour widths are KEPT, never refit. Width priority: a learned
  * override, else the window's realized frame width, else an even split of the
- * side's leftover (tile minimum as floor). Nothing stretches to fill space:
+ * side's leftover (tile minimum as floor). v0.725: realized rects are UN-PADDED
+ * by the inner-gap padding before they become cell widths — the same fix
+ * computeScrollLayout() got in v0.698 — so a kept window applied at W is fed
+ * back as W+gap and re-applied at W; without it every reposition run shaved
+ * innerGap px off every kept neighbour (shrink feedback loop). Nothing
+ * stretches to fill space:
  * a side whose kept widths undershoot leaves the gap at its OUTER edge; a
  * side that overflows reports the windows still intersecting the work area
  * as crossing (the caller minimizes them and shows their visible sliver as a
@@ -1164,8 +1169,10 @@ function clampPinRect(rect, workArea) {
  * @param {number} opts.innerGap inner gap px (padding for the neighbours only)
  * @param {number} opts.minWidth minimum tile width px (floor for even splits only)
  * @param {?Object} opts.widthOverrides learned width overrides (key -> px)
- * @param {?Object} opts.realizedWidths realized frame widths (key -> px);
- *        windows with neither an override nor a realized width split the leftover
+ * @param {?Object} opts.realizedByKey realized frame RECTS (key -> rect); the
+ *        planner un-pads their inner-gap padding back into cell widths
+ *        (mirrors computeScrollLayout's realizedWidth, v0.698). Windows with
+ *        neither an override nor a realized rect split the leftover
  * @param {string} opts.pinnedKey the pinned window's key
  * @param {{x:number,y:number,width:number,height:number}} opts.pinnedRect dropped frame rect (absolute)
  * @returns {?{rectByKey: Object, keysInOrder: string[], offset: number, offscreenKeys: string[], crossingKeys: string[]}}
@@ -1185,7 +1192,27 @@ function computeRepositionLayout(opts) {
     const minW = Math.max(40, Math.floor(Number(o.minWidth) || 40));
     const innerGap = Math.max(0, Math.floor(Number(o.innerGap) || 0));
     const overrides = (o.widthOverrides && typeof o.widthOverrides === 'object') ? o.widthOverrides : null;
-    const realized = (o.realizedWidths && typeof o.realizedWidths === 'object') ? o.realizedWidths : null;
+    const realized = (o.realizedByKey && typeof o.realizedByKey === 'object') ? o.realizedByKey : null;
+
+    // v0.725: realized frame widths are UN-PADDED into cell widths — the same
+    // reconstruction computeScrollLayout() does (v0.698): applyInnerGapsToRect()
+    // pads every non-touching edge by gapHalf, so the frame width is cell minus
+    // the padding it received. Feeding the raw frame back as the cell width
+    // shaved innerGap px off every kept window on EVERY reposition run (the
+    // shrink feedback loop). Unlike the scroll planner there is NO wa.width
+    // clamp here: a kept window wider than the side legitimately protrudes
+    // (overflow becomes a crossing sliver, handled by the containment below).
+    const gapHalfA = Math.floor(innerGap / 2);
+    const gapHalfB = Math.ceil(innerGap / 2);
+    const keptCellWidth = (r) => {
+        if (!r) return 0;
+        const rw = Math.floor(Number(r.width));
+        if (!Number.isFinite(rw) || rw <= 0) return 0;
+        const EPS = 1; // tolerate rounding, mirrors applyInnerGapsToRect()
+        const padL = (Math.abs(r.x - wa.x) <= EPS) ? 0 : gapHalfA;
+        const padR = (Math.abs((r.x + r.width) - (wa.x + wa.width)) <= EPS) ? 0 : gapHalfB;
+        return Math.max(minW, rw + padL + padR);
+    };
 
     const out = { rectByKey: Object.create(null), keysInOrder: [], offset: 0, offscreenKeys: [], crossingKeys: [] };
     for (let j = 0; j < n; j++) out.keysInOrder.push(String(keys[j]));
@@ -1215,10 +1242,10 @@ function computeRepositionLayout(opts) {
         const space = Math.max(0, side.space);
 
         // Pass 1: KEPT widths (v0.724). An override wins, else the realized
-        // frame width; only windows with neither split the side's leftover
-        // evenly (minW as floor). Kept widths are never clamped or squeezed
-        // into the side: overflow is handled by the visibility containment
-        // below, not by a refit.
+        // frame width (un-padded into a cell width, v0.725); only windows with
+        // neither split the side's leftover evenly (minW as floor). Kept widths
+        // are never clamped or squeezed into the side: overflow is handled by
+        // the visibility containment below, not by a refit.
         const widths = new Array(m).fill(0);
         let fixed = 0;
         let unf = 0;
@@ -1227,10 +1254,7 @@ function computeRepositionLayout(opts) {
             let wpx = 0;
             const ow = Math.floor(Number(overrides ? overrides[k] : 0));
             if (Number.isFinite(ow) && ow > 0) wpx = ow;
-            else {
-                const rw = Math.floor(Number(realized ? realized[k] : 0));
-                if (Number.isFinite(rw) && rw > 0) wpx = rw;
-            }
+            else wpx = keptCellWidth(realized ? realized[k] : null);
             if (wpx > 0) { widths[i] = wpx; fixed += wpx; }
             else unf++;
         }
