@@ -2198,6 +2198,45 @@ test('reposition v0.736: winner flips the park — activation is drop-equivalent
     assert.ok(rb.x + rb.width <= 0, `wB parked fully off the left edge (${rb.x})`);
 });
 
+// v0.738: PHYSICAL MONITOR BOUNDS. A run must not park a window into the
+// dead zone PAST the monitor's own edge (Muffin does not clamp programmatic
+// frames — content placed beyond the physical edge is unreachable and the
+// crossing ghost would clip to nothing). With a monitor passed, a run window
+// whose on-monitor slice is under half its width PARKS at its own slot
+// (offscreenKeys — the engine minimizes it; taskbar/Alt+Tab/edge bring it
+// back). Without the param, the legacy view-edge semantics stand unchanged.
+test('reposition v0.738: monitor bounds — a run window that cannot half-fit past the edge parks', () => {
+    const wa = { x: 0, y: 0, width: 1000, height: 1040 };
+    const mon = { x: 0, right: 1060 };
+    const pins = { wA: { x: 800, y: 0, width: 150, height: 1040 } };
+    const real = { wB: { x: 100, y: 0, width: 400, height: 1040 } };
+    const r1 = computeRepositionLayout({
+        winKeys: ['wA', 'wB'], workArea: wa, innerGap: 0, minWidth: 40,
+        pinsByKey: pins, realizedByKey: real, parkMode: 'keep', monitor: mon,
+    });
+    assert.ok(r1);
+    assert.ok(r1.offscreenKeys.indexOf('wB') >= 0, 'wB parks — its 60..110px monitor slice cannot hang');
+    // Legacy (no monitor param): wB stays placed as a crossing sliver.
+    const r2 = computeRepositionLayout({
+        winKeys: ['wA', 'wB'], workArea: wa, innerGap: 0, minWidth: 40,
+        pinsByKey: pins, realizedByKey: real, parkMode: 'keep',
+    });
+    assert.ok(r2);
+    assert.strictEqual(r2.offscreenKeys.indexOf('wB'), -1);
+    assert.ok(r2.crossingKeys.indexOf('wB') >= 0);
+    // A window that DOES half-fit past the view edge stays placed (live-hang).
+    const pins2 = { wA: { x: 400, y: 0, width: 150, height: 1040 } };
+    const real2 = { wB: { x: 100, y: 0, width: 600, height: 1040 } };
+    const r3 = computeRepositionLayout({
+        winKeys: ['wA', 'wB'], workArea: wa, innerGap: 0, minWidth: 40,
+        pinsByKey: pins2, realizedByKey: real2, parkMode: 'keep', monitor: mon,
+    });
+    assert.ok(r3);
+    assert.strictEqual(r3.offscreenKeys.indexOf('wB'), -1);
+    assert.strictEqual(rectOf(r3, 'wB').x, 550);
+    assert.ok(r3.crossingKeys.indexOf('wB') >= 0, 'the 950..1150 spill past the view edge stays a hangable crossing');
+});
+
 test('clampPinRect: shrinks overhang, keeps position inside the area', () => {
     assert.deepStrictEqual(clampPinRect({ x: -50, y: 10, width: 200, height: 100 }, WA),
         { x: 0, y: 10, width: 200, height: 100 });

@@ -74,6 +74,21 @@ ghost sliver to switch into the window partially outside.
   drop center — visible windows by their frame, minimized windows by their
   ghost sliver (aim at what you see) — and the strip re-snaps to its slots
   (activation sliver included).
+- Activation decision tree (v0.738) — any deliberate activation (click,
+  ghost click, Alt+Tab, taskbar, Super+arrows) asks three questions in
+  order: is the window already showing its WHOLE area? then nothing moves.
+  Does it have a remembered fav position? then it is revealed AT THAT
+  position (activation is drop-equivalent for keyboard and taskbar too,
+  not just ghost/click — the most recent claim wins and neighbours
+  slide/park around it). Neither? then it is revealed whole, snapped flush
+  to the nearer work-area edge (memory never steers a window it was not
+  taken from). Runs placed around pins never grow PAST the physical
+  monitor edge: a window whose on-monitor slice would be under half its
+  width parks (minimized, memory kept, back via taskbar/Alt+Tab/edge)
+  instead of hiding content in the dead zone beyond the screen. A forced
+  recompute that reproduces the remembered plan exactly (same order,
+  offset, off-view and crossing sets) is skipped — the layout stands and
+  the ghost slots stop churning.
 
 Hotkeys are optional (`enableHotkeys`, default on, macOS-style Super keys):
 hotkeys.js dispatches presses straight into the same

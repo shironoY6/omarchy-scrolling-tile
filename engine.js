@@ -1209,8 +1209,23 @@ class Engine {
             // as absolute: other colliding pins slide or park around it,
             // so a fresh drop always re-tiles its neighbours instead of
             // stacking on top of an older fav position.
-            const dropWinnerKey = (monStHere && monStHere.pin && pinsByKey[String(monStHere.pin.key)])
+            let dropWinnerKey = (monStHere && monStHere.pin && pinsByKey[String(monStHere.pin.key)])
                 ? String(monStHere.pin.key) : null;
+            // v0.738: ANY deliberate activation of a memory-having window is
+            // drop-equivalent (spec: "with memory to the fav pos") — not just
+            // the ghost click, which already claims. An Alt+Tab / taskbar /
+            // Super+arrows activation of a favourited window re-stamps the
+            // pin mirror from its coords so the reveal lands at the fav rect
+            // and the neighbours slide/park around it.
+            if (focusK && pinsByKey[String(focusK)] && dropWinnerKey !== String(focusK)
+                && this.#activationTargetKey === String(focusK)
+                && this.#activationTargetUntil > Date.now()) {
+                this.#claimDropWinner(ws, mon, focusK);
+                if (monStHere && monStHere.pin && String(monStHere.pin.key) === String(focusK))
+                    dropWinnerKey = String(focusK);
+                if (this.#sdBool('debugRetileLog', false))
+                    global.log(`tile-DBG claim-on-activate mon=${mon} ws=${ws} key=${focusK}`);
+            }
             const pinActive = Object.keys(pinsByKey).length > 0 && !pushKey;
             let pinPlan = null;
             let pinYielded = false;
@@ -1246,6 +1261,7 @@ class Engine {
                     pinsByKey,
                     dropWinnerKey,
                     parkMode: 'keep',
+                    monitor: this.#monitorBounds(mon) || null,
                 });
                 if (reposition) {
                     pinPlan = reposition;
@@ -1269,6 +1285,7 @@ class Engine {
                             keysInOrder: reposition.keysInOrder.slice(),
                             offset: 0,
                             offscreenKeys: reposition.offscreenKeys.slice(),
+                            crossingKeys: reposition.crossingKeys.slice(),
                             scroll: true,
                         };
                         if (this.#sdBool('debugRetileLog', false)) {
@@ -1359,11 +1376,17 @@ class Engine {
                     global.log(`tile-DBG gate-bless mon=${mon} ws=${ws} strip=[${stripKeys}] fi=${snap.focusIndex}`);
                 }
                 const offscreenKeys = stripKeys.filter(k => !visibleKeys.includes(k));
+                const crossingKeys = stripKeys.filter(k => {
+                    const r = realizedByKey[k];
+                    return r && (r.x < snap.workArea.x - EPS || r.x + r.width > snap.workArea.x + snap.workArea.width + EPS
+                        || r.y < snap.workArea.y - EPS || r.y + r.height > snap.workArea.y + snap.workArea.height + EPS);
+                });
                 this.#lastLayout[wsKey] = this.#lastLayout[wsKey] || Object.create(null);
                 this.#lastLayout[wsKey][monKey] = {
                     keysInOrder: stripKeys.slice(),
                     offset: snap.prevOffset,
                     offscreenKeys,
+                    crossingKeys,
                     scroll: true,
                 };
                 continue;
@@ -1426,6 +1449,33 @@ class Engine {
                 minimizeOffscreen: this.#sdBool('minimizeOffscreenWindows', true),
             });
 
+            // v0.738: IDENTICAL-PLAN GUARD. When a recompute reproduces the
+            // plan already remembered — same strip order, same offset, same
+            // off-view set — and no grab is in flight, re-applying it cannot
+            // change anything, and re-applying it is exactly what kept re-
+            // minimizing the same ghost slots for 45 s straight (observed:
+            // gate-bless then an identical full re-layout every 1-2 s).
+            // Skip the re-apply; the remembered layout stands. Restore paths
+            // (taskbar/Alt+Tab) force a CHANGED plan (the restored window is
+            // mapped, widths/realized shift), so they still run.
+            if (prevLayout && prevLayout.scroll === true && !pushKey && !opts.forceRecompute
+                && membershipStable
+                && Array.isArray(prevLayout.keysInOrder)
+                && strip.keysInOrder.length === prevLayout.keysInOrder.length
+                && strip.keysInOrder.every((k, i) => String(prevLayout.keysInOrder[i]) === String(k))
+                && strip.offset === prevLayout.offset) {
+                const pOff = (prevLayout.offscreenKeys || []).map(String);
+                const pCross = (prevLayout.crossingKeys || []).map(String);
+                if (strip.offscreenKeys.length === pOff.length
+                    && strip.offscreenKeys.every(k => pOff.indexOf(String(k)) >= 0)
+                    && Array.isArray(prevLayout.crossingKeys)
+                    && strip.crossingKeys.length === pCross.length
+                    && strip.crossingKeys.every(k => pCross.indexOf(String(k)) >= 0)) {
+                    this.#perfStats.gateBlesses++;
+                    continue;
+                }
+            }
+
             // v0.723/v0.727 -> v0.737: manual coords survive a push retile.
             // When the resize anchor is a neighbour of PINNED windows, those
             // windows keep their resolved rects while the push layout places
@@ -1463,6 +1513,7 @@ class Engine {
                 keysInOrder: strip.keysInOrder.slice(),
                 offset: strip.offset,
                 offscreenKeys: strip.offscreenKeys.slice(),
+                crossingKeys: strip.crossingKeys.slice(),
                 scroll: true,
             };
 

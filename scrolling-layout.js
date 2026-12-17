@@ -1303,6 +1303,22 @@ function computeRepositionLayout(opts) {
 
     const viewL = wa.x, viewR = wa.x + wa.width;
     const EPS = 1;
+    // v0.738: PHYSICAL MONITOR bounds. A run must never GROW PAST the
+    // monitor's own edge: Muffin does not clamp programmatic frames, so a
+    // window placed beyond it hides its content in an unreachable dead zone
+    // (observed: a 1461px window placed at 3139 on a 1920..3840 monitor —
+    // 760px of content off-screen, no sliver back, window only reachable
+    // through the edge/ghost paths). Partial overhang stays a crossing slot
+    // — the engine decides live-hang (majority on the monitor) vs
+    // minimize+ghost (clipped slice stays clickable). Without a monitor
+    // passed, the old view-edge semantics stand unchanged.
+    const monStrict = !!(o.monitor && Number.isFinite(Number(o.monitor.x)))
+        && (Number(o.monitor.x) !== viewL || (Number.isFinite(Number(o.monitor.right)) ? Number(o.monitor.right) : Infinity) !== viewR);
+    const monB = (o.monitor && Number.isFinite(Number(o.monitor.x)))
+        ? { l: Math.floor(Number(o.monitor.x)),
+            r: Math.floor(Number.isFinite(Number(o.monitor.right)) ? Number(o.monitor.right)
+                : Number(o.monitor.x) + Number(o.monitor.width || 0)) }
+        : { l: viewL, r: viewR };
 
     // v0.734: MULTI-PIN. Every remembered position the caller validates is a
     // pin: honouring only ONE anchor steamrollered the other windows' fav
@@ -1495,7 +1511,7 @@ function computeRepositionLayout(opts) {
             for (let i = m - 1; i >= 0; i--) {
                 const k = keyStr[i0 + i];
                 const rect = { x: edge - widths[i], y: wa.y, width: widths[i], height: wa.height };
-                if (rect.x + rect.width <= viewL) {
+                if (rect.x + rect.width <= monB.l || (monStrict && rect.x < monB.l && rect.x + rect.width - monB.l <= rect.width / 2)) {
                     if (parkKeep) {
                         // v0.727 live-hang park: the window keeps its OWN slot
                         // (it may sit fully off-view) instead of copying a
@@ -1520,7 +1536,7 @@ function computeRepositionLayout(opts) {
             for (let i = 0; i < m; i++) {
                 const k = keyStr[i0 + i];
                 const rect = { x: edge, y: wa.y, width: widths[i], height: wa.height };
-                if (rect.x >= viewR) {
+                if (rect.x >= monB.r || (monStrict && rect.x + rect.width > monB.r && monB.r - rect.x <= rect.width / 2)) {
                     if (parkKeep) {
                         const pr0 = applyInnerGapsToRect(rect, wa, innerGap);
                         out.rectByKey[k] = pr0;
