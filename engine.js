@@ -113,6 +113,25 @@ class Engine {
     #ghosts = null;
     #engineMinimizedKeys = new Set();
 
+    // v0.728: HOVER vs ACTIVATION. Under focus-follows-mouse, hovering a
+    // window moves the NATIVE focus (the user can type into it) but must not
+    // trigger the engine's activation behaviour — no reveal, no coord
+    // restore, no pan; only a real activation (pointer press, key press,
+    // Alt/Ctrl-driven focus like Alt+Tab) retiles. #lastActivateInputAt is
+    // stamped by a stage captured-event handler (button presses only; key
+    // events are judged from the live event instead).
+    #lastActivateInputAt = 0;
+    // v0.728: ACTIVATION TARGET. A window being activated through the async
+    // unminimize path (ghost click, keyboard focus-neighbor) is not focused
+    // YET; during that window (ms) it is treated as the effective focus by
+    // strip snapshots, so an intermediate retile cannot park + re-minimize
+    // it (observed: ghost-clicked cinnamon-settings re-minimized 300ms later
+    // by an anchor retile whose focus was null).
+    #activationTargetKey = null;
+    #activationTargetUntil = 0;
+    // v0.728: pending user-restore rechecks (key -> Mainloop source id).
+    #engineMinRecheckTimers = Object.create(null);
+
     #perfStats = {
         retiles: 0, focusRetiles: 0, retileScheduled: 0,
         gateBlesses: 0, gateOverlapDeclines: 0, gateForced: 0,
@@ -189,6 +208,14 @@ class Engine {
         // because focusIndex is read at retile time.
         const onFocusChanged = () => {
             const fw = this.#focusWindow();
+            // v0.728: activation-target bookkeeping — once the target has
+            // the focus (or the user deliberately activated something else),
+            // the transitional protection is over.
+            const tgt = this.#activeTargetKey();
+            if (tgt && fw) {
+                const fk = String(this.#windowKey(fw));
+                if (fk === tgt || this.#activationIsIntentional()) this.#clearActivationTarget();
+            }
             if (!fw) return;
             const k = String(this.#windowKey(fw));
             if (this.#movingWindowKeys.has(k) || this.#resizingWindowKeys.has(k)) return;
@@ -197,6 +224,16 @@ class Engine {
             const mon = this.#monIndex(fw);
             if (mon === null) return;
             if (!this.#isTilingEnabled(ws) || !this.#isScrolling(ws, mon)) return;
+            // v0.728: HOVER IS NOT ACTIVATION. Pointer-motion focus keeps
+            // the native focus (typing works) but the strip does not move:
+            // no reveal, no coord restore, no pan. A later click on the same
+            // window (or a hotkey) activates properly.
+            if (!this.#activationIsIntentional()) {
+                if (this.#sdBool('debugRetileLog', false)) {
+                    global.log(`tile-DBG hover-focus key=${k} ws=${ws} mon=${mon} (no retile)`);
+                }
+                return;
+            }
             this.#perfStats.focusRetiles++;
             this.#scheduleRetile(ws, 'focus');
         };
@@ -207,6 +244,18 @@ class Engine {
         this.#connect(display, 'focus-window', onFocusChanged);
         this.#connect(wm, 'active-workspace-changed', () => {
             this.#scheduleRetile(this.#activeWsIndex(), 'workspace-switched');
+        });
+
+        // v0.728: stamp real input (button presses anywhere on the stage —
+        // includes panel/taskbar clicks) as "user activating". The focus rule
+        // fires only for these, never for pointer-motion (hover) focus.
+        this.#connect(global.stage, 'captured-event', (actor, ev) => {
+            try {
+                const t = (ev && ev.get_event_type) ? ev.get_event_type() : (ev && ev.type);
+                if (t === Clutter.EventType.BUTTON_PRESS || t === Clutter.EventType.BUTTON_RELEASE)
+                    this.#lastActivateInputAt = Date.now();
+            } catch (e) {}
+            return false; // never consume
         });
 
         const grabSignalManager = {
@@ -584,6 +633,50 @@ class Engine {
         } catch (e) { return null; }
     }
 
+    // v0.728: does THIS focus change look like a deliberate activation?
+    // True for: a focus change inside/right after real input (a live Clutter
+    // button/key event, or one within 400ms — covers Muffin focusing after
+    // the release), and Alt/Ctrl-driven focus (Alt+Tab) while a key event is
+    // current. Pointer-motion (hover) focus in focus-follows-mouse mode has
+    // no event context and no recent press -> hover, no engine activation.
+    #activationIsIntentional() {
+        if (Date.now() - this.#lastActivateInputAt < 400) return true;
+        try {
+            const ev = Clutter.get_current_event ? Clutter.get_current_event() : null;
+            if (ev) {
+                const t = ev.get_event_type ? ev.get_event_type() : ev.type;
+                if (t === Clutter.EventType.KEY_PRESS || t === Clutter.EventType.KEY_RELEASE) return true;
+                if (ev.get_modifiers) {
+                    const m = ev.get_modifiers();
+                    const mod1 = Clutter.ModifierType.MOD1_MASK !== undefined
+                        ? Clutter.ModifierType.MOD1_MASK : Clutter.ModifierType.META_1_MASK;
+                    if (m & (mod1 | Clutter.ModifierType.CONTROL_MASK)) return true;
+                }
+            }
+        } catch (e) {}
+        return false;
+    }
+
+    #setActivationTarget(key) {
+        this.#activationTargetKey = String(key);
+        this.#activationTargetUntil = Date.now() + 1500;
+        if (this.#sdBool('debugRetileLog', false)) {
+            global.log(`tile-DBG activate-target key=${this.#activationTargetKey}`);
+        }
+    }
+
+    #clearActivationTarget() {
+        this.#activationTargetKey = null;
+        this.#activationTargetUntil = 0;
+    }
+
+    #activeTargetKey() {
+        if (this.#activationTargetKey && Date.now() < this.#activationTargetUntil)
+            return this.#activationTargetKey;
+        if (this.#activationTargetKey) this.#clearActivationTarget();
+        return null;
+    }
+
     #hookMonitor(mon) {
         // Number(null) is 0, so a null/absent monitor must be excluded from
         // the finite check — otherwise every monitor-less hotkey command
@@ -889,6 +982,17 @@ class Engine {
         if (fw && this.#wsIndex(fw) === ws && this.#monIndex(fw) === mon) {
             focusIndex = stripKeys.indexOf(String(this.#windowKey(fw)));
             if (focusIndex < 0) focusIndex = null;
+        }
+        // v0.728: transitional focus (the activation's window is not focused
+        // YET — unminimize is async): the activation target stands in as the
+        // effective focus so an intermediate retile cannot park + re-ghost
+        // the window the user just activated.
+        if (focusIndex === null) {
+            const tgt = this.#activeTargetKey();
+            if (tgt) {
+                const ti = stripKeys.indexOf(tgt);
+                if (ti >= 0) focusIndex = ti;
+            }
         }
 
         const winByKey = Object.create(null);
@@ -1321,6 +1425,13 @@ class Engine {
             } else if (engineMin && needsMinimize) {
                 // Still hanging: stay minimized. Refresh the ghost for crossing
                 // slots; parked/off-view slots have no visible slice — no ghost.
+                // v0.728: EXCEPT when the user is mid-restore (taskbar click,
+                // Alt+Tab): Muffin applies unminimize asynchronously, so the
+                // stale minimized flag here must not hard-re-assert the hide —
+                // observed: clicking the extension's own taskbar entry re-
+                // minimized it, repeatedly. Arm a short recheck: if the window
+                // comes back, it wins (reconcile + retile + activation target).
+                if (this.#activationIsIntentional()) this.#armEngineMinRecheck(k);
                 if (!isOffscreen) this.#refreshGhostForRect(k, w, rect, clip);
                 else this.#ghosts.destroy(k);
                 continue;
@@ -1593,6 +1704,7 @@ class Engine {
         if (this.#ghosts) this.#ghosts.destroy(k);
         this.#engineMinimizedKeys.delete(k);
         if (!w) return;
+        this.#setActivationTarget(k); // v0.728: protect the restore through the async window
         this.#suppressGeomUntilByKey[k] = Date.now() + SUPPRESS_MS * 3;
         try { w.unminimize(); } catch (e) { return; }
         const ws = this.#wsIndex(w);
@@ -1628,10 +1740,51 @@ class Engine {
         reassert(1200);
     }
 
+    // v0.728: a user restore (taskbar / Alt+Tab) of an engine-minimized window
+    // lands AFTER the retile that re-asserted the hide (Muffin's unminimize is
+    // async, and no focus event follows the late unminimize — without this the
+    // window just stays minimized: "the extension menu is not clickable").
+    // Re-check the flag twice; if the window is back, reconcile + stand it in
+    // as the activation target and re-flow the strip.
+    #armEngineMinRecheck(k) {
+        this.#engineMinRecheckTimers = Object.create(null);
+        if (this.#engineMinRecheckTimers[k]) return;
+        const probe = (delay) => {
+            this.#engineMinRecheckTimers[k] = Mainloop.timeout_add(delay, () => {
+                delete this.#engineMinRecheckTimers[k];
+                try {
+                    const all = wu.listAllMetaWindows() || [];
+                    for (const cand of all) {
+                        if (String(this.#windowKey(cand)) !== String(k)) continue;
+                        if (!wu.isMinimized(cand)) {
+                            if (this.#sdBool('debugRetileLog', false)) {
+                                global.log(`tile-DBG engine-min escaped key=${k} (user restore)`);
+                            }
+                            this.#reconcileEngineMinimized();
+                            this.#setActivationTarget(k);
+                            const ws = this.#wsIndex(cand);
+                            if (ws !== null) this.#retileWorkspaceNow(ws, { forceRecompute: true });
+                        }
+                        break;
+                    }
+                } catch (e) {}
+                return false;
+            });
+        };
+        probe(400);
+        // Second look only if the first probe found nothing yet (the timer was
+        // cleared above, so re-arm from the delayed slot).
+        Mainloop.timeout_add(700, () => {
+            if (!this.#engineMinRecheckTimers[k] && this.#engineMinimizedKeys.has(String(k))) {
+                probe(400);
+            }
+            return false;
+        });
+    }
+
     // Engine-minimized windows that left their strip (restored elsewhere, moved,
     // floated away): clear the flag and the ghost once they are not minimized.
-    #reconcileEngineMinimized() {
-        if (!this.#ghosts || !this.#engineMinimizedKeys.size) return;
+    #reconcileEngineMinimized() {        if (!this.#ghosts || !this.#engineMinimizedKeys.size) return;
         const all = wu.listAllMetaWindows() || [];
         for (const k of Array.from(this.#engineMinimizedKeys)) {
             let w = null;
@@ -1908,6 +2061,7 @@ class Engine {
         // focus landing on the Cinnamon stage).
         if (this.#engineMinimizedKeys.has(t.key)) {
             this.#restoreEngineMinimized(t.key, t.w);
+            this.#setActivationTarget(t.key); // v0.728: stand in during the async restore
             // Same async-unminimize caveat as #focusNeighborPointer: the
             // focus call must wait for Muffin to finish unminimizing or it
             // lands on a still-minimized window and focus dies. The
@@ -1956,6 +2110,7 @@ class Engine {
         // drops to hover/desktop and the next retile re-ghosts it.
         if (this.#engineMinimizedKeys.has(t.key)) {
             this.#restoreEngineMinimized(t.key, t.w);
+            this.#setActivationTarget(t.key); // v0.728: stand in during the async restore
             // Muffin processes unminimize asynchronously: activating the
             // window in the SAME JS turn lands on a still-minimized window,
             // clears focus (get_focus_window -> null, the Cinnamon stage

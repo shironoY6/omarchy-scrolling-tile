@@ -18,6 +18,13 @@ ghost sliver to switch into the window partially outside.
 - Focus rule (spec): if the whole window area is visible, no movement. If the
   activated window lacks its whole area, it snaps to the work-area edge it came
   from and the other windows are placed in strip order around it.
+- Hover is not activation: with focus-follows-mouse, moving the pointer over a
+  window gives it the native focus (so you can type into it), but the strip
+  does not move — no reveal, no coord restore, no pan. A real activation (a
+  button press, a hotkey, Alt+Tab) is what runs the focus rule.
+- An engine-minimized window that the user brings back (taskbar click,
+  Alt+Tab) stays back: the engine notices the escape and reflows the strip
+  around it instead of re-hiding it.
 - Reveal rule (spec): fill as it is, then shrink only (within the limit), never
   grow — one press per call.
 - Push-on-resize: the window under a live resize grab keeps the position the
