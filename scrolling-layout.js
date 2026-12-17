@@ -1287,37 +1287,48 @@ function computeRepositionLayout(opts) {
     const o = (opts && typeof opts === 'object') ? opts : Object.create(null);
     const keys = Array.isArray(o.winKeys) ? o.winKeys : [];
     const wa = o.workArea;
+    if (!keys.length || !wa) return null;
     const pinnedKey = (o.pinnedKey === null || o.pinnedKey === undefined) ? null : String(o.pinnedKey);
-    const pinRect = clampPinRect(o.pinnedRect, wa);
-    if (!keys.length || !wa || !pinnedKey || !pinRect) return null;
-    const pinIdx = keys.indexOf(pinnedKey);
-    if (pinIdx < 0) return null;
 
     const n = keys.length;
+    const keyStr = keys.map(String);
     const minW = Math.max(40, Math.floor(Number(o.minWidth) || 40));
     const innerGap = Math.max(0, Math.floor(Number(o.innerGap) || 0));
     const overrides = (o.widthOverrides && typeof o.widthOverrides === 'object') ? o.widthOverrides : null;
     const realized = (o.realizedByKey && typeof o.realizedByKey === 'object') ? o.realizedByKey : null;
     const parkKeep = o.parkMode === 'keep';
 
-    // v0.727: a live-hang anchor overrides the clamped pin rect. The caller
-    // passes it only after proving the overhang stays on the strip's own
-    // monitor; the clamp here only pins the anchor INTO the band (the window
-    // sits at the edge showing as much of itself as possible), never back
-    // inside like clampPinRect's full containment does.
-    const viewL0 = wa.x, viewR0 = wa.x + wa.width;
-    let anchor = null;
-    if (o.anchorRect) {
-        const ar = o.anchorRect;
-        const aw = Math.floor(Number(ar.width)), ah = Math.floor(Number(ar.height));
-        if (Number.isFinite(aw) && Number.isFinite(ah) && aw > 0 && ah > 0) {
-            let ax = Math.floor(Number(ar.x));
-            if (ax + aw > viewR0) ax = viewR0 - aw;
-            if (ax < viewL0) ax = viewL0;
-            anchor = { x: ax, y: Math.floor(Number(ar.y)) || wa.y, width: aw, height: ah };
-        }
+    const viewL = wa.x, viewR = wa.x + wa.width;
+    const EPS = 1;
+
+    // v0.734: MULTI-PIN. Every remembered position the caller validates is a
+    // pin: honouring only ONE anchor steamrollered the other windows' fav
+    // positions — a click anywhere re-flowed the whole chain and shoved a
+    // favourited window back over the edge (observed: Brave fav-pos 2503 ->
+    // 2895-hang after OC's drop took the anchor). USER RULE: a memory that
+    // does not hold the window FULLY inside the work area is CORRUPT — it is
+    // ignored here and evicted by the caller. This retires the v0.727
+    // live-hang anchor: a hanging remembered rect is now corrupt by
+    // definition, so o.anchorRect is no longer read.
+    const pins = Object.create(null);
+    const addPin = (rawKey, e) => {
+        if (!e) return;
+        const k = String(rawKey);
+        if (keyStr.indexOf(k) < 0 || pins[k]) return;
+        const px = Math.floor(Number(e.x)), py = Math.floor(Number(e.y));
+        const pw = Math.floor(Number(e.width)), ph = Math.floor(Number(e.height));
+        if (!Number.isFinite(px) || !Number.isFinite(py)
+            || !Number.isFinite(pw) || !Number.isFinite(ph) || pw <= 0 || ph <= 0) return;
+        if (px < viewL || px + pw > viewR) return; // corrupt by rule
+        pins[k] = { x: px, y: py, width: pw, height: ph };
+    };
+    if (o.pinsByKey && typeof o.pinsByKey === 'object') {
+        for (const key of keys) addPin(key, o.pinsByKey[String(key)]);
     }
-    if (!anchor) anchor = pinRect;
+    // Legacy single-pin callers: pinnedKey + pinnedRect (clamped on entry).
+    if (pinnedKey && !pins[pinnedKey] && o.pinnedRect)
+        addPin(pinnedKey, clampPinRect(o.pinnedRect, wa));
+    if (!Object.keys(pins).length) return null;
 
     // v0.725: realized frame widths are UN-PADDED into cell widths — the same
     // reconstruction computeScrollLayout() does (v0.698): applyInnerGapsToRect()
@@ -1325,7 +1336,7 @@ function computeRepositionLayout(opts) {
     // the padding it received. Feeding the raw frame back as the cell width
     // shaved innerGap px off every kept window on EVERY reposition run (the
     // shrink feedback loop). Unlike the scroll planner there is NO wa.width
-    // clamp here: a kept window wider than the side legitimately protrudes
+    // clamp here: a kept window wider than the run legitimately protrudes
     // (overflow becomes a crossing sliver, handled by the containment below).
     const gapHalfA = Math.floor(innerGap / 2);
     const gapHalfB = Math.ceil(innerGap / 2);
@@ -1333,50 +1344,53 @@ function computeRepositionLayout(opts) {
         if (!r) return 0;
         const rw = Math.floor(Number(r.width));
         if (!Number.isFinite(rw) || rw <= 0) return 0;
-        const EPS = 1; // tolerate rounding, mirrors applyInnerGapsToRect()
         const padL = (Math.abs(r.x - wa.x) <= EPS) ? 0 : gapHalfA;
         const padR = (Math.abs((r.x + r.width) - (wa.x + wa.width)) <= EPS) ? 0 : gapHalfB;
         return Math.max(minW, rw + padL + padR);
     };
 
-    const out = { rectByKey: Object.create(null), keysInOrder: [], offset: 0, offscreenKeys: [], crossingKeys: [] };
-    for (let j = 0; j < n; j++) out.keysInOrder.push(String(keys[j]));
+    const out = { rectByKey: Object.create(null), keysInOrder: keyStr.slice(), offset: 0, offscreenKeys: [], crossingKeys: [] };
 
-    // The pin / anchor: exactly where it was dropped (clamped) or the
-    // live-hang anchor, no gap padding.
-    out.rectByKey[pinnedKey] = anchor;
+    // Pinned windows sit at their remembered rect EXACTLY, no gap padding.
+    for (const k of Object.keys(pins)) out.rectByKey[k] = pins[k];
 
-    // Two sides around the pin. `idxs` are strip indices in strip order;
-    // the LEFT side is filled right-to-left ending at the pin's left edge,
-    // the RIGHT side left-to-right starting at the pin's right edge.
-    const sides = [
-        { idxs: [], space: anchor.x - wa.x, dir: 'left' },
-        { idxs: [], space: (wa.x + wa.width) - (anchor.x + anchor.width), dir: 'right' },
-    ];
-    for (let j = 0; j < n; j++) {
-        if (j === pinIdx) continue;
-        sides[j < pinIdx ? 0 : 1].idxs.push(j);
-    }
+    // v0.734: the unpinned windows form RUNS between pins in strip order (a
+    // run before the first pin or after the last one is bounded by the view).
+    // Each run grows away from its preceding pin in strip direction — a
+    // leading run grows leftwards from the next pin; when strip order and
+    // screen order disagree (the next pin sits fully left of the previous)
+    // the run fills that gap right-to-left from the prev pin's left edge.
+    // Widths are KEPT (v0.724: override > realized > even split of the run's
+    // space) and visibility containment is unchanged (v0.724/v0.727): fully
+    // outside parks (live-hang keeps its own slot in parkMode 'keep'),
+    // work-area overflow stays placed as a crossing sliver.
+    let j = 0;
+    while (j < n) {
+        if (pins[keyStr[j]]) { j++; continue; }
+        const i0 = j;
+        while (j < n && !pins[keyStr[j]]) j++;
+        const i1 = j - 1;
+        let prevPin = null, nextPin = null;
+        for (let q = i0 - 1; q >= 0; q--) if (pins[keyStr[q]]) { prevPin = pins[keyStr[q]]; break; }
+        for (let q = i1 + 1; q < n; q++) if (pins[keyStr[q]]) { nextPin = pins[keyStr[q]]; break; }
 
-    const viewL = wa.x;
-    const viewR = wa.x + wa.width;
-    const EPS = 1;
+        let dir, startEdge, space;
+        if (!prevPin) {
+            dir = 'left'; startEdge = nextPin.x; space = startEdge - viewL;
+        } else if (nextPin && nextPin.x + nextPin.width <= prevPin.x) {
+            dir = 'left'; startEdge = prevPin.x; space = startEdge - (nextPin.x + nextPin.width);
+        } else {
+            dir = 'right'; startEdge = prevPin.x + prevPin.width;
+            space = (nextPin && nextPin.x > startEdge) ? nextPin.x - startEdge : viewR - startEdge;
+            space = Math.max(0, space);
+        }
 
-    for (const side of sides) {
-        const m = side.idxs.length;
-        if (!m) continue;
-        const space = Math.max(0, side.space);
-
-        // Pass 1: KEPT widths (v0.724). An override wins, else the realized
-        // frame width (un-padded into a cell width, v0.725); only windows with
-        // neither split the side's leftover evenly (minW as floor). Kept widths
-        // are never clamped or squeezed into the side: overflow is handled by
-        // the visibility containment below, not by a refit.
+        // Pass 1: kept widths for the run (see v0.724 comment above).
+        const m = i1 - i0 + 1;
         const widths = new Array(m).fill(0);
-        let fixed = 0;
-        let unf = 0;
+        let fixed = 0, unf = 0;
         for (let i = 0; i < m; i++) {
-            const k = String(keys[side.idxs[i]]);
+            const k = keyStr[i0 + i];
             let wpx = 0;
             const ow = Math.floor(Number(overrides ? overrides[k] : 0));
             if (Number.isFinite(ow) && ow > 0) wpx = ow;
@@ -1389,21 +1403,15 @@ function computeRepositionLayout(opts) {
             for (let i = 0; i < m; i++) if (!widths[i]) widths[i] = unfW;
         }
 
-        // Pass 2: placement outward from the pin with VISIBILITY containment
-        // (v0.724 replaces the old space-based park + fill-exactly passes).
-        // Placement is monotonic: a window whose rect lands fully outside the
-        // view parks, and every window beyond it on this side parks too (its
-        // rect can only be further out). Windows that still intersect the view
-        // but reach past the work area stay placed and are reported as
-        // crossing — the caller minimizes them and shows their visible sliver
-        // as a ghost. An undershooting side simply leaves its gap at the
-        // outer edge.
+        // Pass 2: placement outward from the start edge with VISIBILITY
+        // containment (identical rules to v0.724/v0.727's side passes —
+        // monotonic: once fully outside, every window further out parks).
         const parkedIdx = [];
         let nearest = null;
-        if (side.dir === 'left') {
-            let edge = anchor.x;
+        if (dir === 'left') {
+            let edge = startEdge;
             for (let i = m - 1; i >= 0; i--) {
-                const k = String(keys[side.idxs[i]]);
+                const k = keyStr[i0 + i];
                 const rect = { x: edge - widths[i], y: wa.y, width: widths[i], height: wa.height };
                 if (rect.x + rect.width <= viewL) {
                     if (parkKeep) {
@@ -1426,9 +1434,9 @@ function computeRepositionLayout(opts) {
                 edge = rect.x;
             }
         } else {
-            let edge = anchor.x + anchor.width;
+            let edge = startEdge;
             for (let i = 0; i < m; i++) {
-                const k = String(keys[side.idxs[i]]);
+                const k = keyStr[i0 + i];
                 const rect = { x: edge, y: wa.y, width: widths[i], height: wa.height };
                 if (rect.x >= viewR) {
                     if (parkKeep) {
@@ -1450,11 +1458,11 @@ function computeRepositionLayout(opts) {
         }
 
         // Parked windows (copy mode) copy the nearest placed neighbour's rect
-        // wholesale (fake position — the caller minimizes them); with no placed
-        // neighbour on the side they copy the anchor rect.
-        const parkRect = nearest || { x: anchor.x, y: anchor.y, width: anchor.width, height: anchor.height };
+        // wholesale (fake position — the caller minimizes them); with no
+        // placed neighbour in the run they copy its bounding pin's rect.
+        const parkRect = nearest || prevPin || nextPin;
         for (const i of parkedIdx) {
-            const k = String(keys[side.idxs[i]]);
+            const k = keyStr[i0 + i];
             out.rectByKey[k] = { x: parkRect.x, y: parkRect.y, width: parkRect.width, height: parkRect.height };
             out.offscreenKeys.push(k);
         }

@@ -1152,73 +1152,57 @@ class Engine {
             const prevLayout = (this.#lastLayout[wsKey] && this.#lastLayout[wsKey][monKey]) || null;
 
             // v0.723: MANUAL REPOSITION. A plain title-bar drag pinned a
-            // window on this monitor (no modifier at release). While the pin
-            // is live the pinned window keeps its dropped rect and the
-            // neighbours reflow around it in strip order — no focus snap, no
-            // gate, no pan: the pin IS the arrangement. A live push retile
-            // (resize grab) does not take this path — but it still honours
-            // the pin (see the clamp below the planner call).
-            // v0.723/v0.727: MANUAL COORDS. A plain title-bar drag recorded
-            // the dropped rect for its window (per-window coords table,
-            // replacing v0.723's single pin). The reposition anchor is the
-            // FOCUSED window's coords when it has them AND the entry fits the
-            // work area exactly (B: restoring AT the remembered coords, never
-            // edge-snapped); otherwise the most recent manual drop anchors
-            // (legacy pin, when that window is still in the strip).
-            // YIELD (A): the anchor only steers a retile whose focus is
-            // already fully visible — activating a not-fully-visible window
-            // without exact coords of its own yields the anchor for this
-            // retile (state is NEVER cleared) and the scroll path edge-pins
-            // the focus instead. Stale entries (a monitor change made the
-            // rect unshowable) are evicted at anchor time (C).
+            // window on this monitor (no modifier at release). While pins are
+            // live every pinned window keeps its dropped rect and only the
+            // unpinned windows reflow around them in strip order — no focus
+            // snap, no gate, no pan: the pins ARE the arrangement. A live
+            // push retile (resize grab) does not take this path — but it
+            // still honours the pins (see the clamp below the planner call).
+            // v0.734: MULTI-PIN COORDS. Each plain drop records its rect in
+            // the per-window coords table; EVERY entry that fits the work
+            // area exactly is honoured as a pin at once. USER RULE: an entry
+            // that does not hold the window fully inside the work area is
+            // CORRUPT and gets evicted on sight (C) — this replaces the
+            // v0.727 "hang anchor" tolerance and the v0.733 A-yield.
             const monStHere = snap.monSt || null;
             const coordsTbl = (monStHere && monStHere.coords) ? monStHere.coords : null;
             const focusK = snap.focusIndex !== null ? stripKeys[snap.focusIndex] : null;
             const bandFit = (r) => !!(r && Number.isFinite(r.x) && Number.isFinite(r.width)
                 && r.x >= snap.workArea.x && r.x + r.width <= snap.workArea.x + snap.workArea.width);
-            let anchorKey = null, anchorRect = null;
-            if (coordsTbl && focusK && coordsTbl[String(focusK)]) {
-                const rawE = coordsTbl[String(focusK)];
-                const c = clampRectExact(rawE, snap.workArea);
-                if (!c) {
-                    delete coordsTbl[String(focusK)]; // malformed entry
-                } else if (!c.exact) {
-                    // C: the remembered rect can no longer be shown on this
-                    // monitor as-is. It survives while the RAW rect still
-                    // lands on the monitor at all (the arrangement will hang
-                    // it live at the edge); fully off-monitor (a shrink, a
-                    // layout change) means unshowable: evict.
-                    const mb0 = this.#monitorBounds(mon);
-                    if (mb0 && !intersectRect(rawE, mb0)) delete coordsTbl[String(focusK)];
-                } else {
-                    anchorKey = String(focusK);
-                    anchorRect = rawE;
-                }
-            }
-            if (!anchorKey) {
-                const pinSt = (monStHere && monStHere.pin) ? monStHere.pin : null;
-                const pinKey = pinSt ? String(pinSt.key) : null;
-                if (pinKey && stripKeys.indexOf(pinKey) >= 0) {
-                    const c = clampRectExact(pinSt.rect, snap.workArea);
-                    if (!c) {
-                        if (monStHere) monStHere.pin = null;
-                    } else if (c.exact) {
-                        anchorKey = pinKey;
-                        anchorRect = pinSt.rect;
-                    } else {
-                        const mb0 = this.#monitorBounds(mon);
-                        if (mb0 && !intersectRect(pinSt.rect, mb0)) monStHere.pin = null;
-                        else { anchorKey = pinKey; anchorRect = pinSt.rect; } // hang anchor
+            // v0.734: EVERY valid remembered position is a PIN (multi-pin).
+            // USER RULE: a memory that does not hold the window FULLY inside
+            // the work area is CORRUPT — evict it. This retires the v0.727
+            // hang-anchor (an inexact entry no longer anchors anything, it is
+            // simply bad memory) and the v0.733 A-yield (a pin can no longer
+            // dangle the focus by construction). The planner honours ALL
+            // pins at once; only unpinned windows re-flow around them.
+            const pinsByKey = Object.create(null);
+            if (coordsTbl) {
+                for (const k of stripKeys) {
+                    const rawE = coordsTbl[String(k)];
+                    if (!rawE) continue;
+                    const c = clampRectExact(rawE, snap.workArea);
+                    if (!c || !c.exact) {
+                        delete coordsTbl[String(k)];
+                        if (monStHere && monStHere.pin && String(monStHere.pin.key) === String(k))
+                            monStHere.pin = null;
+                        continue;
                     }
+                    pinsByKey[String(k)] = rawE;
                 }
             }
-            // A: YIELD. Activation not fully visible + the anchor is not the
-            // focus's own exact home -> the anchor pauses for this retile.
-            if (anchorKey && focusK && String(anchorKey) !== String(focusK)) {
-                const frF = focusK ? realizedByKey[String(focusK)] : null;
-                if (!bandFit(frF)) anchorKey = null;
+            // Legacy pin mirror: usable only while still exact.
+            if (monStHere && monStHere.pin) {
+                const pinSt = monStHere.pin;
+                const pinKey = String(pinSt.key);
+                if (stripKeys.indexOf(pinKey) >= 0 && !pinsByKey[pinKey]) {
+                    const c = clampRectExact(pinSt.rect, snap.workArea);
+                    if (!c || !c.exact) monStHere.pin = null;
+                    else pinsByKey[pinKey] = pinSt.rect;
+                }
             }
-            const pinActive = !!anchorKey && !pushKey;
+            const focusPinned = (focusK && pinsByKey[String(focusK)]) ? String(focusK) : null;
+            const pinActive = Object.keys(pinsByKey).length > 0 && !pushKey;
             if (pinActive) {
                 // v0.724: neighbours KEEP their widths around the pin — a
                 // learned override wins (planner side), else the realized frame
@@ -1241,11 +1225,6 @@ class Engine {
                     const r = snap.realizedByKey[k];
                     if (r && Number.isFinite(r.width) && r.width > 0) realizedByKey[k] = r;
                 }
-                // A hang anchor (only reachable via the surviving pin path —
-                // coords entries are stored clamped) overhangs the band: the
-                // planner gets a band-clamped live-hang anchor so the window
-                // sits edge-visible and neighbours flank it.
-                const cExact = clampRectExact(anchorRect, snap.workArea);
                 const reposition = computeRepositionLayout({
                     winKeys: stripKeys,
                     workArea: snap.workArea,
@@ -1253,32 +1232,22 @@ class Engine {
                     minWidth: this.#getMinTileSizePx(),
                     widthOverrides: snap.widthOverrides,
                     realizedByKey,
-                    pinnedKey: anchorKey,
-                    pinnedRect: anchorRect,
-                    anchorRect: (cExact && !cExact.exact) ? cExact.clamped : null,
+                    pinsByKey,
                     parkMode: 'keep',
                 });
                 if (reposition) {
-                    // v0.733: THE ANCHOR MUST NOT HANG THE FOCUS. The A-yield
-                    // above only pauses the anchor when the focus is ALREADY
-                    // hanging at retile start — but the activation's own
-                    // settle makes it whole, so the settle re-tiles scheduled
-                    // by that activation's unminimize/move events let the
-                    // anchor chain resume, re-hang the window the user just
-                    // clicked into, and re-minimize it (observed: anchor=6
-                    // reposition retiles repeatedly overwrote the activation
-                    // layout 3@2719 with the hanging 3@3733; click -> flash
-                    // -> back to sliver, 70 ms apart). Focus rule restated:
-                    // the focused window never hangs because of the anchor
-                    // arrangement — if the PLAN places its cell off the band
-                    // (and the anchor is not its own exact home, which it
-                    // can't be: an exact home entry becomes the anchor), the
-                    // anchor pauses for THIS retile (state never cleared)
-                    // and the scroll path edge-pins the focus whole.
+                    // v0.733/v0.734: THE ARRANGEMENT MUST NOT HANG THE FOCUS.
+                    // If the PLAN places the focused window's cell off the
+                    // band — and the focus has no pin of its own (a pinned
+                    // home is validated fully-in-band, so it can never hang)
+                    // — the pins pause for THIS retile (state never cleared)
+                    // and the scroll path edge-pins the focus whole. Without
+                    // this the clicked window flashed whole then the pin
+                    // chain re-hung and re-minimized it 70 ms later.
                     const frP = focusK ? reposition.rectByKey[String(focusK)] : null;
-                    if (focusK && String(focusK) !== String(anchorKey) && !bandFit(frP)) {
+                    if (focusK && !focusPinned && !bandFit(frP)) {
                         if (this.#sdBool('debugRetileLog', false))
-                            global.log(`tile-DBG reposition-yield mon=${mon} ws=${ws} anchor=${anchorKey} focus=${focusK} plan-hangs-focus`);
+                            global.log(`tile-DBG reposition-yield mon=${mon} ws=${ws} pins=${Object.keys(pinsByKey).join(',')} focus=${focusK} plan-hangs-focus`);
                     } else {
                         this.#lastLayout[wsKey] = this.#lastLayout[wsKey] || Object.create(null);
                         this.#lastLayout[wsKey][monKey] = {
@@ -1290,7 +1259,7 @@ class Engine {
                         if (this.#sdBool('debugRetileLog', false)) {
                             const rk = Object.keys(reposition.rectByKey)
                                 .map(k => `${k}@${Math.round(reposition.rectByKey[k].x)},${Math.round(reposition.rectByKey[k].width)}`).join(' ');
-                            global.log(`tile-DBG reposition mon=${mon} ws=${ws} anchor=${anchorKey} -> off=[${reposition.offscreenKeys}] cross=[${reposition.crossingKeys}] rects {${rk}}`);
+                            global.log(`tile-DBG reposition mon=${mon} ws=${ws} pins=${Object.keys(pinsByKey).join(',')} focusPin=${focusPinned || '-'} -> off=[${reposition.offscreenKeys}] cross=[${reposition.crossingKeys}] rects {${rk}}`);
                         }
                         this.#applyRects(snap, reposition, skipApplyKey);
                         this.#markStatusDirty();
@@ -1442,15 +1411,15 @@ class Engine {
                 minimizeOffscreen: this.#sdBool('minimizeOffscreenWindows', true),
             });
 
-            // v0.723/v0.727: a live anchor (manual coords) survives a push
-            // retile. When the resize anchor is a NEIGHBOUR of an anchored
-            // window, that window keeps its remembered rect while the push
-            // layout places the rest around it (resizing the anchored window
-            // itself refreshes its coord at grab end; during that grab the
-            // window is the skipped anchor).
-            if (anchorKey && anchorKey !== pushKey && strip.rectByKey[anchorKey]) {
-                const pr = clampPinRect(anchorRect, snap.workArea);
-                if (pr) strip.rectByKey[anchorKey] = pr;
+            // v0.723/v0.727 -> v0.734: manual coords survive a push retile.
+            // When the resize anchor is a neighbour of PINNED windows, those
+            // windows keep their remembered rects while the push layout
+            // places the rest around it (resizing a pinned window itself
+            // refreshes its coord at grab end; during that grab the window
+            // is the skipped anchor).
+            for (const pk in pinsByKey) {
+                if (pk === pushKey) continue;
+                if (strip.rectByKey[pk]) strip.rectByKey[pk] = pinsByKey[pk];
             }
 
             this.#scrollOffsets[wsKey] = this.#scrollOffsets[wsKey] || Object.create(null);
@@ -2258,21 +2227,33 @@ class Engine {
             // those clicks.
             const usable = wu.getUsableScreenArea(mon); // panel excluded
             const rects = Object.create(null);
+            const excl = []; // v0.733 debug: WHY each strip key did not get a rect
             for (const k of snap.stripKeys.map(String)) {
-                if (this.#engineMinimizedKeys.has(k)) continue;
-                if (this.#movingWindowKeys.has(k) || this.#resizingWindowKeys.has(k)) continue;
+                if (this.#engineMinimizedKeys.has(k)) { excl.push(`${k}:emin`); continue; }
+                if (this.#movingWindowKeys.has(k)) { excl.push(`${k}:moving`); continue; }
+                if (this.#resizingWindowKeys.has(k)) { excl.push(`${k}:rsz`); continue; }
                 const w = snap.winByKey[k];
-                if (!w || wu.isMinimized(w)) continue;
+                if (!w) { excl.push(`${k}:noinstance`); continue; }
+                if (wu.isMinimized(w)) { excl.push(`${k}:min`); continue; }
                 const r = w.get_frame_rect();
-                if (!r || !usable) continue;
+                if (!r) { excl.push(`${k}:noframe`); continue; }
+                if (!usable) { excl.push('NO-USABLE-AREA'); break; }
                 const x1 = Math.max(r.x, usable.x), y1 = Math.max(r.y, usable.y);
                 const x2 = Math.min(r.x + r.width, usable.x + usable.width);
                 const y2 = Math.min(r.y + r.height, usable.y + usable.height);
-                if (x2 <= x1 || y2 <= y1) continue;
+                if (x2 <= x1 || y2 <= y1) {
+                    excl.push(`${k}:clip-empty(${r.x},${r.y},${r.width}x${r.height} vs ${usable.x},${usable.y},${usable.width}x${usable.height})`);
+                    continue;
+                }
                 rects[k] = { x: x1, y: y1, width: x2 - x1, height: y2 - y1 };
             }
             const key = keyAtPoint(rects, x, y);
-            if (key === null) { skip('hit=none'); return; }
+            if (key === null) {
+                const rf = Object.keys(rects)
+                    .map(k => `${k}@${rects[k].x},${rects[k].y} ${rects[k].width}x${rects[k].height}`).join(' | ');
+                skip(`hit=none rects=[${rf}] excl=[${excl.join(' ')}] usable=${usable ? usable.x + ',' + usable.y + ' ' + usable.width + 'x' + usable.height : 'null'}`);
+                return;
+            }
             // fully-visible windows must NOT disturb the layout
             if (rectFullyInWorkArea(rects[key], workArea)) { skip(`key=${key} fully-visible`); return; }
             if (dbg) {

@@ -2029,6 +2029,83 @@ test('reposition: unusable input declines with null', () => {
     assert.strictEqual(reposition(Object.assign({}, base, { pinnedRect: null })), null);
 });
 
+// v0.734: MULTI-PIN — every validated remembered position is honoured at
+// once; a memory that does not hold the window fully inside the work area
+// is CORRUPT and ignored (caller evicts it).
+test('reposition v0.734: MULTIPLE pins all honoured — fav positions survive', () => {
+    const res = reposition({
+        winKeys: ['w0', 'w1', 'w2', 'w3'],
+        pinsByKey: {
+            w1: { x: 400, y: 0, width: 600, height: 1040 },
+            w2: { x: 1100, y: 0, width: 600, height: 1040 },
+        },
+    });
+    assert.ok(res);
+    assert.deepStrictEqual(rectOf(res, 'w1'), { x: 400, y: 0, width: 600, height: 1040 });
+    assert.deepStrictEqual(rectOf(res, 'w2'), { x: 1100, y: 0, width: 600, height: 1040 });
+    // w0 (strip-before w1) sits left of w1, w3 (strip-after w2) right of w2.
+    const r0 = rectOf(res, 'w0'), r3 = rectOf(res, 'w3');
+    assert.ok(r0.x + r0.width <= 400, `w0 (${r0.x}+${r0.width}) must end at/before pin w1`);
+    assert.ok(r3.x >= 1700, `w3 (${r3.x}) must start at/after pin w2's right edge`);
+    assert.deepStrictEqual(res.crossingKeys, []);
+    assert.deepStrictEqual(res.offscreenKeys, []);
+});
+
+test('reposition v0.734: a pin that hangs the work area is CORRUPT — ignored', () => {
+    // Only pin corrupt -> no valid pins -> decline with null (scroll path).
+    assert.strictEqual(reposition({
+        winKeys: ['w0', 'w1'],
+        pinsByKey: { w1: { x: 1600, y: 0, width: 600, height: 1040 } }, // 2200 > 1920
+    }), null);
+    // Mixed: the corrupt entry degrades to a normal (unpinned) run member.
+    const res = reposition({
+        winKeys: ['w0', 'w1'],
+        pinsByKey: {
+            w0: { x: 0, y: 0, width: 600, height: 1040 },
+            w1: { x: 1600, y: 0, width: 600, height: 1040 }, // corrupt
+        },
+    });
+    assert.ok(res);
+    assert.deepStrictEqual(rectOf(res, 'w0'), { x: 0, y: 0, width: 600, height: 1040 });
+    assert.deepStrictEqual(rectOf(res, 'w1'), { x: 600, y: 0, width: 1320, height: 1040 });
+    assert.deepStrictEqual(res.crossingKeys, []);
+    assert.deepStrictEqual(res.offscreenKeys, []);
+});
+
+test('reposition v0.734: run fills the screen gap between pins (strip/screen order split)', () => {
+    // Strip order w0 < w1 < w2 but w0 sits RIGHT of w2 on screen: the run
+    // between them fills the visible gap right-to-left from the prev pin.
+    const res = reposition({
+        winKeys: ['w0', 'w1', 'w2'],
+        pinsByKey: {
+            w0: { x: 1200, y: 0, width: 400, height: 1040 },
+            w2: { x: 200, y: 0, width: 400, height: 1040 },
+        },
+    });
+    assert.ok(res);
+    assert.deepStrictEqual(rectOf(res, 'w0'), { x: 1200, y: 0, width: 400, height: 1040 });
+    assert.deepStrictEqual(rectOf(res, 'w2'), { x: 200, y: 0, width: 400, height: 1040 });
+    assert.deepStrictEqual(rectOf(res, 'w1'), { x: 600, y: 0, width: 600, height: 1040 });
+    assert.deepStrictEqual(res.crossingKeys, []);
+    assert.deepStrictEqual(res.offscreenKeys, []);
+});
+
+test('reposition v0.734: run past the band parks (live-hang keeps own slot)', () => {
+    const res = reposition({
+        winKeys: ['w0', 'w1', 'w2', 'w3', 'w4'],
+        pinsByKey: { w0: { x: 1000, y: 0, width: 800, height: 1040 } },
+        parkMode: 'keep',
+    });
+    assert.ok(res);
+    assert.deepStrictEqual(rectOf(res, 'w0'), { x: 1000, y: 0, width: 800, height: 1040 });
+    // 120px of leftover split to minW=40 cells: w4 lands fully at/over the
+    // right edge -> parks with its OWN slot (parkMode keep), flagged crossing.
+    assert.ok(res.offscreenKeys.includes('w4'));
+    assert.ok(res.crossingKeys.includes('w4'));
+    const r4 = rectOf(res, 'w4');
+    assert.ok(r4.x >= 1920, `w4 parked own slot beyond the band (${r4.x})`);
+});
+
 test('clampPinRect: shrinks overhang, keeps position inside the area', () => {
     assert.deepStrictEqual(clampPinRect({ x: -50, y: 10, width: 200, height: 100 }, WA),
         { x: 0, y: 10, width: 200, height: 100 });

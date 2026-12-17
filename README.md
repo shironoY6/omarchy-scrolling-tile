@@ -40,20 +40,22 @@ ghost sliver to switch into the window partially outside.
   MOVE grab skips the retile; the drop settles the layout.
 - Manual reposition: a plain title-bar drag records the window's coords —
   the dropped rect, clamped to the work area (dropped y/height kept) — in a
-  per-monitor, per-window table, and the neighbours reflow around it in
-  strip order — earlier windows left, later windows right — KEEPING their
-  widths (learned width override, else their realized frame width; only
-  windows with neither split the leftover evenly). No stretching: an
-  undershooting side leaves its gap at the outer edge, an overflowing side
-  keeps its widths. The arrangement is anchored by the FOCUSED window's
-  coords when it has them (activation restores it AT those coords, never
-  edge-snapped), else by the most recent drop. A focus that is not fully
-  visible and has no remembered home YIELDS the anchor for that retile:
-  the strip pans and edge-pins the focus instead (the anchor pauses,
-  never clears, and takes over again when its window is focused). Coords
+  per-monitor, per-window table. EVERY valid entry is honoured at once
+  (v0.734 multi-pin): pinned windows sit at their remembered rects exactly
+  and only the UNPINNED windows reflow around them in strip order — runs
+  before a pin grow left, runs after it grow right — KEEPING their widths
+  (learned width override, else their realized frame width; only windows
+  with neither split the leftover evenly). No stretching: an undershooting
+  run leaves its gap at the outer edge, an overflowing run keeps its
+  widths. A remembered position that does not hold its window FULLY inside
+  the work area is CORRUPT memory — evicted on sight, so fav positions
+  never hang a window off-view. A focus with no remembered home that the
+  plan would leave hanging YIELDS the pins for that retile: the strip pans
+  and edge-pins the focus instead (the pins pause, never clear, and take
+  over again once the focus is showable). Coords
   survive minimize, restore and focus changes; they are forgotten only by
   deliberate acts: reset, window close, reorder (both swap partners), or
-  a monitor change that leaves the rect fully off-monitor. A click without
+  a work-area change that leaves a remembered rect not fully showable. A click without
   travel records nothing. A window crossing the work-area edge stays a real
   window hanging off-view (its visible slice is clickable, see the
   click-activation rule above) as long as its majority stays on its own
