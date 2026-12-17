@@ -422,6 +422,19 @@ class Engine {
             toggleFloatFocused: () => this.#toggleFloatFocused(),
             defloatAllWindows: () => this.#defloatAllWindows(),
             resetLayout: (ws) => this.#resetLayout(ws),
+            // v0.738 DEBUG: record the focused window's CURRENT rect as its
+            // manual coords + pin mirror — lets scripted/live tests exercise
+            // the pin (reposition) path without a real title-bar drag.
+            pinFocusedRect: () => {
+                const w = this.#focusWindow();
+                if (!w) return false;
+                const kws = this.#wsIndex(w), kmon = this.#monIndex(w);
+                if (kws === null || kmon === null) return false;
+                const ok = this.#pinWindow(kws, kmon, String(this.#windowKey(w)), w);
+                if (ok && this.#isTilingEnabled(kws) && this.#isScrolling(kws, kmon))
+                    this.#retileWorkspaceNow(kws, { forceRecompute: true });
+                return ok;
+            },
             dumpGeometry: () => this.#dumpGeometryDebug(),
             dumpStats: () => this.#dumpStats(),
             perfReset: () => this.#perfReset(),
