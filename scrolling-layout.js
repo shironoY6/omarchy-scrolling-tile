@@ -1207,6 +1207,26 @@ function keyAtPoint(rectsByKey, x, y) {
 }
 
 /**
+ * v0.731: which monitor contains this point (Muffin has NO
+ * get_monitor_at_point — v0.730 guessed it and the whole click-activation
+ * path died silently). geoms is an index-ordered array of monitor
+ * geometries; first containing monitor wins (overlaps only exist in the
+ * screen union; the primary comes first in Muffin's order). null when the
+ * point is in dead space (gap between differently-sized monitors).
+ */
+function monitorAtPoint(geoms, x, y) {
+    const px = Number(x), py = Number(y);
+    if (!Array.isArray(geoms) || !Number.isFinite(px) || !Number.isFinite(py)) return null;
+    for (let i = 0; i < geoms.length; i++) {
+        const g = geoms[i];
+        if (!g || !Number.isFinite(Number(g.x)) || !Number.isFinite(Number(g.y))
+            || !Number.isFinite(Number(g.width)) || !Number.isFinite(Number(g.height))) continue;
+        if (px >= g.x && px < g.x + g.width && py >= g.y && py < g.y + g.height) return i;
+    }
+    return null;
+}
+
+/**
  * v0.723/v0.724: MANUAL REPOSITION layout. The pinned window keeps its dropped
  * rect EXACTLY (clamped to the work area, no inner-gap padding — "stays
  * exactly where dropped"); the other strip windows reflow around it keeping
@@ -1443,5 +1463,5 @@ function computeRepositionLayout(opts) {
     return out;
 }
 
-module.exports = { computeScrollLayout, realizedStripOverlaps, computeRevealEdgeShrink, minOnscreenBandPx, compareWindowsByPosition, clampPinRect, clampRectExact, computeRepositionLayout, rectFullyInWorkArea, keyAtPoint };
+module.exports = { computeScrollLayout, realizedStripOverlaps, computeRevealEdgeShrink, minOnscreenBandPx, compareWindowsByPosition, clampPinRect, clampRectExact, computeRepositionLayout, rectFullyInWorkArea, keyAtPoint, monitorAtPoint };
 /* scrolling-layout.js END */

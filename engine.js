@@ -53,7 +53,7 @@ const Mainloop = imports.mainloop;
 const GLib = imports.gi.GLib;
 const Settings = imports.ui.settings;
 
-const { computeScrollLayout, realizedStripOverlaps, computeRevealEdgeShrink, compareWindowsByPosition, clampPinRect, clampRectExact, computeRepositionLayout, rectFullyInWorkArea, keyAtPoint } = require('./scrolling-layout');
+const { computeScrollLayout, realizedStripOverlaps, computeRevealEdgeShrink, compareWindowsByPosition, clampPinRect, clampRectExact, computeRepositionLayout, rectFullyInWorkArea, keyAtPoint, monitorAtPoint } = require('./scrolling-layout');
 const wu = require('./window-utils');
 const { TilingStateIO } = require('./tiling-state-io');
 const { connectWindowGrabs } = require('./window-grabs');
@@ -2153,23 +2153,47 @@ class Engine {
         this.#pendingClickActivation = null;
         try {
             const btn = ev.get_button ? ev.get_button() : (ev.button !== undefined ? ev.button : 1);
-            if (btn !== 1) return; // left click only
+            if (btn !== 1) return; // left click only (never logged: right/middle clicks are everywhere)
             let x = null, y = null;
             if (ev.get_coords) { const c = ev.get_coords(); if (c) { x = c[0]; y = c[1]; } }
             if (x === null && ev.x !== undefined) { x = ev.x; y = ev.y; }
             if (!Number.isFinite(x) || !Number.isFinite(y)) return;
 
-            const mon = (typeof global.display.get_monitor_at_point === 'function')
-                ? global.display.get_monitor_at_point(x, y) : null;
+            // v0.731 FIX: Muffin has NO get_monitor_at_point (v0.730 guessed
+            // it; the typeof guard resolved every press to null and the whole
+            // path died silently). Hit-test the monitor geometries by hand —
+            // primary first, exactly as the screen union is built. Dead-space
+            // points (gap between differently-sized monitors) fall back to
+            // the focused window's monitor.
+            const geos = [];
+            const nMon = global.display.get_n_monitors ? global.display.get_n_monitors() : 0;
+            for (let i = 0; i < nMon; i++) {
+                const g = global.display.get_monitor_geometry(i);
+                geos.push(g ? { x: g.x, y: g.y, width: g.width, height: g.height } : null);
+            }
+            let mon = monitorAtPoint(geos, x, y);
+            if (mon === null) {
+                const fw = this.#focusWindow();
+                mon = fw ? this.#monIndex(fw) : null;
+            }
             if (mon === null || mon < 0) return;
             const ws = this.#activeWsIndex();
             if (ws === null || !this.#isTilingEnabled(ws) || !this.#isScrolling(ws, mon)) return;
 
+            // From here on the press is on a scrolling monitor with tiling on:
+            // every rejection gets a debug line. v0.730's silent early-outs
+            // hid the dead get_monitor_at_point path for a whole release —
+            // never again.
+            const dbg = this.#sdBool('debugRetileLog', false);
+            const skip = (why) => {
+                if (dbg) global.log(`tile-DBG click-skip ws=${ws} mon=${mon} at=${Math.round(x)},${Math.round(y)} ${why}`);
+            };
+
             const snap = this.#stripSnapshot(ws, mon);
-            if (!snap || !snap.stripKeys || !snap.stripKeys.length) return;
+            if (!snap || !snap.stripKeys || !snap.stripKeys.length) { skip('no-strip'); return; }
             const eg = this.#effectiveGaps(ws);
             const workArea = wu.getTilingWorkArea(mon, eg.outerGap);
-            if (!workArea) return;
+            if (!workArea) { skip('no-work-area'); return; }
 
             // Realized frame rects CLIPPED to the clickable area; ghosted
             // (engine-min) windows are hidden there — the park rect is a
@@ -2191,9 +2215,13 @@ class Engine {
                 rects[k] = { x: x1, y: y1, width: x2 - x1, height: y2 - y1 };
             }
             const key = keyAtPoint(rects, x, y);
-            if (key === null) return;
+            if (key === null) { skip('hit=none'); return; }
             // fully-visible windows must NOT disturb the layout
-            if (rectFullyInWorkArea(rects[key], workArea)) return;
+            if (rectFullyInWorkArea(rects[key], workArea)) { skip(`key=${key} fully-visible`); return; }
+            if (dbg) {
+                global.log(`tile-DBG click-pending key=${key} ws=${ws} mon=${mon} ` +
+                    `rect=${rects[key].x},${rects[key].y} ${rects[key].width}x${rects[key].height}`);
+            }
             this.#pendingClickActivation = { ws, mon, key, pressX: x, pressY: y, at: Date.now() };
         } catch (e) {}
     }
@@ -2202,20 +2230,24 @@ class Engine {
         const p = this.#pendingClickActivation;
         this.#pendingClickActivation = null;
         if (!p) return;
-        if (Date.now() - p.at > 3000) return; // stale
+        const dbg = this.#sdBool('debugRetileLog', false);
+        const veto = (why) => {
+            if (dbg) global.log(`tile-DBG click-veto key=${p.key} ws=${p.ws} mon=${p.mon} ${why}`);
+        };
+        if (Date.now() - p.at > 3000) { veto('stale'); return; } // stale
         try {
             const w = this.#windowByKey(p.ws, p.key);
-            if (!w) return;
+            if (!w) { veto('window-gone'); return; }
             // A drag took the press (title-bar move / resize): its drop or
             // resize-end settles the layout — do not double-handle.
-            if (this.#movingWindowKeys.has(p.key) || this.#resizingWindowKeys.has(p.key)) return;
-            if (this.#engineMinimizedKeys.has(p.key)) return;
-            if (wu.isMinimized(w)) return;
+            if (this.#movingWindowKeys.has(p.key) || this.#resizingWindowKeys.has(p.key)) { veto('grab'); return; }
+            if (this.#engineMinimizedKeys.has(p.key)) { veto('engine-min'); return; }
+            if (wu.isMinimized(w)) { veto('minimized'); return; }
             const eg = this.#effectiveGaps(p.ws);
             const workArea = wu.getTilingWorkArea(p.mon, eg.outerGap);
             const r = w.get_frame_rect();
-            if (!workArea || !r) return;
-            if (rectFullyInWorkArea(r, workArea)) return; // something already fixed it
+            if (!workArea || !r) { veto('no-geometry'); return; }
+            if (rectFullyInWorkArea(r, workArea)) { veto('now-whole'); return; } // something already fixed it
 
             if (this.#sdBool('debugRetileLog', false)) {
                 global.log(`tile-DBG click-activate key=${p.key} ws=${p.ws} mon=${p.mon} ` +

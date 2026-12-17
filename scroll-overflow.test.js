@@ -34,7 +34,7 @@ global.imports = { gi: { Meta: {} }, ui: { main: {} }, mainloop: {} };
 
 const test = require('node:test');
 const assert = require('node:assert');
-const { computeScrollLayout, computeRevealEdgeShrink, minOnscreenBandPx, compareWindowsByPosition, clampPinRect, clampRectExact, computeRepositionLayout, rectFullyInWorkArea, keyAtPoint } = require('./scrolling-layout');
+const { computeScrollLayout, computeRevealEdgeShrink, minOnscreenBandPx, compareWindowsByPosition, clampPinRect, clampRectExact, computeRepositionLayout, rectFullyInWorkArea, keyAtPoint, monitorAtPoint } = require('./scrolling-layout');
 
 const WA = { x: 0, y: 0, width: 1920, height: 1040 };
 
@@ -2166,4 +2166,25 @@ test('fully-visible predicate: inside with tolerance; hanging or short is not fu
     assert.strictEqual(rectFullyInWorkArea({ x: 2000, y: 55, width: 100, height: 100 }, wa), false);   // y jitter 3px
     assert.strictEqual(rectFullyInWorkArea(null, wa), false);
     assert.strictEqual(rectFullyInWorkArea({ x: 0, y: 0, width: 10, height: 10 }, null), false);
+});
+
+test('monitorAtPoint: first containing geometry wins, dead space is null', () => {
+    const geos = [
+        { x: 0, y: 0, width: 1920, height: 1080 },      // primary
+        { x: 1920, y: 0, width: 1920, height: 1080 },   // right
+    ];
+    assert.strictEqual(monitorAtPoint(geos, 100, 500), 0);
+    assert.strictEqual(monitorAtPoint(geos, 3500, 500), 1);
+    assert.strictEqual(monitorAtPoint(geos, 1920, 500), 1);          // boundary goes to the later monitor
+    assert.strictEqual(monitorAtPoint(geos, 1919, 500), 0);
+    // differently-sized stacked monitors: point under the shorter one's bottom
+    const stack = [
+        { x: 0, y: 0, width: 1920, height: 1080 },
+        { x: 1920, y: 200, width: 1920, height: 800 },
+    ];
+    assert.strictEqual(monitorAtPoint(stack, 2000, 100), null);      // above the second, right of the first
+    assert.strictEqual(monitorAtPoint(stack, 2000, 300), 1);
+    assert.strictEqual(monitorAtPoint([null, { x: 0, y: 0, width: 10, height: 10 }], 5, 5), 1);
+    assert.strictEqual(monitorAtPoint(null, 0, 0), null);
+    assert.strictEqual(monitorAtPoint(geos, NaN, 0), null);
 });
