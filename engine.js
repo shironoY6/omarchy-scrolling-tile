@@ -1221,6 +1221,24 @@ class Engine {
                 }
             }
 
+            // Cross-monitor landing guard. Snapping a window to a cell whose
+            // area majority lands on ANOTHER monitor feeds #monitorOfWindow's
+            // frame-rect rule a foreign-majority frame, and the strict-majority
+            // reassignment then teleports the window into the neighbour strip
+            // (Nemo sliver ghost-click, 2026-12-17: straddling kept-width cell
+            // snapped a focused window to 71%-on-mon0, flipping its monitor).
+            // Same invariant as #minimizeEngineWindow's minimize-in-place
+            // guard: the engine never programmatically moves a window onto a
+            // rect whose majority lands elsewhere. The window keeps its current
+            // frame; its strip membership never flips.
+            if (this.#slotMajorityOnAnotherMonitor(rect, wa)) {
+                if (this.#sdBool('debugRetileLog', false)) {
+                    global.log(`tile-DBG snap-skip key=${k} rect=${Math.round(rect.x)},${Math.round(rect.y)} ` +
+                        `${rect.width}x${rect.height} (cell majority on another monitor)`);
+                }
+                continue;
+            }
+
             this.#suppressGeomUntilByKey[k] = Date.now() + SUPPRESS_MS;
             try { wu.snapToRect(w, rect); } catch (e) {}
         }
