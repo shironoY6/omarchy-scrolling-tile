@@ -23,13 +23,21 @@
  * between monitors easy to target. Fast flicks pass straight through;
  * button-held drags are never fought.
  *
- * Usage: hyprmon-edge [--width N] [--top N] [--cmd PATH] [--state PATH] [--fric-px N] [--verbose]
- *   --width N    edge strip width in px            (default 32; widened to the gap if the gap is larger)
- *   --top N      top reserve to skip the panel     (default: _NET_WORKAREA y, else 40)
- *   --cmd PATH   command.json path                 (default: $XDG_CONFIG_HOME/omarchy-scrolling-tile@shirono/hooks/command.json)
- *   --state PATH gate file                         (default: sibling of --cmd, named "edge-state")
- *   --fric-px N  boundary friction buffer in px    (default 12; 0 disables friction)
- *   --verbose    log every command to stderr
+ * Pan gesture (v0.722): holding LMB+RMB for ~100 ms grabs the pointer and
+ * pans the scrolling strip conveyor-style — mouse right brings later windows
+ * into view. One command per pan_step_px of travel (bundled into `steps` when
+ * the pointer outruns the command pace), so no drag or menu can fight the
+ * gesture; if another client already holds the pointer (window move/resize)
+ * the gesture simply does not start until the buttons are released.
+ *
+ * Usage: hyprmon-edge [--width N] [--top N] [--cmd PATH] [--state PATH] [--fric-px N] [--pan-step-px N] [--verbose]
+ *   --width N       edge strip width in px            (default 32; widened to the gap if the gap is larger)
+ *   --top N         top reserve to skip the panel     (default: _NET_WORKAREA y, else 40)
+ *   --cmd PATH      command.json path                 (default: $XDG_CONFIG_HOME/omarchy-scrolling-tile@shirono/hooks/command.json)
+ *   --state PATH    gate file                         (default: sibling of --cmd, named "edge-state")
+ *   --fric-px N     boundary friction buffer in px    (default 12; 0 disables friction)
+ *   --pan-step-px N pointer px per pan step           (default 96; 0 disables the pan gesture)
+ *   --verbose       log every command to stderr
  *
  * Single instance via flock on <hooks-dir>/hyprmon-edge.lock (next to --cmd;
  * the dir is created if missing — the helper may start before the extension).
@@ -44,6 +52,8 @@
 #include <X11/Xutil.h>
 #include <X11/Xatom.h>
 #include <X11/extensions/Xrandr.h>
+#include <X11/keysym.h>
+#include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -129,7 +139,48 @@ typedef struct {
     Bound *bounds;
     int nbounds;
     unsigned long last_config_ts;
+    /* Pan gesture (LMB+RMB hold): state machine for grab + step commands. */
+    int pan_step_px;      /* pointer px per pan step (0 = gesture off) */
+    int pan_armed;        /* consecutive polls with both buttons held */
+    int pan_active;       /* pointer grabbed, panning in progress */
+    int pan_blocked;      /* grab failed (foreign pointer grab); retry after release */
+    int pan_anchor_x;     /* pointer x the next step is measured from */
+    long pan_last_send_ms;/* last pan command time (command-pace guard) */
+    int pan_tried;        /* first grab attempt made this hold */
+    int pan_retry;        /* loop polls left before the next grab retry */
+    int pan_fails;        /* failed grab attempts this hold */
+    int pan_escape_sent;  /* synthetic Escape already sent this hold */
+    int pan_giveup;       /* grab attempts left before pan_blocked */
 } Edge;
+
+/* XTest (libXtst.so.6), dlopened at runtime: used only for the synthetic
+ * Escape that dismisses a popup-menu pointer grab blocking the pan gesture.
+ * XTest.h is a -dev package and often absent, so there is no link-time
+ * dependency; a missing libXtst simply disables the dismiss (retries only). */
+typedef int (*FakeKeyFn)(Display *, unsigned char, int, unsigned long);
+static FakeKeyFn p_fake_key = NULL;
+static void *p_xtest_lib = NULL;
+
+static void load_xtest(void)
+{
+    p_xtest_lib = dlopen("libXtst.so.6", RTLD_NOW | RTLD_LOCAL);
+    if (!p_xtest_lib) p_xtest_lib = dlopen("libXtst.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (!p_xtest_lib) p_xtest_lib = dlopen("libXtst.so", RTLD_NOW | RTLD_LOCAL);
+    if (p_xtest_lib)
+        p_fake_key = (FakeKeyFn)dlsym(p_xtest_lib, "XTestFakeKeyEvent");
+}
+
+/* Press+release Escape: popup menus hold the pointer AND the keyboard while
+ * open, so this lands in the menu and dismisses it (releasing its grab). */
+static void send_escape(Display *dpy)
+{
+    if (!p_fake_key) return;
+    KeyCode kc = XKeysymToKeycode(dpy, XK_Escape);
+    if (!kc) return;
+    p_fake_key(dpy, kc, 1, CurrentTime);
+    p_fake_key(dpy, kc, 0, CurrentTime);
+    XFlush(dpy);
+}
 
 static void write_command(Edge *e, int monX, char dir)
 {
@@ -148,6 +199,29 @@ static void write_command(Edge *e, int monX, char dir)
         fprintf(stderr, "hyprmon-edge: rename failed: %s\n", strerror(errno));
     if (e->verbose)
         fprintf(stderr, "hyprmon-edge: focus-edge monitorX=%d dir=%c\n", monX, dir);
+}
+
+/* Pan gesture command: dir 'R'/'L' (conveyor), steps = how many pan_step_px
+ * the pointer travelled since the last command (bundled when it outruns the
+ * command pace), x = pointer x at send time (engine picks the monitor),
+ * step = px per step. Written atomically like focus-edge. */
+static void write_pan_command(Edge *e, char dir, int steps, int x)
+{
+    char tmppath[4096];
+    snprintf(tmppath, sizeof(tmppath), "%s.tmp", e->cmdpath);
+
+    FILE *f = fopen(tmppath, "w");
+    if (!f) {
+        if (e->verbose) fprintf(stderr, "hyprmon-edge: cannot open %s: %s\n", tmppath, strerror(errno));
+        return;
+    }
+    fprintf(f, "{\"action\":\"pan\",\"dir\":\"%c\",\"steps\":%d,\"x\":%d,\"step\":%d,\"ts\":%ld}",
+            dir, steps, x, e->pan_step_px, now_ms());
+    fclose(f);
+    if (rename(tmppath, e->cmdpath) != 0 && e->verbose)
+        fprintf(stderr, "hyprmon-edge: rename failed: %s\n", strerror(errno));
+    if (e->verbose)
+        fprintf(stderr, "hyprmon-edge: pan dir=%c steps=%d x=%d\n", dir, steps, x);
 }
 
 static void destroy_strips(Edge *e)
@@ -398,6 +472,114 @@ static void friction_step(Edge *e)
     }
 }
 
+/* Pan gesture (v0.722): LMB+RMB held ~100 ms => grab the pointer and pan the
+ * scrolling strip. Conveyor metaphor: mouse right = later windows scroll into
+ * view. The grab (event_mask 0 — events are dropped, not reported) keeps
+ * window drags, text selection and menus from fighting the gesture; motion is
+ * read by polling, same as friction. If the grab fails (another client owns
+ * the pointer — typically a popup menu opened by the right press) the gesture
+ * retries every ~60 ms while the buttons stay held; after three misses a
+ * synthetic Escape dismisses the menu so it releases its grab, and retries
+ * continue until ~760 ms of misses expire, after which the gesture stays
+ * disarmed until both buttons are released, so nothing breaks. Commands are
+ * paced at PAN_SEND_MS >= the engine's command poll (100 ms); travel beyond
+ * one step while waiting is bundled into `steps`, so fast drags lose no
+ * distance. */
+#define PAN_HOLD_POLLS 20   /* ~100 ms at the 5 ms loop pace */
+#define PAN_SEND_MS    120  /* >= engine command poll interval */
+#define PAN_RETRY_POLLS  12 /* ~60 ms between grab retries while held */
+#define PAN_ESCAPE_FAILS 3  /* failed grabs before the Escape dismiss */
+#define PAN_GIVEUP_TRIES 12 /* grab attempts before pan_blocked (~760 ms) */
+
+static void pan_gesture(Edge *e)
+{
+    if (e->pan_step_px <= 0) return;
+
+    Window rr, cw;
+    int rx, ry, wx, wy;
+    unsigned int mask;
+    if (!XQueryPointer(e->dpy, e->root, &rr, &cw, &rx, &ry, &wx, &wy, &mask)) return;
+
+    const int both = (mask & (Button1Mask | Button3Mask)) == (Button1Mask | Button3Mask);
+
+    if (e->pan_active) {
+        if (!both) {
+            XUngrabPointer(e->dpy, CurrentTime);
+            XFlush(e->dpy);
+            e->pan_active = 0;
+            if (e->verbose) fprintf(stderr, "hyprmon-edge: pan end (x=%d)\n", rx);
+            return;
+        }
+        const int dx = rx - e->pan_anchor_x;
+        const int T = e->pan_step_px;
+        long now = now_ms();
+        if (now - e->pan_last_send_ms < PAN_SEND_MS) return;
+        if (dx >= T) {
+            int steps = dx / T;
+            write_pan_command(e, 'R', steps, rx);
+            e->pan_anchor_x += steps * T;
+            e->pan_last_send_ms = now;
+        } else if (dx <= -T) {
+            int steps = (-dx) / T;
+            write_pan_command(e, 'L', steps, rx);
+            e->pan_anchor_x -= steps * T;
+            e->pan_last_send_ms = now;
+        }
+        return;
+    }
+
+    if (e->pan_blocked) {
+        if (!both) e->pan_blocked = 0;
+        return;
+    }
+
+    if (both) {
+        if (!e->pan_tried) {
+            if (++e->pan_armed < PAN_HOLD_POLLS) return;
+            e->pan_tried = 1;
+        } else if (--e->pan_retry > 0) {
+            return;
+        }
+        int gr = XGrabPointer(e->dpy, e->root, False, 0,
+                              GrabModeAsync, GrabModeAsync, None, None, CurrentTime);
+        if (gr == GrabSuccess) {
+            e->pan_active = 1;
+            e->pan_anchor_x = rx;
+            e->pan_last_send_ms = now_ms();
+            if (e->verbose)
+                fprintf(stderr, "hyprmon-edge: pan grab (x=%d, fails=%d)\n", rx, e->pan_fails);
+            return;
+        }
+        /* Foreign grab: retry while held; Escape-dismiss a popup menu after a
+         * few misses; give up (stay disarmed until release) after ~760 ms. */
+        if (e->pan_fails == 0) e->pan_giveup = PAN_GIVEUP_TRIES;
+        e->pan_fails++;
+        if (!e->pan_escape_sent && e->pan_fails >= PAN_ESCAPE_FAILS) {
+            e->pan_escape_sent = 1;
+            send_escape(e->dpy);
+            if (e->verbose)
+                fprintf(stderr, "hyprmon-edge: pan grab %d after %d tries, escape sent\n",
+                        gr, e->pan_fails);
+        } else if (e->verbose && e->pan_fails <= 2) {
+            fprintf(stderr, "hyprmon-edge: pan grab failed (%d), retry\n", gr);
+        }
+        if (--e->pan_giveup <= 0) {
+            e->pan_blocked = 1;
+            if (e->verbose)
+                fprintf(stderr, "hyprmon-edge: pan grab still %d, giving up\n", gr);
+        } else {
+            e->pan_retry = PAN_RETRY_POLLS;
+        }
+    } else {
+        e->pan_armed = 0;
+        e->pan_tried = 0;
+        e->pan_retry = 0;
+        e->pan_fails = 0;
+        e->pan_escape_sent = 0;
+        e->pan_giveup = 0;
+    }
+}
+
 /* Poll the RR config timestamp; rebuild strips if the monitor set changed. */
 static void check_monitors(Edge *e)
 {
@@ -438,6 +620,7 @@ int main(int argc, char **argv)
     const char *cmdpath = NULL;
     const char *edgepath = NULL;
     int fric_px = 12;
+    int pan_step_px = 96;
     int verbose = 0;
 
     for (int i = 1; i < argc; i++) {
@@ -446,14 +629,17 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--cmd") && i + 1 < argc) cmdpath = argv[++i];
         else if (!strcmp(argv[i], "--state") && i + 1 < argc) edgepath = argv[++i];
         else if (!strcmp(argv[i], "--fric-px") && i + 1 < argc) fric_px = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--pan-step-px") && i + 1 < argc) pan_step_px = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--verbose")) verbose = 1;
         else {
-            fprintf(stderr, "usage: hyprmon-edge [--width N] [--top N] [--cmd PATH] [--state PATH] [--fric-px N] [--verbose]\n");
+            fprintf(stderr, "usage: hyprmon-edge [--width N] [--top N] [--cmd PATH] [--state PATH] [--fric-px N] [--pan-step-px N] [--verbose]\n");
             return 2;
         }
     }
     if (fric_px < 0) fric_px = 0;
     if (fric_px > 64) fric_px = 64;
+    if (pan_step_px < 0) pan_step_px = 0;
+    if (pan_step_px > 512) pan_step_px = 512;
     if (width < 2) width = 2;
     if (width > 128) width = 128;
 
@@ -519,6 +705,7 @@ int main(int argc, char **argv)
 
     Edge e;
     memset(&e, 0, sizeof(e));
+    load_xtest();
     e.dpy = dpy;
     e.root = RootWindow(dpy, DefaultScreen(dpy));
     e.width = width;
@@ -529,6 +716,7 @@ int main(int argc, char **argv)
     e.verbose = verbose;
     e.enabled = -1;
     e.fric_px = fric_px;
+    e.pan_step_px = pan_step_px;
 
     if (build_strips(&e) <= 0) {
         XCloseDisplay(dpy);
@@ -549,17 +737,27 @@ int main(int argc, char **argv)
             if (ev.type == ButtonPress) {
                 int idx = strip_index(&e, ev.xbutton.window);
                 if (idx >= 0 && ev.xbutton.button == Button1) {
-                    write_command(&e, e.strips[idx].monX, e.strips[idx].dir);
-                    /* The focus change this triggers will restack windows;
-                     * pull the strips back on top immediately. */
-                    raise_strips(&e);
+                    /* A press that completes LMB+RMB starts the pan gesture,
+                     * not an edge click. */
+                    const unsigned int st = ev.xbutton.state;
+                    if ((st & (Button1Mask | Button3Mask)) == (Button1Mask | Button3Mask)) {
+                        /* swallow */
+                    } else {
+                        write_command(&e, e.strips[idx].monX, e.strips[idx].dir);
+                        /* The focus change this triggers will restack windows;
+                         * pull the strips back on top immediately. */
+                        raise_strips(&e);
+                    }
                 }
                 /* Any button is swallowed here; only left button acts. */
             }
         }
 
-        /* Pointer friction at monitor boundaries (~200 Hz). */
-        friction_step(&e);
+        /* Pan gesture (LMB+RMB hold) and pointer friction (~200 Hz). The
+         * gesture's pointer grab owns all motion; friction must not warp the
+         * pointer underneath it. */
+        pan_gesture(&e);
+        if (!e.pan_active) friction_step(&e);
 
         /* Wait up to 5 ms for X activity (signals interrupt select). */
         fd_set fds;

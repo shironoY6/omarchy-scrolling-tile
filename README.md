@@ -49,7 +49,8 @@ the hotkey owner.
 
 Actions accepted in command.json: focus-neighbor, focus-edge (dir W/E +
 monitorX, for screen-edge click strips), swap-neighbor, resize-step,
-toggle-scrolling, reveal-edge, open-terminal, toggle-tiling, toggle-gaps,
+pan (dir L/R, bundled steps, step px, pointer x), toggle-scrolling,
+reveal-edge, open-terminal, toggle-tiling, toggle-gaps,
 retile (arg=force), reset-layout, toggle-float, defloat-all, show-status,
 notify, dump-geometry, dump-stats, perf-reset, perf-ab.
 
@@ -64,6 +65,16 @@ disables). `./install.sh` builds it into `~/.local/bin` and registers its
 autostart entry pointing at this engine's hooks dir; `--no-edge` skips
 it, and missing gcc/X11 headers only downgrade the install — the engine
 itself never needs the helper.
+
+The same helper carries the pan gesture: hold LMB+RMB over a window and
+drag to pan that monitor's scrolling strip (conveyor metaphor — mouse
+right scrolls the later windows into view). The helper grabs the pointer
+for the drag so window drags and text selection stay out of the gesture;
+when another client already owns the pointer (typically the context menu
+the right press opens) it retries every ~60 ms and dismisses the menu with
+a synthetic Escape, then grabs. One step of travel is `--pan-step-px`
+(default 96, 0 disables the gesture). The pan stays where you left it after
+release; the next focus-driven retile re-anchors as usual.
 
 Pure model modules are reused verbatim from hyprmon (scrolling-layout.js,
 window-utils.js, tiling-state-io.js, window-grabs.js, forced-float-rules.js);

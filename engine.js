@@ -221,6 +221,7 @@ class Engine {
             focusEdgeMonitor: (monitorX, dir, monitorHint) => this.#focusEdgeMonitor(monitorX, dir, monitorHint),
             swapNeighbor: (ws, mon, dir) => this.#swapNeighbor(ws, this.#hookMonitor(mon), dir),
             resizeStep: (ws, mon, sign) => this.#resizeStep(ws, this.#hookMonitor(mon), sign),
+            panStrip: (ws, mon, dir, steps, stepPx, x) => this.#panStrip(ws, mon, dir, steps, stepPx, x),
             openTerminal: () => this.#openTerminal(),
             toggleFloatFocused: () => this.#toggleFloatFocused(),
             defloatAllWindows: () => this.#defloatAllWindows(),
@@ -1673,6 +1674,45 @@ class Engine {
         if (next === st.widths[key]) return false;
         st.widths[key] = next;
         this.#save('scroll-width-override');
+        this.#retileWorkspaceNow(ws, { forceRecompute: true, holdAnchor: true });
+        return true;
+    }
+
+    // v0.722: LMB+RMB drag = pan the scrolling strip (conveyor: mouse right
+    // brings later windows into view). The helper grabs the pointer and sends
+    // one command per step of travel; here the pan anchor moves by that many
+    // steps and a holdAnchor retile re-lays the strip — widths, order and
+    // focus untouched, only the offset moves (the same "keep the pan" contract
+    // as reveal). The layout clamps the offset to [0, maxOffset], so steps at
+    // the strip ends are harmless. Monitor: the one under the pointer when the
+    // command carries x, else the focused window's monitor. The pan STAYS
+    // panned — the next focus-driven retile re-anchors normally.
+    #panStrip(ws, mon, dir, steps, stepPx, pointerX) {
+        if (mon === null && Number.isFinite(pointerX)) {
+            const nMon = global.display.get_n_monitors();
+            for (let m = 0; m < nMon; m++) {
+                const b = this.#monitorBounds(m);
+                if (!b) continue;
+                const right = b.right || (b.x + b.width);
+                if (pointerX >= b.x && pointerX < right) { mon = m; break; }
+            }
+        }
+        if (mon === null || mon === undefined || !Number.isFinite(Number(mon))) mon = this.#hookMonitor(null);
+        else mon = Math.floor(Number(mon));
+        if (!this.#isScrolling(ws, mon)) return false;
+
+        const step = Math.max(8, Math.floor(Number(stepPx) || this.#sdNum('panStepPx', 96)));
+        const n = Math.max(1, Math.floor(Number(steps) || 1));
+        const wsKey = String(ws);
+        const monKey = String(mon);
+        this.#scrollOffsets[wsKey] = this.#scrollOffsets[wsKey] || Object.create(null);
+        const cur = Number(this.#scrollOffsets[wsKey][monKey]);
+        const base = Number.isFinite(cur) ? cur : 0;
+        const delta = ((dir === 'left') ? -step : step) * n;
+        this.#scrollOffsets[wsKey][monKey] = base + delta;
+        if (this.#sdBool('debugRetileLog', false)) {
+            global.log(`tile-DBG pan mon=${mon} ws=${ws} dir=${dir} steps=${n} step=${step} ${base} -> ${base + delta}`);
+        }
         this.#retileWorkspaceNow(ws, { forceRecompute: true, holdAnchor: true });
         return true;
     }

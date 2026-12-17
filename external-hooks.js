@@ -250,6 +250,17 @@ class ExternalHooks {
                 if (this.#ctx.resizeStep) this.#ctx.resizeStep(wsIndex, monitor, sign > 0 ? 1 : -1);
                 return;
             }
+            if (action === 'pan') {
+                // v0.722: LMB+RMB drag pan (hyprmon-edge gesture). dir 'R'/'L'
+                // (conveyor), steps bundled travel, step px each, x = pointer
+                // x for monitor resolution.
+                const steps = Number.isFinite(Number(cmd.steps)) ? Math.floor(Number(cmd.steps)) : 1;
+                const stepPx = Number.isFinite(Number(cmd.step)) ? Number(cmd.step) : 0;
+                const px = (cmd.x !== null && cmd.x !== undefined && Number.isFinite(Number(cmd.x)))
+                    ? Number(cmd.x) : null;
+                if (this.#ctx.panStrip) this.#ctx.panStrip(wsIndex, monitor, dir === 'l' || dir === 'left' ? 'left' : 'right', Math.max(1, steps), stepPx, px);
+                return;
+            }
             if (action === 'open-terminal') {
                 if (this.#ctx.openTerminal) this.#ctx.openTerminal();
                 return;
