@@ -36,6 +36,15 @@
     "max": 120,
     "step": 2
   },
+  "ghostSliverPx": {
+    "type": "spinbutton",
+    "description": "Parked-window ghost sliver (px)",
+    "tooltip": "Width of the ghost sliver a parked or seam-touching minimized window keeps at the monitor edge (a thin clickable marker, never a full-size clone). The sliver shows the window's edge nearest the viewport. 0 or a bad value falls back to 72.",
+    "default": 72,
+    "min": 8,
+    "max": 240,
+    "step": 4
+  },
   "outerGap": {
     "type": "spinbutton",
     "description": "Outer gap (px) — distance from screen edge",
@@ -88,7 +97,7 @@
     "type": "checkbox",
     "default": true,
     "description": "Minimize strip windows that hang off the work area (hyprland-like)",
-    "tooltip": "A non-focused scrolling-strip window whose tile is not fully inside the work area (protruding onto the next monitor, or off-view) is minimized, and a static ghost (clipped screenshot with decorations) marks its spot as a click target to bring it back. Fully off-view windows get no ghost. Turn off to keep the old lower/park behavior."
+    "tooltip": "A non-focused scrolling-strip window whose tile is not fully inside the work area (protruding onto the next monitor, or off-view) is minimized, and a static ghost (clipped screenshot with decorations) marks its spot as a click target to bring it back. Parked and seam-touching slots ghost as a thin edge sliver (ghostSliverPx); only a slot fully outside the monitor gets no ghost. Turn off to keep the old lower/park behavior."
   },
   "debugRetileLog": {
     "type": "checkbox",

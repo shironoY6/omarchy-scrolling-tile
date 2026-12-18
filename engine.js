@@ -57,7 +57,7 @@ const Mainloop = imports.mainloop;
 const GLib = imports.gi.GLib;
 const Settings = imports.ui.settings;
 
-const { computeScrollLayout, realizedStripOverlaps, computeRevealEdgeShrink, compareWindowsByPosition, clampPinRect, clampRectExact, computeRepositionLayout, rectFullyInWorkArea, keyAtPoint, monitorAtPoint } = require('./scrolling-layout');
+const { computeScrollLayout, realizedStripOverlaps, computeRevealEdgeShrink, compareWindowsByPosition, clampPinRect, clampRectExact, computeRepositionLayout, rectFullyInWorkArea, keyAtPoint, monitorAtPoint, rectTouchesOtherMonitor, computeGhostSliver } = require('./scrolling-layout');
 const wu = require('./window-utils');
 const { TilingStateIO } = require('./tiling-state-io');
 const { connectWindowGrabs } = require('./window-grabs');
@@ -116,6 +116,12 @@ class Engine {
     // windows drop out of the strip entirely and get no ghost.
     #ghosts = null;
     #engineMinimizedKeys = new Set();
+    // v0.743: keys whose current frame is a known LIE (reset-layout restored
+    // them from a park spot; Muffin reasserts the minimized frame). The
+    // planner-facing realized table and the park-width stamp skip these until
+    // the settle retile has re-placed them. Set by #resetLayout, cleared after
+    // the delayed retile consumes it.
+    #untrustedFrameKeys = null;
 
     // v0.728: HOVER vs ACTIVATION. Under focus-follows-mouse, hovering a
     // window moves the NATIVE focus (the user can type into it) but must not
@@ -241,7 +247,14 @@ class Engine {
             // window (or a hotkey) activates properly. A focus landing on the
             // window an engine command is activating is an activation too,
             // however late the notify arrives.
-            if (!isTarget && !this.#activationIsIntentional()) {
+            // v0.743: focus landing on an engine-MINIMIZED window is ALWAYS a
+            // deliberate restore — a minimized window has no surface, hover
+            // can never reach it — even with no press/key event in scope
+            // (external activation tools, wmctrl-style scripts). Without this
+            // the restore rides the hover gate and the strip never reflows
+            // around the returned window (it stacks onto whatever sits at the
+            // old park slot).
+            if (!isTarget && !this.#activationIsIntentional() && !this.#engineMinimizedKeys.has(k)) {
                 if (this.#sdBool('debugRetileLog', false)) {
                     global.log(`tile-DBG hover-focus key=${k} ws=${ws} mon=${mon} (no retile)`);
                 }
@@ -1108,6 +1121,10 @@ class Engine {
         if (!snap) return false;
         const xs = [];
         for (const k of snap.stripKeys) {
+            // v0.743: engine-minimized frames are park lies (a parked window
+            // copies its edge window's rect) — identical x values there are
+            // not visible corruption, both windows are hidden.
+            if (this.#engineMinimizedKeys.has(k)) continue;
             const r = snap.realizedByKey[k];
             if (!r) continue;
             if (xs.some(x => Math.abs(x - r.x) < 2)) return true;
@@ -1158,6 +1175,9 @@ class Engine {
 
             const stripKeys = snap.stripKeys;
             const realizedByKey = snap.realizedByKey;
+
+            // v0.743: PLANNER-FACING realized table (see #plannerRealizedFor).
+            const plannerRealized = this.#plannerRealizedFor(snap);
 
             // Grab-safe retile. A grabbed window cannot be moved by the engine,
             // so the focus rule cannot be honoured for it. A live MOVE grab
@@ -1256,24 +1276,12 @@ class Engine {
                 // v0.724: neighbours KEEP their widths around the pin — a
                 // learned override wins (planner side), else the realized frame
                 // width (the planner un-pads the inner-gap padding back into a
-                // cell width, v0.725). Engine-minimized windows: exclude ONLY
-                // the parked ones — #minimizeEngineWindow snaps a parked window
-                // wholesale onto its neighbour's rect, so its frame is a fake
-                // position/size and it falls back to an even split of the
-                // leftover. A CROSSING slot's frame IS the real applied rect
-                // (the snap happens before the minimize), so it keeps its real
-                // width and is re-planned — overflow then re-crosses into a
-                // sliver ghost instead of being resized to an even share.
-                const parkedSet = new Set(
-                    (prevLayout && Array.isArray(prevLayout.offscreenKeys))
-                        ? prevLayout.offscreenKeys.map(String)
-                        : []);
-                const realizedByKey = Object.create(null);
-                for (const k of stripKeys) {
-                    if (this.#engineMinimizedKeys.has(k) && parkedSet.has(k)) continue;
-                    const r = snap.realizedByKey[k];
-                    if (r && Number.isFinite(r.width) && r.width > 0) realizedByKey[k] = r;
-                }
+                // cell width, v0.725). v0.743: engine-minimized windows are
+                // excluded entirely (plannerRealized) — a parked window's frame
+                // is a copied edge rect (a lie), and even a crossing-minimized
+                // window's frame is the plan's rect, which the override table
+                // already covers. Lies must never seed a width.
+                const realizedByKey = plannerRealized;
                 const reposition = computeRepositionLayout({
                     winKeys: stripKeys,
                     workArea: snap.workArea,
@@ -1379,6 +1387,17 @@ class Engine {
             // gate would freeze the arrangement and neighbours would stop
             // following the grabbed window.
             const gateAllowed = !(opts && opts.forceRecompute) && !pushKey;
+            // v0.743: an engine-minimized FOCUS is never gate-eligible. Its
+            // realized frame is the park slot — a lie that reads "fully
+            // visible" and blesses the arrangement, stacking the restored
+            // window onto whatever sits at the old slot (observed 2026-12-18:
+            // taskbar-restoring the parked Brave blessed on its stale frame
+            // and stacked it onto OC). A ghosted activation is a cropped
+            // activation: fall through to the focus rule below (focusGhosted),
+            // which snaps it and reflows the strip around it. The restore
+            // pass in #applyRects clears the flag once its new slot is fully
+            // on screen.
+            const focusGhosted = focusKey !== null && this.#engineMinimizedKeys.has(focusKey);
             // NOTE: engine-minimized slots do NOT disqualify the gate. A bless
             // freezes the arrangement, and freezing is exactly right for a
             // minimized slot whose strip rect has not changed: it stays minimized
@@ -1388,7 +1407,7 @@ class Engine {
             // pass in #applyRects runs. A blanket guard here instead forced a
             // full re-tile on every hover while a ghost was up — which re-scaled
             // unfixed windows and made the strip move under the pointer.
-            const gateEligible = focusFullyVisible && membershipStable && realizedInOrder
+            const gateEligible = !focusGhosted && focusFullyVisible && membershipStable && realizedInOrder
                 && stripKeys.every(k => realizedByKey[k]);
             if (gateEligible && !gateAllowed) this.#perfStats.gateForced++;
             else if (gateEligible && realizedStripOverlaps(stripKeys, realizedByKey, { tol: 8, viewLeft, viewRight, parkedKeys: (prevLayout && prevLayout.offscreenKeys) || [] })) {
@@ -1425,7 +1444,8 @@ class Engine {
             // terminal exactly flush to the left edge, pushing Nemo out with no
             // sliver). A ghosted activation IS a cropped activation: snap it.
             let snapSide = null;
-            const focusGhosted = focusKey !== null && this.#engineMinimizedKeys.has(focusKey);
+            // focusGhosted is computed above the zero-motion gate (v0.743):
+            // a ghosted focus disqualifies the gate, so it always lands here.
             if (!opts.holdAnchor && !pushKey && (focusFullyVisible === false || focusGhosted)
                 && membershipStable && frFocus
                 && Number.isFinite(frFocus.x) && Number.isFinite(frFocus.width)) {
@@ -1453,7 +1473,7 @@ class Engine {
                 snapSide,
                 pushKey: pushKey || null,
                 holdAnchor: !!opts.holdAnchor,
-                realizedByKey: membershipShrank ? Object.create(null) : realizedByKey,
+                realizedByKey: membershipShrank ? Object.create(null) : plannerRealized,
                 parkLeft: sides.parkLeft,
                 parkRight: sides.parkRight,
                 screen: this.#screenBounds(),
@@ -1614,8 +1634,19 @@ class Engine {
                 // minimized it, repeatedly. Arm a short recheck: if the window
                 // comes back, it wins (reconcile + retile + activation target).
                 if (this.#activationIsIntentional()) this.#armEngineMinRecheck(k);
-                if (!isOffscreen || rectOverlapsClip) this.#refreshGhostForRect(k, w, rect, clip);
-                else this.#ghosts.destroy(k);
+                // v0.743: parked / seam-touching slots get the thin edge
+                // sliver, never the full clipped clone (a parked slot's rect
+                // is a copied edge rect — full monitor width — and a straddle
+                // rect's clipped clone was the near-fullscreen mon1-edge
+                // ghost). Only a slot fully on this monitor keeps the
+                // whole-rect ghost.
+                if (!isOffscreen || rectOverlapsClip) {
+                    const side = isOffscreen
+                        ? ((strip.parkSideByKey && strip.parkSideByKey[k]) || this.#touchSide(rect, clip))
+                        : this.#touchSide(rect, clip);
+                    if (side) this.#ghostSliverFor(k, w, rect, clip, side);
+                    else this.#refreshGhostForRect(k, w, rect, clip);
+                } else this.#ghosts.destroy(k);
                 continue;
             }
 
@@ -1644,6 +1675,7 @@ class Engine {
                     // override (resize) wins over this one; a window already
                     // minimized by the engine has a fake frame and is skipped.
                     if (!engineMin && !this.#engineMinimizedKeys.has(k)
+                        && !(this.#untrustedFrameKeys && this.#untrustedFrameKeys.has(k))
                         && snap.monSt && snap.monSt.widths && snap.monSt.widths[k] === undefined) {
                         try {
                             const fr0 = w.get_frame_rect();
@@ -1660,7 +1692,13 @@ class Engine {
                             `focus=${focusKey} engineMin=${engineMin}`);
                     }
                     this.#minimizeEngineWindow(k, w, rect, wa,
-                        (!isOffscreen || rectOverlapsClip), clip);
+                        (!isOffscreen || rectOverlapsClip), clip,
+                        // v0.743: parked side (planner-reported) or the edge
+                        // the slot reaches past — either way the ghost is a
+                        // thin sliver, not the full copied/straddling rect.
+                        isOffscreen
+                            ? ((strip.parkSideByKey && strip.parkSideByKey[k]) || this.#touchSide(rect, clip))
+                            : this.#touchSide(rect, clip));
                     continue; // no geometry apply — it is hidden
                 }
                 if (!engineMin) {
@@ -1669,20 +1707,17 @@ class Engine {
                 }
             }
 
-            // Cross-monitor landing guard. Snapping a window to a cell whose
-            // area majority lands on ANOTHER monitor feeds #monitorOfWindow's
-            // frame-rect rule a foreign-majority frame, and the strict-majority
-            // reassignment then teleports the window into the neighbour strip
-            // (Nemo sliver ghost-click, 2026-12-17: straddling kept-width cell
-            // snapped a focused window to 71%-on-mon0, flipping its monitor).
-            // Same invariant as #minimizeEngineWindow's minimize-in-place
-            // guard: the engine never programmatically moves a window onto a
-            // rect whose majority lands elsewhere. The window keeps its current
-            // frame; its strip membership never flips.
-            if (this.#slotMajorityOnAnotherMonitor(rect, wa)) {
+            // Seam guard (v0.743, any-touch). A live snap onto a rect that
+            // REACHES into another monitor is refused: Muffin clamps at the
+            // SCREEN edge, not the monitor edge, so mid-screen a straddle
+            // lands on the neighbour (and #monitorOfWindow's frame-rect rule
+            // can reassign the window into the neighbour strip — Nemo sliver
+            // ghost-click, 2026-12-17). The window keeps its current frame.
+            // (Minimized slots get the same treatment in #minimizeEngineWindow.)
+            if (this.#slotTouchesAnotherMonitor(rect, wa)) {
                 if (this.#sdBool('debugRetileLog', false)) {
                     global.log(`tile-DBG snap-skip key=${k} rect=${Math.round(rect.x)},${Math.round(rect.y)} ` +
-                        `${rect.width}x${rect.height} (cell majority on another monitor)`);
+                        `${rect.width}x${rect.height} (slot reaches another monitor)`);
                 }
                 continue;
             }
@@ -1740,7 +1775,24 @@ class Engine {
         this.#ghosts.ensure(key, w, slice, rect);
     }
 
-    #minimizeEngineWindow(key, w, rect, wa, withGhost, clip) {
+    // v0.743: GHOST SLIVER — the ghost for a parked or seam-touching minimized
+    // slot. The old behavior ghosted the slot's FULL rect (a parked slot's rect
+    // is a copied edge rect — full monitor width), painting a near-fullscreen
+    // clone on overlay_group above every window (observed 2026-12-18: "a
+    // near-fullscreen ghost centered on mon1"). The sliver is `ghostSliverPx`
+    // wide, flush on the monitor edge the slot is cut at, and shows the window's
+    // edge nearest the viewport (a left-parked window shows its RIGHT edge, a
+    // right-parked one its LEFT) — enough to recognise and click ("transit
+    // into"), never enough to mask a neighbour. The edge window itself IS the
+    // full marker; the sliver only marks the hidden one.
+    #ghostSliverFor(key, w, rect, clip, side) {
+        if (!this.#ghosts) return;
+        const sliver = computeGhostSliver(clip, rect, side, this.#sdNum('ghostSliverPx', 72));
+        if (!sliver) { this.#refreshGhostForRect(key, w, rect, clip); return; }
+        this.#ghosts.ensure(key, w, sliver.slice, sliver.target);
+    }
+
+    #minimizeEngineWindow(key, w, rect, wa, withGhost, clip, sliverSide) {
         // The minimize animation outlives SUPPRESS_MS; keep our own geometry
         // side-effects out of the re-tile trigger for the whole animation.
         this.#suppressGeomUntilByKey[key] = Date.now() + SUPPRESS_MS * 3;
@@ -1751,27 +1803,32 @@ class Engine {
         // slice the title-bar buttons (close). Snapping first makes the frame
         // match the target rect so the ghost renders the decorations whole.
         //
-        // UNLESS the slot's majority lands on ANOTHER monitor: a slot panned
-        // far off this work area (focus on the far end of a wide strip) can
-        // have most of its area on the neighbouring monitor. The planner's
-        // "the WM clamps what it can" assumption does NOT hold mid-screen —
-        // Muffin happily moves a programmatic rect across monitors — so
-        // snapping there would (a) invade the neighbour monitor and (b) make
-        // the frame-rect majority rule (#monitorOfWindow) reassign the window
-        // to the neighbour's strip, where it parks off-view and minimizes
-        // WITHOUT a ghost: the "lost window" bug (Brave -> mon0, 2026-12-15).
-        // Minimize in place instead; the ghost still marks the visible slice.
-        if (this.#slotMajorityOnAnotherMonitor(rect, wa)) {
+        // UNLESS the slot REACHES into another monitor (v0.743, any-touch —
+        // the old strict-majority rule let own-majority straddles through):
+        // the planner's "the WM clamps what it can" assumption does NOT hold
+        // mid-screen — Muffin clamps at the SCREEN edge, so a straddling
+        // programmatic rect lands on the neighbour (observed 2026-12-18: a
+        // slot 914px onto mon0 snapped across the seam, and the ghost painted
+        // a ~997px clone at mon1's left edge). Snapping there would also feed
+        // the frame-rect majority rule (#monitorOfWindow) a foreign-majority
+        // frame and reassign the window to the neighbour's strip ("lost
+        // window", Brave -> mon0, 2026-12-15). Minimize IN PLACE: the window
+        // keeps its own honest frame; the ghost marks the slot with a thin
+        // edge sliver (v0.743) instead of a full-size clone.
+        if (this.#slotTouchesAnotherMonitor(rect, wa)) {
             if (this.#sdBool('debugRetileLog', false)) {
-                global.log(`tile-DBG minimize-in-place key=${key} (slot majority on another monitor — park skipped)`);
+                global.log(`tile-DBG minimize-in-place key=${key} (slot reaches another monitor — park snap skipped)`);
             }
         } else {
             try { wu.snapToRect(w, rect); } catch (e) {}
         }
         // Capture the ghost BEFORE minimizing: the clone of the compositor
         // actor (decorations included) is taken while the window is mapped.
-        if (withGhost) this.#refreshGhostForRect(key, w, rect, clip || wa);
-        else this.#ghosts.destroy(key);
+        // v0.743: parked / seam-touching slots get the thin edge sliver.
+        if (withGhost) {
+            if (sliverSide) this.#ghostSliverFor(key, w, rect, clip || wa, sliverSide);
+            else this.#refreshGhostForRect(key, w, rect, clip || wa);
+        } else this.#ghosts.destroy(key);
         this.#engineMinimizedKeys.add(key);
         try {
             // Meta.Window.minimize() takes no timestamp arg (Cinnamon 6.6).
@@ -1783,45 +1840,42 @@ class Engine {
         }
     }
 
-    // True when `rect`'s area majority would land on a monitor other than the
-    // one holding `wa` (the strip's work area). Strict-majority threshold,
-    // mirroring #monitorOfWindow's frame-rect landing rule: below it the park
-    // move cannot reassign the window to another strip; above it the move is
-    // a cross-monitor relocation and must be refused (see
-    // #minimizeEngineWindow). A slot whose excess is off-SCREEN (no monitor
-    // there, e.g. the overflow side of the rightmost monitor) still parks —
-    // the pre-existing behavior.
-    #slotMajorityOnAnotherMonitor(rect, wa) {
+    // v0.743: ANY-TOUCH seam guard (replaces the v0.731 strict-majority rule).
+    // True when `rect` overlaps ANY other monitor (2px seam tolerance, y must
+    // overlap). The engine never programmatically places a window on a rect
+    // that REACHES into a neighbouring monitor: Muffin clamps at the SCREEN
+    // edge, not the monitor edge, so mid-screen a "clamped" straddle lands on
+    // the neighbour (observed 2026-12-18: a snap plan put a slot 914px onto
+    // mon0, the engine snapToRect'd it across the seam and the ghost painted
+    // a ~997px clone at mon1's left edge — the "near-fullscreen ghost"). The
+    // strict-majority rule let every own-majority straddle through; ANY touch
+    // is refused: the window is minimized IN PLACE (keeps its own frame) or
+    // its live snap is skipped. A slot whose excess is off-SCREEN (no monitor
+    // there, e.g. the overflow side of the leftmost/rightmost monitor) still
+    // parks normally — that clamp IS safe.
+    #slotTouchesAnotherMonitor(rect, wa) {
         if (!rect || !wa) return false;
         try {
             const n = global.display.get_n_monitors();
-            let ownIdx = -1;
+            if (!Number.isFinite(n) || n <= 1) return false;
+            const monitors = [];
             for (let i = 0; i < n; i++) {
                 const g = global.display.get_monitor_geometry(i);
-                if (g && g.x <= wa.x && wa.x + wa.width <= g.x + g.width &&
-                    g.y <= wa.y && wa.y + wa.height <= g.y + g.height) { ownIdx = i; break; }
+                if (g) monitors.push(g);
             }
-            const own = ownIdx >= 0 ? global.display.get_monitor_geometry(ownIdx) : null;
-            const ownBox = own || wa;
-            const area = Math.max(1, rect.width * rect.height);
-            const ov = (g) => {
-                const ox = Math.max(0, Math.min(rect.x + rect.width, g.x + g.width) - Math.max(rect.x, g.x));
-                const oy = Math.max(0, Math.min(rect.y + rect.height, g.y + g.height) - Math.max(rect.y, g.y));
-                return ox * oy;
-            };
-            const ownArea = ov(ownBox);
-            let otherBest = 0;
-            for (let i = 0; i < n; i++) {
-                if (i === ownIdx) continue;
-                const g = global.display.get_monitor_geometry(i);
-                if (!g) continue;
-                const a = ov(g);
-                if (a > otherBest) otherBest = a;
-            }
-            return otherBest > ownArea && otherBest * 2 > area;
+            return rectTouchesOtherMonitor(rect, wa, monitors);
         } catch (e) {
             return false;
         }
+    }
+
+    // v0.743: which edge of `mon` does `rect` reach past (for the ghost
+    // sliver side)? 'left' / 'right', or null when it reaches neither.
+    #touchSide(rect, mon) {
+        if (!rect || !mon) return null;
+        if (rect.x < mon.x - 2) return 'left';
+        if (rect.x + rect.width > mon.x + mon.width + 2) return 'right';
+        return null;
     }
 
     // v0.727: LIVE HANG predicate for a crossing slot rect. True when the
@@ -1886,14 +1940,31 @@ class Engine {
             }
         }
         if (!idents.size) return;
+        // v0.743: the unminimized windows come back on the frame Muffin saved
+        // at minimize time — which #minimizeEngineWindow had snapped onto the
+        // park slot (a copied edge rect, a LIE). #engineMinimizedKeys is empty
+        // in a fresh session, so plannerRealized would otherwise read those
+        // lies as live widths (the "full-width stack after restarts"). Mark
+        // them untrusted until the startup retile (DEBOUNCE_MS away) has
+        // re-placed them from an even share.
+        const restored = [];
         for (const w of wu.listAllMetaWindows() || []) {
             if (!wu.isMinimized(w)) continue;
             const id = this.#windowIdent(w);
             if (!id || !idents.has(id)) continue;
             const k = String(this.#windowKey(w));
             this.#suppressGeomUntilByKey[k] = Date.now() + SUPPRESS_MS * 3;
+            restored.push(k);
             try { w.unminimize(); } catch (e) {}
         }
+        if (!restored.length) return;
+        if (!this.#untrustedFrameKeys) this.#untrustedFrameKeys = new Set();
+        for (const k of restored) this.#untrustedFrameKeys.add(k);
+        const untrusted = this.#untrustedFrameKeys;
+        Mainloop.timeout_add(900, () => {
+            if (this.#untrustedFrameKeys === untrusted) this.#untrustedFrameKeys = null;
+            return false;
+        });
     }
 
     // Ghost click: hand the key back — unminimize, focus, and force a retile so
@@ -2340,12 +2411,30 @@ class Engine {
     #onClickActivate(ev) {
         this.#pendingClickActivation = null;
         try {
+            // v0.743: every early-out below gets a debug line. The silent
+            // returns here (coords, monitor, ws gates) are exactly the kind
+            // that hid the v0.730 dead path for a whole release — a left
+            // click that produces NO log at all is now impossible.
+            const dbg0 = this.#sdBool('debugRetileLog', false);
             const btn = ev.get_button ? ev.get_button() : (ev.button !== undefined ? ev.button : 1);
-            if (btn !== 1) return; // left click only (never logged: right/middle clicks are everywhere)
+            if (btn !== 1) {
+                // v0.743: silent by default (right/middle clicks are everywhere),
+                // but under debug a non-left press must still leave a trace —
+                // otherwise "the click never arrived" and "the click was not
+                // left" are indistinguishable in the log.
+                if (dbg0) global.log(`tile-DBG click-ignore btn=${btn}`);
+                return;
+            }
             let x = null, y = null;
             if (ev.get_coords) { const c = ev.get_coords(); if (c) { x = c[0]; y = c[1]; } }
             if (x === null && ev.x !== undefined) { x = ev.x; y = ev.y; }
-            if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+            if (!Number.isFinite(x) || !Number.isFinite(y)) {
+                if (dbg0) {
+                    global.log(`tile-DBG click-skip btn=${btn} no-coords ` +
+                        `(get_coords=${typeof ev.get_coords} ev.x=${ev.x} ev.y=${ev.y})`);
+                }
+                return;
+            }
 
             // v0.731 FIX: Muffin has NO get_monitor_at_point (v0.730 guessed
             // it; the typeof guard resolved every press to null and the whole
@@ -2364,9 +2453,18 @@ class Engine {
                 const fw = this.#focusWindow();
                 mon = fw ? this.#monIndex(fw) : null;
             }
-            if (mon === null || mon < 0) return;
+            if (mon === null || mon < 0) {
+                if (dbg0) global.log(`tile-DBG click-skip at=${Math.round(x)},${Math.round(y)} no-monitor`);
+                return;
+            }
             const ws = this.#activeWsIndex();
-            if (ws === null || !this.#isTilingEnabled(ws) || !this.#isScrolling(ws, mon)) return;
+            if (ws === null || !this.#isTilingEnabled(ws) || !this.#isScrolling(ws, mon)) {
+                if (dbg0) {
+                    global.log(`tile-DBG click-skip at=${Math.round(x)},${Math.round(y)} mon=${mon} ` +
+                        `ws=${ws} tiled=${ws !== null ? this.#isTilingEnabled(ws) : '?'} scroll=${ws !== null ? this.#isScrolling(ws, mon) : '?'}`);
+                }
+                return;
+            }
 
             // From here on the press is on a scrolling monitor with tiling on:
             // every rejection gets a debug line. v0.730's silent early-outs
@@ -2446,7 +2544,13 @@ class Engine {
                     `rect=${rects[key].x},${rects[key].y} ${rects[key].width}x${rects[key].height}`);
             }
             this.#pendingClickActivation = { ws, mon, key, pressX: x, pressY: y, at: Date.now() };
-        } catch (e) {}
+        } catch (e) {
+            // v0.743: never swallow silently — the empty catch here is the
+            // same antipattern that hid the v0.730 dead path for a release.
+            if (this.#sdBool('debugRetileLog', false)) {
+                global.logError(`tile-DBG click-activate boom: ${e}`);
+            }
+        }
     }
 
     #finishClickActivation() {
@@ -2827,11 +2931,67 @@ class Engine {
                 mon.coords = Object.create(null); // v0.727: and the coords table
             }
         }
+        // v0.743: bring engine-minimized strip windows back. A reset is run
+        // when the arrangement is broken — typically hidden windows plus
+        // ghosts of copied edge rects. Their frames are park LIES (Muffin
+        // restores the frame #minimizeEngineWindow snapped onto), so mark
+        // them untrusted: the planner's width fallback and the park-width
+        // stamp both skip them until a delayed retile has re-placed them
+        // from an even share. Ghosts go with the minimize.
+        if (this.#engineMinimizedKeys.size) {
+            if (!this.#untrustedFrameKeys) this.#untrustedFrameKeys = new Set();
+            for (const w of wu.listAllMetaWindows() || []) {
+                let k = null;
+                try { k = String(this.#windowKey(w)); } catch (e) {}
+                if (!k || !this.#engineMinimizedKeys.has(k)) continue;
+                this.#engineMinimizedKeys.delete(k);
+                this.#untrustedFrameKeys.add(k);
+                if (wu.isMinimized(w)) {
+                    this.#suppressGeomUntilByKey[k] = Date.now() + SUPPRESS_MS * 3;
+                    try { w.unminimize(); } catch (e) {}
+                }
+            }
+            if (this.#ghosts) this.#ghosts.destroyAll();
+            const untrusted = this.#untrustedFrameKeys;
+            Mainloop.timeout_add(600, () => {
+                // The forced retile below has snapToRect'd every window onto
+                // its plan; by now the frames are honest again.
+                if (this.#untrustedFrameKeys === untrusted) this.#untrustedFrameKeys = null;
+                return false;
+            });
+        }
         delete this.#lastLayout[String(ws)];
         delete this.#scrollOffsets[String(ws)];
         this.#save('workspace-reset');
         this.#retileWorkspaceNow(ws, { forceRecompute: true });
         return true;
+    }
+
+    // v0.743: PLANNER-FACING realized table. Engine-minimized windows carry
+    // park-lie frames: #minimizeEngineWindow snaps a window onto its slot
+    // before hiding it, and a parked slot's rect is a COPIED edge rect — a
+    // fake position/size. Reading those back (the old behavior) fed the
+    // planners lies: every window looked full-width, nothing fit 2-up,
+    // everything parked onto one edge rect and the fake frames fed themselves
+    // back (the degenerate `rects {4@1938 5@1938 6@1938}` plans). Planners
+    // (scroll layout, reposition, reveal-edge) now see NO frame for
+    // engine-minimized keys — learned overrides still win for them, otherwise
+    // they fall back to an even share. Keys whose frame was restored from a
+    // park lie (#untrustedFrameKeys: reset-layout / startup restore) are
+    // filtered the same way until a settle retile re-places them. The gate,
+    // the focus snap side and the drop-target hit-tests keep the raw table.
+    #plannerRealizedFor(snap) {
+        const out = Object.create(null);
+        if (!snap || !Array.isArray(snap.stripKeys)) return out;
+        const raw = snap.realizedByKey;
+        if (!raw) return out;
+        for (const k of snap.stripKeys) {
+            if (this.#engineMinimizedKeys.has(k)) continue;
+            if (this.#untrustedFrameKeys && this.#untrustedFrameKeys.has(k)) continue;
+            const r = raw[k];
+            if (r && Number.isFinite(r.width) && r.width > 0) out[k] = r;
+        }
+        return out;
     }
 
     #revealEdge(ws, mon) {
@@ -2853,7 +3013,9 @@ class Engine {
             innerGap: snap.innerGap,
             minWidth: this.#getMinTileSizePx(),
             widthOverrides: snap.widthOverrides,
-            realizedByKey: snap.realizedByKey,
+            // v0.743: planner-facing table — engine-minimized park-lie frames
+            // must not seed the shrink math either.
+            realizedByKey: this.#plannerRealizedFor(snap),
             offset: snap.prevOffset,
             maxShrinkPx: maxPx,
             parkLeft: sides.parkLeft,

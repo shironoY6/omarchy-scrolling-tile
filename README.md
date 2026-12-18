@@ -94,6 +94,24 @@ ghost sliver to switch into the window partially outside.
   recompute that reproduces the remembered plan exactly (same order,
   offset, off-view and crossing sets) is skipped — the layout stands and
   the ghost slots stop churning.
+- Honest frames only (v0.743): an engine-minimized window's frame is a
+  park LIE (#minimizeEngineWindow snaps a parked window onto a copied
+  edge rect before hiding it), so planners NEVER read those frames back —
+  engine-minimized keys (and frames restored from a park lie by
+  reset-layout or a session restore) get no width from the engine and
+  fall back to an even share; learned overrides still win. This kills the
+  degenerate full-width pile-up where fake frames fed themselves back.
+  Seam safety is ANY-TOUCH: the engine never programmatically places a
+  window on a rect that REACHES into another monitor (Muffin clamps at
+  the SCREEN edge, not the monitor edge, so a mid-screen straddle lands
+  on the neighbour) — a live snap onto such a slot is skipped, a
+  minimized slot minimizes IN PLACE, and off-SCREEN excess (no monitor
+  there) still parks normally. A parked or seam-touching minimized slot
+  ghosts as a thin edge sliver (`ghostSliverPx`, default 72) flush on the
+  cut edge, showing the window's edge nearest the viewport — never the
+  full copied/straddling rect, which used to paint a near-fullscreen
+  clone above every window. reset-layout brings engine-minimized windows
+  back and discards their park-lie frames before re-planning.
 
 Hotkeys are optional (`enableHotkeys`, default on, macOS-style Super keys):
 hotkeys.js dispatches presses straight into the same

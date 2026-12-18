@@ -168,7 +168,7 @@ function computeScrollLayout(opts) {
     const n = keys.length;
     const wa = o.workArea;
 
-    const out = { rectByKey: Object.create(null), keysInOrder: [], offset: 0, offscreenKeys: [], crossingKeys: [] };
+    const out = { rectByKey: Object.create(null), keysInOrder: [], offset: 0, offscreenKeys: [], crossingKeys: [], parkSideByKey: Object.create(null) };
     if (!n || !wa) return out;
 
     const colsRaw = Math.floor(Number(o.columns) || 2);
@@ -298,8 +298,12 @@ function computeScrollLayout(opts) {
             for (let j = 0; j < n; j++) {
                 if (j >= offset && j < visEnd2) continue;
                 const k = String(keys[j]);
-                const edge = (j < offset) ? leftRect : rightRect;
+                const onLeft = (j < offset);
+                const edge = onLeft ? leftRect : rightRect;
                 out.rectByKey[k] = { x: edge.x, y: edge.y, width: edge.width, height: edge.height };
+                // v0.743: the parked side — the caller's ghost marks a parked
+                // slot with a thin sliver at THIS edge, never the full copy.
+                out.parkSideByKey[k] = onLeft ? 'left' : 'right';
                 out.offscreenKeys.push(k);
             }
         }
@@ -651,6 +655,9 @@ function computeScrollLayout(opts) {
                 const edge = onLeft ? leftRect : rightRect;
                 out.rectByKey[k] = { x: edge.x, y: edge.y, width: edge.width, height: edge.height };
                 parkedCopier[k] = edgeKey;
+                // v0.743: the parked side — the caller's ghost marks a parked
+                // slot with a thin sliver at THIS edge, never the full copy.
+                out.parkSideByKey[k] = onLeft ? 'left' : 'right';
             }
             out.offscreenKeys.push(k);
         }
@@ -782,6 +789,7 @@ function computeScrollLayout(opts) {
         for (let j = 0; j < n; j++) {
             const k = String(keys[j]);
             out.rectByKey[k] = { x: leftRect.x, y: leftRect.y, width: leftRect.width, height: leftRect.height };
+            out.parkSideByKey[k] = 'left';
             out.offscreenKeys.push(k);
         }
     }
@@ -1569,5 +1577,63 @@ function computeRepositionLayout(opts) {
     return out;
 }
 
-module.exports = { computeScrollLayout, realizedStripOverlaps, computeRevealEdgeShrink, minOnscreenBandPx, compareWindowsByPosition, clampPinRect, clampRectExact, computeRepositionLayout, rectFullyInWorkArea, keyAtPoint, monitorAtPoint };
+// ---------------------------------------------------------------------------
+// v0.743: seam-safety and ghost-sliver geometry (pure, unit-tested).
+// ---------------------------------------------------------------------------
+
+// ANY-TOUCH seam guard predicate. True when `rect` reaches into ANY monitor
+// other than the one containing the strip's work area `wa` (2px seam
+// tolerance; the y ranges must overlap). The engine never programmatically
+// places a window on a rect that REACHES into a neighbouring monitor:
+// Muffin clamps at the SCREEN edge, not the monitor edge, so mid-screen a
+// straddling programmatic rect lands on the neighbour (observed 2026-12-18:
+// a snap plan put a slot 914px onto mon0 and the engine snapped it across
+// the seam). A slot whose excess is off-SCREEN (no monitor there — the
+// overflow side of the leftmost/rightmost monitor) returns false: that clamp
+// IS safe. `monitors` is the array of monitor geometries; when `wa` is
+// contained by no monitor the guard has no reference frame and stays inert.
+function rectTouchesOtherMonitor(rect, wa, monitors) {
+    if (!rect || !wa || !Array.isArray(monitors) || monitors.length <= 1) return false;
+    const ownContains = (g) => !!(g && g.x <= wa.x && wa.x + wa.width <= g.x + g.width
+        && g.y <= wa.y && wa.y + wa.height <= g.y + g.height);
+    let ownFound = false;
+    for (const g of monitors) {
+        if (ownContains(g)) { ownFound = true; break; }
+    }
+    if (!ownFound) return false;
+    for (const g of monitors) {
+        if (ownContains(g)) continue; // the strip's own monitor never counts
+        if (!g) continue;
+        const yOverlap = Math.min(rect.y + rect.height, g.y + g.height) - Math.max(rect.y, g.y);
+        if (yOverlap <= 0) continue;
+        const ox = Math.min(rect.x + rect.width, g.x + g.width) - Math.max(rect.x, g.x);
+        if (ox > 2) return true;
+    }
+    return false;
+}
+
+// GHOST SLIVER geometry for a parked or seam-touching minimized slot. The
+// slot's full rect must NEVER be ghosted wholesale: a parked slot's rect is
+// a copied edge rect (full monitor width) and a straddle rect's clipped clone
+// was the near-fullscreen ghost (observed 2026-12-18). The sliver is
+// `sliverPx` wide, flush on the `clip` edge the slot is cut at, and shows the
+// window's edge nearest the viewport — a LEFT sliver shows the window's RIGHT
+// edge (the window continues left, off-view), a RIGHT sliver its LEFT edge.
+// Returns { slice, target }: `slice` is the on-screen box, `target` places the
+// FULL rect so the clone content aligns to the window's real position. Null
+// when the inputs cannot form a sliver.
+function computeGhostSliver(clip, rect, side, sliverPx) {
+    if (!clip || !rect || (side !== 'left' && side !== 'right')) return null;
+    const want = Math.floor(Number(sliverPx));
+    const def = Math.max(8, Math.min(Math.floor(clip.width), Number.isFinite(want) && want > 0 ? want : 72));
+    const slice = (side === 'left')
+        ? { x: clip.x, y: rect.y, width: def, height: rect.height }
+        : { x: clip.x + clip.width - def, y: rect.y, width: def, height: rect.height };
+    const target = (side === 'left')
+        ? { x: slice.x + slice.width - rect.width, y: rect.y, width: rect.width, height: rect.height }
+        : { x: slice.x, y: rect.y, width: rect.width, height: rect.height };
+    return { slice, target };
+}
+
+module.exports = { computeScrollLayout, realizedStripOverlaps, computeRevealEdgeShrink, minOnscreenBandPx, compareWindowsByPosition, clampPinRect, clampRectExact, computeRepositionLayout, rectFullyInWorkArea, keyAtPoint, monitorAtPoint, rectTouchesOtherMonitor, computeGhostSliver };
 /* scrolling-layout.js END */

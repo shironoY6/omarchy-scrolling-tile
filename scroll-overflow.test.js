@@ -34,7 +34,7 @@ global.imports = { gi: { Meta: {} }, ui: { main: {} }, mainloop: {} };
 
 const test = require('node:test');
 const assert = require('node:assert');
-const { computeScrollLayout, computeRevealEdgeShrink, minOnscreenBandPx, compareWindowsByPosition, clampPinRect, clampRectExact, computeRepositionLayout, rectFullyInWorkArea, keyAtPoint, monitorAtPoint } = require('./scrolling-layout');
+const { computeScrollLayout, computeRevealEdgeShrink, minOnscreenBandPx, compareWindowsByPosition, clampPinRect, clampRectExact, computeRepositionLayout, rectFullyInWorkArea, keyAtPoint, monitorAtPoint, rectTouchesOtherMonitor, computeGhostSliver } = require('./scrolling-layout');
 
 const WA = { x: 0, y: 0, width: 1920, height: 1040 };
 
@@ -2395,4 +2395,120 @@ test('monitorAtPoint: first containing geometry wins, dead space is null', () =>
     assert.strictEqual(monitorAtPoint([null, { x: 0, y: 0, width: 10, height: 10 }], 5, 5), 1);
     assert.strictEqual(monitorAtPoint(null, 0, 0), null);
     assert.strictEqual(monitorAtPoint(geos, NaN, 0), null);
+});
+
+// ---------------------------------------------------------------------------
+// v0.743: seam safety, park sides and ghost slivers.
+//
+// The regression being pinned: activating a window produced a super-narrow
+// window plus a near-fullscreen ghost centered on the monitor edge. Three
+// structural defects fed it: (1) engine-minimized windows' park-lie frames
+// (copied edge rects) poisoned the planner's realized table — the ENGINE now
+// filters them out, and the planner contract this suite pins is "a frame-less
+// window gets an even share, never a degenerate full-width pile-up";
+// (2) slots reaching into a neighbouring monitor were snapped/ghosted across
+// the seam — rectTouchesOtherMonitor() is the any-touch guard predicate;
+// (3) parked/seam-touching minimized slots ghosted their FULL rect —
+// computeGhostSliver() is the thin-sliver geometry, and parkSideByKey reports
+// which edge a parked slot was cut at.
+// ---------------------------------------------------------------------------
+
+test('v0.743 parkSideByKey: park mode reports each parked key\'s side', () => {
+    const r = layout({ winKeys: ['w0', 'w1', 'w2'], focusIndex: 0 });
+    // offset 0 => visible {w0, w1}; w2 parks on the RIGHT edge
+    assert.ok(r.offscreenKeys.includes('w2'));
+    assert.strictEqual(r.parkSideByKey.w2, 'right');
+    const r2 = layout({ winKeys: ['w0', 'w1', 'w2'], focusIndex: 2 });
+    // offset clamps to 1 => visible {w1, w2}; w0 parks on the LEFT edge
+    assert.ok(r2.offscreenKeys.includes('w0'));
+    assert.strictEqual(r2.parkSideByKey.w0, 'left');
+});
+
+test('v0.743 parkSideByKey: overflow edge-parks report their side', () => {
+    const res = computeScrollLayout({
+        workArea: WA, mode: 'overflow', columns: 2, minWidth: 40, innerGap: 0,
+        winKeys: ['w0', 'w1', 'w2'], focusIndex: 0, prevOffset: 0,
+    });
+    // equal shares 960x3: view at offset 0 shows w0+w1, w2 parks right
+    assert.deepStrictEqual(res.offscreenKeys.slice().sort(), ['w2']);
+    assert.strictEqual(res.parkSideByKey.w2, 'right');
+    assert.deepStrictEqual(rectOf(res, 'w2'), rectOf(res, 'w1')); // edge copy stands
+});
+
+test('v0.743 planner contract: frame-less (engine-minimized) keys get even shares', () => {
+    // The engine removes engine-minimized keys from the planner's realized
+    // table (their frames are park lies). From the filtered table the planner
+    // must stay non-degenerate: the live window keeps its honest width, the
+    // frame-less windows get even shares — never the all-on-one-rect pile-up
+    // the lie frames used to produce (rects {4@1938 5@1938 6@1938}).
+    const res = computeScrollLayout({
+        workArea: WA, mode: 'overflow', columns: 2, minWidth: 40, innerGap: 0,
+        winKeys: ['w0', 'w1', 'w2'], focusIndex: 1, prevOffset: 0,
+        realizedByKey: { w1: { x: 960, y: 0, width: 960, height: 1040 } }, // only w1 live
+    });
+    assert.strictEqual(rectOf(res, 'w1').width, 960);   // honest width honored
+    assert.strictEqual(rectOf(res, 'w1').x, 960);
+    assert.strictEqual(rectOf(res, 'w0').width, 960);   // frame-less: even share
+    assert.strictEqual(rectOf(res, 'w0').x, 0);
+    // visible windows never collapse onto one rect
+    assert.notStrictEqual(rectOf(res, 'w0').x, rectOf(res, 'w1').x);
+    // w2 off-view right, edge-parked with its side reported
+    assert.ok(res.offscreenKeys.includes('w2'));
+    assert.strictEqual(res.parkSideByKey.w2, 'right');
+});
+
+test('v0.743 rectTouchesOtherMonitor: any reach into a neighbour is flagged', () => {
+    const MONS = [
+        { x: 0, y: 0, width: 1920, height: 1080 },      // mon0
+        { x: 1920, y: 0, width: 1920, height: 1080 },  // mon1
+    ];
+    const WA1 = { x: 1938, y: 40, width: 1884, height: 1040 }; // mon1 work area
+    // fully inside the work area: no touch
+    assert.strictEqual(rectTouchesOtherMonitor({ x: 2000, y: 100, width: 900, height: 900 }, WA1, MONS), false);
+    // inside mon1 but past the work area (outer-gap band): still no touch
+    assert.strictEqual(rectTouchesOtherMonitor({ x: 1920, y: 0, width: 18, height: 1080 }, WA1, MONS), false);
+    // flush at the seam: no overlap
+    assert.strictEqual(rectTouchesOtherMonitor({ x: 1920, y: 100, width: 900, height: 900 }, WA1, MONS), false);
+    // 2px seam tolerance: 1-2px reach is NOT flagged, 3px is
+    assert.strictEqual(rectTouchesOtherMonitor({ x: 1919, y: 100, width: 900, height: 900 }, WA1, MONS), false);
+    assert.strictEqual(rectTouchesOtherMonitor({ x: 1918, y: 100, width: 900, height: 900 }, WA1, MONS), false);
+    assert.strictEqual(rectTouchesOtherMonitor({ x: 1917, y: 100, width: 900, height: 900 }, WA1, MONS), true);
+    // the observed regression: a slot 420px onto mon0 (914px plan excess)
+    assert.strictEqual(rectTouchesOtherMonitor({ x: 1500, y: 100, width: 900, height: 900 }, WA1, MONS), true);
+    // excess off-SCREEN (no monitor there): safe clamp, not flagged
+    assert.strictEqual(rectTouchesOtherMonitor({ x: 3800, y: 100, width: 100, height: 900 }, WA1, MONS), false);
+    assert.strictEqual(rectTouchesOtherMonitor({ x: -50, y: 100, width: 100, height: 900 }, WA1, MONS), true); // that one IS mon0
+    // y-separated: no overlap even when x reaches mon0
+    assert.strictEqual(rectTouchesOtherMonitor({ x: 1500, y: 2000, width: 900, height: 100 }, WA1, MONS), false);
+    // degenerate work area (in no monitor): guard stays inert
+    assert.strictEqual(rectTouchesOtherMonitor({ x: 1500, y: 100, width: 900, height: 900 },
+        { x: 10000, y: 0, width: 500, height: 500 }, MONS), false);
+    // single monitor / bad inputs: inert
+    assert.strictEqual(rectTouchesOtherMonitor({ x: 1500, y: 100, width: 900, height: 900 }, WA1, MONS.slice(0, 1)), false);
+    assert.strictEqual(rectTouchesOtherMonitor(null, WA1, MONS), false);
+    assert.strictEqual(rectTouchesOtherMonitor({ x: 0, y: 0, width: 10, height: 10 }, null, MONS), false);
+});
+
+test('v0.743 computeGhostSliver: thin edge sliver, never the full clone', () => {
+    const clip = { x: 1920, y: 0, width: 1920, height: 1080 }; // mon1
+    const rect = { x: 1038, y: 40, width: 900, height: 1040 }; // parked-left slot
+    // LEFT sliver: flush at the monitor's left edge, shows the window's RIGHT
+    // edge — content aligned so its right edge lands on the slice's right edge.
+    const L = computeGhostSliver(clip, rect, 'left', 72);
+    assert.deepStrictEqual(L.slice, { x: 1920, y: 40, width: 72, height: 1040 });
+    assert.strictEqual(L.target.x + L.target.width, L.slice.x + L.slice.width);
+    assert.strictEqual(L.target.width, 900);
+    // RIGHT sliver: flush at the right edge, shows the window's LEFT edge.
+    const R = computeGhostSliver(clip, rect, 'right', 72);
+    assert.deepStrictEqual(R.slice, { x: 1920 + 1920 - 72, y: 40, width: 72, height: 1040 });
+    assert.strictEqual(R.target.x, R.slice.x);
+    assert.strictEqual(R.target.width, 900);
+    // sliver width: default 72, floor 8, capped at the clip width
+    assert.strictEqual(computeGhostSliver(clip, rect, 'left', 0).slice.width, 72);
+    assert.strictEqual(computeGhostSliver(clip, rect, 'left', 4).slice.width, 8);
+    assert.strictEqual(computeGhostSliver(clip, rect, 'left', 99999).slice.width, 1920);
+    // bad inputs: null (caller falls back)
+    assert.strictEqual(computeGhostSliver(clip, rect, 'up', 72), null);
+    assert.strictEqual(computeGhostSliver(null, rect, 'left', 72), null);
+    assert.strictEqual(computeGhostSliver(clip, null, 'left', 72), null);
 });
