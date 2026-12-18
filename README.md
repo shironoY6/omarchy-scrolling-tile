@@ -60,7 +60,9 @@ ghost sliver to switch into the window partially outside.
   width, or reaching another monitor), takes ZERO width — survivors repack
   contiguous around the anchor, the parked window minimizes with an honest
   frame (its own memory, else its surviving neighbour), and its ghost gets
-  a marker LANE flush at the strip end, fully on the monitor (dropped when
+  a marker LANE flush at the strip end, fully on the monitor, outlined with
+  a thin accent border so a featureless slice (a dark nav rail, an empty
+  margin) never reads as a dead pixel column (dropped when
   no lane fits — the engine's edge sliver covers that case). Leftover
   wallpaper exists only PAST the strip end, never between windows. With no
   monitor list available the planner never strands a crossing: it stays

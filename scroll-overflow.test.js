@@ -2625,3 +2625,62 @@ test('v0.743 computeGhostSliver: thin edge sliver, never the full clone', () => 
     assert.strictEqual(computeGhostSliver(null, rect, 'left', 72), null);
     assert.strictEqual(computeGhostSliver(clip, null, 'left', 72), null);
 });
+
+// ---------------------------------------------------------------------------
+// v0.745: scroll-path PARK COLLAPSE (packCollapseParked pass 5) — the live
+// "wallpaper hole right of the last survivor" fix on the SCROLL side.
+// ---------------------------------------------------------------------------
+
+function scrollBase745() {
+    return {
+        workArea: { x: 1938, y: 60, width: 1884, height: 1002 }, // mon1 minus panel
+        innerGap: 18, minWidth: 120,
+        mode: 'overflow', columns: 2, focusKey: '6',
+        winKeys: ['6', '5', '1'],
+        widthOverrides: { 1: 1149, 6: 629, 5: 725 },
+        monitor: { x: 1920, y: 0, width: 1920, height: 1080, right: 3840, bottom: 1080 },
+        monitors: [{ x: 0, y: 0, width: 1920, height: 1080 }, { x: 1920, y: 0, width: 1920, height: 1080 }],
+        ghostSliverPx: 72, minimizeOffscreen: true,
+    };
+}
+
+test('scroll v0.745: a non-hangable crossing collapses — survivors unmoved, lane flush at the strip end', () => {
+    const res = computeScrollLayout(Object.assign(scrollBase745(), {
+        realizedByKey: { '1': { x: 3319, y: 60, width: 1122, height: 1002 } },
+    }));
+    assert.ok(res);
+    // 1's cell (3292..4441) keeps only 548px on mon1 -> NOT hangable: it
+    // leaves crossingKeys for offscreenKeys and its cell collapses.
+    assert.deepStrictEqual(res.collapsedKeys, ['1']);
+    assert.deepStrictEqual(res.offscreenKeys, ['1']);
+    assert.deepStrictEqual(res.crossingKeys, []);
+    // Survivors hold their exact frames (zero motion).
+    assert.deepStrictEqual(res.rectByKey['6'], { x: 1938, y: 60, width: 620, height: 1002 });
+    assert.deepStrictEqual(res.rectByKey['5'], { x: 2576, y: 60, width: 707, height: 1002 });
+    // The ghost lane sits ONE innerGap seam after the last survivor's frame,
+    // fully on the monitor — the wallpaper shows only PAST it, never before.
+    const lane = res.ghostLaneByKey['1'];
+    assert.ok(lane, `lane emitted: ${JSON.stringify(res.ghostLaneByKey)}`);
+    assert.strictEqual(lane.x, 3301); // 5's frame right 3283 + gap 18
+    assert.strictEqual(lane.width, 54); // 72 minus the gap padding
+    assert.strictEqual(lane.y, 60);
+    assert.strictEqual(lane.height, 1002);
+    assert.ok(lane.x + lane.width <= 3840);
+});
+
+test('scroll v0.745: no room for the lane at the strip end — no lane, hangable crossing survives', () => {
+    const res = computeScrollLayout(Object.assign(scrollBase745(), {
+        widthOverrides: { 1: 1149, 6: 629, 5: 1273 },
+        realizedByKey: { '1': { x: 3319, y: 60, width: 1122, height: 1002 } },
+    }));
+    assert.ok(res);
+    // 1 collapses; 5 (majority on mon1, reaches no neighbour) stays a live
+    // hang. The strip runs to the monitor edge, so NO lane fits: the engine
+    // ghosts 1 with its edge sliver instead.
+    assert.deepStrictEqual(res.collapsedKeys, ['1']);
+    assert.ok(res.offscreenKeys.includes('1'));
+    assert.ok(res.crossingKeys.includes('5'));
+    assert.strictEqual(Object.keys(res.ghostLaneByKey).length, 0);
+    // Parked frame copies the surviving neighbour (no own-slot past the edge).
+    assert.deepStrictEqual(res.rectByKey['1'], res.rectByKey['5']);
+});

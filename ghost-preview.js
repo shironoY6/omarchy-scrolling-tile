@@ -33,6 +33,31 @@ const Clutter = imports.gi.Clutter;
 const Main = imports.ui.main;
 const Cinnamon = imports.gi.Cinnamon;
 
+// Marker outline: a parked slot's ghost can clip to a near-featureless slice
+// of the window (a dark nav rail, an empty margin) and read like a dead pixel
+// column rather than a marker. The box therefore carries a thin accent outline
+// (2px, theme accent when the ui.theme exposes one) so it always LOOKS like an
+// intentional marker. Observed 2026-12-18: a 54px lane showing Brave's dark
+// left rail was indistinguishable from a broken screen column.
+const BORDER_PX = 2;
+function accentColor() {
+    // Cinnamon's theme accent when the ui.theme exposes one (its own code
+    // reads e.g. imports.ui.theme's accent for panel highlights).
+    try {
+        const Theme = imports.ui.theme;
+        if (Theme && typeof Theme.getAccentColor === 'function') return Theme.getAccentColor();
+    } catch (e) {}
+    // Clutter.Color.from_string is STATIC here and returns [success, color]
+    // (magnifier.js:499); the instance .from_string does not exist — that
+    // mistake threw and silently dropped the outline (observed 17:02 log).
+    try {
+        const [ok, c] = Clutter.Color.from_string('rgba(255, 255, 255, 0.85)');
+        if (ok) return c;
+    } catch (e) {}
+    // Channels are 0..255 in this binding (main.js:386); ~85% white.
+    return new Clutter.Color({ red: 255, green: 255, blue: 255, alpha: 217 });
+}
+
 // Slices narrower/shorter than this are not worth a click target.
 const MIN_SLICE_PX = 4;
 
@@ -150,6 +175,17 @@ class GhostPreview {
         } catch (e) {}
 
         box.add_actor(clone);
+        // Accent outline (four thin bars; the box is resized in _place, which
+        // re-lays them out). Non-reactive: the box itself is the click target.
+        const borders = [];
+        try {
+            const col = accentColor();
+            for (let i = 0; i < 4; i++) {
+                const b = new Clutter.Rectangle({ color: col, reactive: false });
+                box.add_actor(b);
+                borders.push(b);
+            }
+        } catch (e) {}
         try {
             global.overlay_group.add_actor(box);
         } catch (e) {
@@ -168,10 +204,22 @@ class GhostPreview {
             });
         } catch (e) {}
 
-        g = { box, clone, window: metaWindow, isStatic };
+        g = { box, clone, window: metaWindow, isStatic, borders };
         this._ghosts[k] = g;
         this._place(g, slice, target);
         return true;
+    }
+
+    // Re-lay the accent outline to the box's current allocation.
+    _layoutBorders(g) {
+        if (!g.borders || !g.borders.length) return;
+        const w = Math.max(1, g.box.get_width());
+        const h = Math.max(1, g.box.get_height());
+        const [top, bottom, left, right] = g.borders;
+        top.set_position(0, 0); top.set_size(w, BORDER_PX);
+        bottom.set_position(0, h - BORDER_PX); bottom.set_size(w, BORDER_PX);
+        left.set_position(0, 0); left.set_size(BORDER_PX, h);
+        right.set_position(w - BORDER_PX, 0); right.set_size(BORDER_PX, h);
     }
 
     _place(g, slice, target) {
@@ -231,6 +279,7 @@ class GhostPreview {
                 oy = (target && Number.isFinite(target.y)) ? (target.y - slice.y + dy) : dy;
                 g.clone.set_position(ox, oy);
             }
+            this._layoutBorders(g);
         } catch (e) {}
     }
 
