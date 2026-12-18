@@ -1320,6 +1320,15 @@ class Engine {
                 // window's frame is the plan's rect, which the override table
                 // already covers. Lies must never seed a width.
                 const realizedByKey = plannerRealized;
+                // v0.747: the EFFECTIVE focus for the planner. The activation
+                // target stands in when it is a strip member (the same v0.728
+                // transitional rule as the focus-null gate above): a retile
+                // forced by an activation can run BEFORE the async activate()
+                // lands, and the stale focus must not shadow the target.
+                const actTgtKey = this.#activeTargetKey();
+                const actTgtIdx = (actTgtKey !== null && actTgtKey !== undefined)
+                    ? stripKeys.indexOf(String(actTgtKey)) : -1;
+                const revealIdx = (actTgtIdx >= 0) ? actTgtIdx : snap.focusIndex;
                 const reposition = computeRepositionLayout({
                     winKeys: stripKeys,
                     workArea: snap.workArea,
@@ -1329,6 +1338,12 @@ class Engine {
                     realizedByKey,
                     pinsByKey,
                     dropWinnerKey,
+                    // v0.747: FOCUS REVEAL — the planner must never park the
+                    // focused window (the engine's minimize pass skips it, so
+                    // a parked focus lands on its copy frame ON TOP of the
+                    // anchor: the 2026-12-18 ghost-restore overlap).
+                    focusKey: (revealIdx !== null && revealIdx !== undefined
+                        && stripKeys[revealIdx]) ? String(stripKeys[revealIdx]) : null,
                     monitor: this.#monitorBounds(mon) || null,
                     monitors: this.#monitorGeometries(),
                     ghostSliverPx: this.#sdNum('ghostSliverPx', 72),

@@ -91,7 +91,13 @@ ghost sliver to switch into the window partially outside.
   not just ghost/click — the most recent claim wins and neighbours
   slide/park around it). Neither? then it is revealed whole, snapped flush
   to the nearer work-area edge (memory never steers a window it was not
-  taken from). Runs placed around pins never grow PAST the physical
+  taken from). A reposition plan never parks the window being revealed
+  (v0.747): when the solved pack would park the focused window, the pack
+  re-solves with the focus as its anchor (its remembered x, else the view
+  edge its cell violated), so the activation reveals the window whole
+  instead of leaving it on the anchor's frame — the engine's minimize pass
+  skips the focused window, so a parked focus would sit on top of it.
+  Runs placed around pins never grow PAST the physical
   monitor edge: a window whose on-monitor slice would be under half its
   width parks (minimized, memory kept, back via taskbar/Alt+Tab/edge)
   instead of hiding content in the dead zone beyond the screen. A park

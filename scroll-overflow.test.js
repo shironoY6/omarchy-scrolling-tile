@@ -2766,3 +2766,130 @@ test('scroll v0.745: no room for the lane at the strip end — no lane, hangable
     // Parked frame copies the surviving neighbour (no own-slot past the edge).
     assert.deepStrictEqual(res.rectByKey['1'], res.rectByKey['5']);
 });
+
+// v0.747 FOCUS REVEAL regression — replayed from the live 2026-12-18 18:07
+// ghost-restore overlap: strip [3,4] on mon1 (HDMI-1), work area inset
+// {1938,60,1884x1002}. key4 (Nemo) is the dropped pin at 2051; key3 is a
+// wide memory-less window. The pack parks key3 (its cell straddles the
+// mon0/mon1 boundary — not hangable), the collapse hands key3 a lie frame
+// COPIED from key4 (@2051), and the engine's minimize pass never hides the
+// FOCUSED window — ghost-clicking key3 focused it on top of key4 and
+// nothing moved it until the user touched another window.
+function liveGhostOverlap747(over) {
+    return computeRepositionLayout(Object.assign({
+        winKeys: ['3', '4'],
+        workArea: { x: 1938, y: 60, width: 1884, height: 1002 },
+        innerGap: 18, minWidth: 120,
+        widthOverrides: { 3: 1083 },
+        pinsByKey: { 4: { x: 2051, y: 58, width: 1083, height: 1004 } },
+        dropWinnerKey: '4',
+        monitor: { x: 1920, y: 0, width: 1920, height: 1080, right: 3840, bottom: 1080 },
+        monitors: [
+            { x: 0, y: 0, width: 1920, height: 1080 },
+            { x: 1920, y: 0, width: 1920, height: 1080 },
+        ],
+        ghostSliverPx: 72,
+    }, over || {}));
+}
+
+test('reposition v0.747: FOCUS REVEAL — the legacy plan parks the focus on the anchor (the overlap)', () => {
+    // Without a focus the planner legitimately parks the wide neighbour and
+    // the collapse copies key4's frame onto key3 — fine for a MINIMIZED
+    // window, fatal for a focused one (this is the v0.746 behavior, kept as
+    // the documented baseline the retry replaces).
+    const res = liveGhostOverlap747();
+    assert.ok(res);
+    assert.ok(res.pinParks.includes('3'), `legacy plan parks the wide neighbour: ${JSON.stringify(res.pinParks)}`);
+    assert.deepStrictEqual(res.rectByKey['3'], res.rectByKey['4'],
+        'the parked frame is the anchor COPY frame (the lie that produced the overlap)');
+});
+
+test('reposition v0.747: FOCUS REVEAL — a plan never parks the focused window; it reveals it whole', () => {
+    // Ghost-click key3: the retile re-solves with the focus as anchor —
+    // no fav memory, so its violated cell edge (left of the view) anchors
+    // the pack flush at the view-left. key3 lands fully in the band, key4
+    // packs contiguous past it as a hangable crossing. NO overlap, NO gap.
+    const res = liveGhostOverlap747({ focusKey: '3' });
+    assert.ok(res);
+    assert.ok(!res.pinParks.includes('3'), `the focus is never parked: ${JSON.stringify(res.pinParks)}`);
+    const r3 = res.rectByKey['3'], r4 = res.rectByKey['4'];
+    assert.ok(r3, 'the focus has a rect');
+    // Revealed WHOLE: fully inside the work area (the activation contract).
+    assert.ok(r3.x >= 1938 && r3.x + r3.width <= 1938 + 1884,
+        `the focus is fully in the band: ${JSON.stringify(r3)}`);
+    // Not on the anchor: the frames are disjoint (the v0.746 overlap is gone).
+    assert.ok(r3.x + r3.width <= r4.x || r4.x + r4.width <= r3.x,
+        `no overlap: 3=${JSON.stringify(r3)} 4=${JSON.stringify(r4)}`);
+    // No stretching: the learned width survives (gap padding may shrink it).
+    assert.ok(r3.width <= 1083, `the focus width is kept: ${r3.width}`);
+    // The anchor packs past it as a hangable crossing, never parked.
+    assert.ok(r4, 'the anchor keeps a rect');
+    assert.ok(!res.pinParks.includes('4'));
+    assert.ok(res.crossingKeys.includes('4'),
+        `the anchor is a live-hang crossing: ${JSON.stringify(res.crossingKeys)}`);
+});
+
+test('reposition v0.747: FOCUS REVEAL — a focus the plan does not park changes nothing', () => {
+    // The retry fires ONLY when the solved plan parks the focus: with the
+    // anchor focused (the steady state after a drop) the result is exactly
+    // the v0.746 plan — no drift, no churn.
+    const base = liveGhostOverlap747();
+    const focused = liveGhostOverlap747({ focusKey: '4' });
+    assert.deepStrictEqual(focused, base);
+});
+
+test('reposition v0.747: FOCUS REVEAL — a focus wider than the work area keeps the original plan', () => {
+    // Pathological width: no anchor placement can hold it whole, so the
+    // retry declines and the original plan stands (the engine's minimize
+    // pass handles it as before — no crash, no half-plan).
+    const base = liveGhostOverlap747({ widthOverrides: { 3: 2000 } });
+    const focused = liveGhostOverlap747({ widthOverrides: { 3: 2000 }, focusKey: '3' });
+    assert.ok(base);
+    assert.deepStrictEqual(focused, base);
+});
+
+test('reposition v0.747: FOCUS REVEAL — the live 3-window strip: focus whole, no visible overlap, memories kept', () => {
+    // The full live topology (18:07): strip [3,5,4], wide neighbours 3/5
+    // (no fav memory), key4 the dropped pin at 2051. Ghost-click key3: the
+    // pack re-solves with the focus as anchor — key3 revealed whole at the
+    // view-left, key5 packs past it as a hangable crossing, the drop-winner
+    // key4 PARKS (its cell falls fully out) but keeps its fav rect and
+    // width memory. The minimized lie frames are not visible overlap.
+    const res = computeRepositionLayout({
+        winKeys: ['3', '5', '4'],
+        workArea: { x: 1938, y: 60, width: 1884, height: 1002 },
+        innerGap: 18, minWidth: 120,
+        widthOverrides: { 3: 1078, 5: 1078 },
+        pinsByKey: { 4: { x: 2051, y: 58, width: 1083, height: 1004 } },
+        dropWinnerKey: '4',
+        monitor: { x: 1920, y: 0, width: 1920, height: 1080, right: 3840, bottom: 1080 },
+        monitors: [
+            { x: 0, y: 0, width: 1920, height: 1080 },
+            { x: 1920, y: 0, width: 1920, height: 1080 },
+        ],
+        ghostSliverPx: 72,
+        focusKey: '3',
+    });
+    assert.ok(res);
+    // The focus is never parked and lands fully in the band.
+    assert.ok(!res.pinParks.includes('3'), `the focus is never parked: ${JSON.stringify(res.pinParks)}`);
+    const r3 = res.rectByKey['3'];
+    assert.ok(r3 && r3.x >= 1938 && r3.x + r3.width <= 1938 + 1884,
+        `the focus is revealed whole: ${JSON.stringify(r3)}`);
+    assert.ok(r3.width <= 1078, `the focus width is kept: ${r3.width}`);
+    // The VISIBLE windows (not parked — parked ones minimize) never overlap.
+    const visible = Object.keys(res.rectByKey).filter(k => !res.pinParks.includes(k));
+    for (let i = 0; i < visible.length; i++) {
+        for (let j = i + 1; j < visible.length; j++) {
+            const a = res.rectByKey[visible[i]], b = res.rectByKey[visible[j]];
+            assert.ok(a.x + a.width <= b.x || b.x + b.width <= a.x,
+                `no visible overlap: ${visible[i]}=${JSON.stringify(a)} ${visible[j]}=${JSON.stringify(b)}`);
+        }
+    }
+    // The hangable crossing neighbour is placed, not stranded.
+    assert.ok(res.crossingKeys.includes('5'), `key5 live-hangs: ${JSON.stringify(res.crossingKeys)}`);
+    // The dropped pin parks, but its fav memory survives EXACT (it returns
+    // whole at 2051 on its own next activation).
+    assert.ok(res.pinParks.includes('4'));
+    assert.deepStrictEqual(res.rectByKey['4'], { x: 2051, y: 58, width: 1083, height: 1004 });
+});

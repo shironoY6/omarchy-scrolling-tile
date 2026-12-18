@@ -1493,8 +1493,13 @@ function monitorAtPoint(geoms, x, y) {
  *    logic can re-read. The engine minimizes parked windows; leftover
  *    wallpaper appears only PAST the strip end, never inside the strip.
  *
- * The focused window is NOT special here: the favs ARE the arrangement and
- * the planner takes no focus input.
+ * The favs ARE the arrangement; focus takes ONE guard (v0.747 FOCUS
+ * REVEAL): the plan never PARKS the focused window. When the solved pack
+ * would park it, the pack re-solves with the focus as anchor (its fav x,
+ * else flush to the view edge its cell violated) — the engine's minimize
+ * pass skips the focused window, so a parked focus would sit VISIBLE on
+ * its copy frame ON TOP of the anchor (the 2026-12-18 ghost-restore
+ * overlap). A retry that still parks the focus keeps the original plan.
  *
  * v0.745 retires opts.anchorRect and opts.parkMode: overhanging memories
  * are plain pins (clampPinRect on entry), parking is always collapse —
@@ -1515,6 +1520,11 @@ function monitorAtPoint(geoms, x, y) {
  * @param {?Object} opts.pinsByKey v0.734: every window's fav rect (key -> rect)
  * @param {?string} opts.dropWinnerKey v0.736: key of the MOST RECENT drop (or
  *        drop-equivalent activation) — the pack ANCHOR
+ * @param {?string} opts.focusKey v0.747: the focused strip member — when the
+ *        solved plan would PARK it, the pack re-solves with the focus as
+ *        anchor (its fav x, else flush to the violated view edge) so the
+ *        focused window is revealed whole instead of sitting on top of the
+ *        anchor on its copy frame
  * @param {?{x:number,y:number,width:number,height:number}} opts.monitor the strip's physical monitor (live-hang + lane bounds)
  * @param {?Array<{x:number,y:number,width:number,height:number}>} opts.monitors monitors mirror
  * @param {?number} opts.ghostSliverPx ghost lane width px (default 72)
@@ -1534,6 +1544,9 @@ function computeRepositionLayout(opts) {
     const innerGap = Math.max(0, Math.floor(Number(o.innerGap) || 0));
     const overrides = (o.widthOverrides && typeof o.widthOverrides === 'object') ? o.widthOverrides : null;
     const realized = (o.realizedByKey && typeof o.realizedByKey === 'object') ? o.realizedByKey : null;
+    // v0.747: the focused strip member — the FOCUS REVEAL retry below makes
+    // sure a plan never parks it (it would sit on top of the anchor).
+    const focusKey = (o.focusKey === null || o.focusKey === undefined) ? null : String(o.focusKey);
 
     const viewL = wa.x, viewR = wa.x + wa.width;
     const EPS = 1;
@@ -1698,52 +1711,12 @@ function computeRepositionLayout(opts) {
         }
     }
 
-    const cumOf = (upto) => {
+    const cumOf = (upto, ps) => {
         let s = 0;
-        for (let t = 0; t < upto; t++) s += parkSet.has(keyStr[t]) ? 0 : widths[t];
+        for (let t = 0; t < upto; t++) s += ps.has(keyStr[t]) ? 0 : widths[t];
         return s;
     };
 
-    // The pack: park violator cells until a contiguous pack anchored at a
-    // validated fav x holds every survivor FULLY in the work area (guard:
-    // every iteration parks one cell, so it terminates with at most n).
-    let parkSet = new Set();
-    let anchorKey = null, packedOff = null;
-    for (let guard = 0; guard <= n; guard++) {
-        let aKey = dropWinner && !parkSet.has(dropWinner) ? dropWinner : null;
-        if (!aKey) for (const k of keyStr) if (pins[k] && !parkSet.has(k)) { aKey = k; break; }
-        if (!aKey) break; // nothing left to anchor the pan
-        const aj = keyStr.indexOf(aKey);
-        // Strip coordinates: cell_x(j) = wa.x + cumOf(j) - off; the anchor
-        // keeps its fav x, so solve off from cell_x(aj) === pins[aKey].x.
-        const off = wa.x + cumOf(aj) - pins[aKey].x;
-        let bad = -1;
-        for (let j = 0; j < n; j++) {
-            const k = keyStr[j];
-            if (parkSet.has(k)) continue;
-            const cx = wa.x + (cumOf(j) - off);
-            // Only FULLY out cells are pack violations: a partial overhang
-            // may become fully-in again after the collapse repack, and the
-            // classify pass below decides hang-vs-park for what remains.
-            if (cx + widths[j] <= viewL - EPS || cx >= viewR + EPS) { bad = j; break; }
-        }
-        if (bad < 0) { anchorKey = aKey; packedOff = off; break; }
-        parkSet.add(keyStr[bad]);   // violators park (pinParks below keeps order-stable names)
-    }
-    if (packedOff === null) {
-        // No anchor could hold the pack. With parks accumulated the collapse
-        // path can still place the survivors at the view edges; without any
-        // park the memories are unusable — decline the plan.
-        if (!parkSet.size) return null;
-        for (const k of parkSet) if (out.pinParks.indexOf(k) < 0) out.pinParks.push(k);
-    } else {
-        for (const k of parkSet) out.pinParks.push(k);
-    }
-
-    // Place survivors contiguously; containment is classified on the RAW
-    // cell (applyInnerGapsToRect clamps to the view, which would hide a
-    // genuine work-area crossing): fully off the monitor parks, fully off
-    // the view parks, past a view edge stays placed as a crossing sliver.
     const monitorList = Array.isArray(o.monitors)
         ? o.monitors.filter(g => g && Number.isFinite(Number(g.x)) && Number.isFinite(Number(g.width))) : [];
     const liveHangable = (r) => {
@@ -1758,39 +1731,122 @@ function computeRepositionLayout(opts) {
         }
         return true;
     };
-    const extraPark = new Set();
-    for (let j = 0; j < n; j++) {
-        const k = keyStr[j];
-        if (parkSet.has(k)) continue;
-        const cx = wa.x + (cumOf(j) - (packedOff !== null ? packedOff : 0));
-        const cw = widths[j];
-        if (cx + cw <= monB.l || cx >= monB.r || cx + cw <= viewL - EPS || cx >= viewR + EPS) {
-            extraPark.add(k);
-            continue;
+
+    // v0.747: the pack+placement solve is a CLOSURE so the FOCUS REVEAL retry
+    // below can re-run it over a different anchor. `anchorOv` (when given)
+    // forces that key to anchor the pan at `anchorOv.x` instead of the
+    // drop-winner/first-pin rule — its cell then lands at exactly that x.
+    const solvePack = (anchorOv) => {
+        const ps = new Set();
+        const rects = Object.create(null);
+        const cross = [];
+        const slides = [];
+        const parks = [];
+        let aKey = null, packedOff = null, anchorFavX = null;
+        for (let guard = 0; guard <= n; guard++) {
+            let aKey2 = anchorOv ? anchorOv.key
+                : (dropWinner && !ps.has(dropWinner) ? dropWinner : null);
+            if (!aKey2 && !anchorOv)
+                for (const k of keyStr) if (pins[k] && !ps.has(k)) { aKey2 = k; break; }
+            if (!aKey2) break; // nothing left to anchor the pan
+            const aj = keyStr.indexOf(aKey2);
+            const ax = anchorOv ? anchorOv.x : pins[aKey2].x;
+            // Strip coordinates: cell_x(j) = wa.x + cumOf(j) - off; the anchor
+            // keeps its fav x, so solve off from cell_x(aj) === ax.
+            const off = wa.x + cumOf(aj, ps) - ax;
+            let bad = -1;
+            for (let j = 0; j < n; j++) {
+                const k = keyStr[j];
+                if (ps.has(k)) continue;
+                const cx = wa.x + (cumOf(j, ps) - off);
+                // Only FULLY out cells are pack violations: a partial overhang
+                // may become fully-in again after the collapse repack, and the
+                // classify pass below decides hang-vs-park for what remains.
+                if (cx + widths[j] <= viewL - EPS || cx >= viewR + EPS) { bad = j; break; }
+            }
+            if (bad < 0) { aKey = aKey2; packedOff = off; anchorFavX = ax; break; }
+            ps.add(keyStr[bad]);   // violators park (pinParks below keeps order-stable names)
         }
-        const raw = { x: cx, y: wa.y, width: cw, height: wa.height };
-        // A validated pin keeps its fav y/height and is NEVER gap-padded
-        // (the pin rect is sacred; seams land on the neighbours).
-        const pr = pins[k]
-            ? (raw.y = pins[k].y, raw.height = pins[k].height, raw)
-            : applyInnerGapsToRect(raw, wa, innerGap);
-        out.rectByKey[k] = pr;
-        if (pr.x < viewL - EPS || pr.x + pr.width > viewR + EPS) {
-            // With NO monitor mirror the topology is unknown — stay a
-            // crossing (the caller's engine decides hang vs minimize itself;
-            // the planner must never strand a hangable window). With the
-            // mirror, only hangable crossings stay placed; the rest park and
-            // collapse below.
-            if (!monitorList.length || liveHangable(pr)) out.crossingKeys.push(k);
-            else { extraPark.add(k); delete out.rectByKey[k]; }
+        for (const k of ps) parks.push(k);
+        if (packedOff === null && !ps.size) return null; // memories unusable — decline
+
+        // Place survivors contiguously; containment is classified on the RAW
+        // cell (applyInnerGapsToRect clamps to the view, which would hide a
+        // genuine work-area crossing): fully off the monitor parks, fully off
+        // the view parks, past a view edge stays placed as a crossing sliver.
+        // CRITICAL: placement-phase parks go into a SEPARATE extraPark set —
+        // cumOf(j, ps) must stay STABLE for the whole loop, because every cell
+        // x (including the anchor's) is solved against the PACK-LOOP park set.
+        // Merging into ps mid-loop shifts the anchor's own cumOf under it and
+        // the anchor parks itself (v0.747 regression: winner flips-the-pack
+        // test lost the winner rect entirely). Merge only after the loop.
+        const extraPark = new Set();
+        for (let j = 0; j < n; j++) {
+            const k = keyStr[j];
+            if (ps.has(k)) continue;
+            const cx = wa.x + (cumOf(j, ps) - (packedOff !== null ? packedOff : 0));
+            const cw = widths[j];
+            if (cx + cw <= monB.l || cx >= monB.r || cx + cw <= viewL - EPS || cx >= viewR + EPS) {
+                extraPark.add(k);
+                continue;
+            }
+            const raw = { x: cx, y: wa.y, width: cw, height: wa.height };
+            // A validated pin keeps its fav y/height and is NEVER gap-padded
+            // (the pin rect is sacred; seams land on the neighbours).
+            const pr = pins[k]
+                ? (raw.y = pins[k].y, raw.height = pins[k].height, raw)
+                : applyInnerGapsToRect(raw, wa, innerGap);
+            rects[k] = pr;
+            if (pr.x < viewL - EPS || pr.x + pr.width > viewR + EPS) {
+                // With NO monitor mirror the topology is unknown — stay a
+                // crossing (the caller's engine decides hang vs minimize itself;
+                // the planner must never strand a hangable window). With the
+                // mirror, only hangable crossings stay placed; the rest park and
+                // collapse below.
+                if (!monitorList.length || liveHangable(pr)) cross.push(k);
+                else { extraPark.add(k); delete rects[k]; }
+            }
+            const orig = pins[k];
+            if (orig && orig.x !== cx) slides.push(`${k}:${orig.x}->${cx}`);
         }
-        const orig = pins[k];
-        if (orig && orig.x !== cx) out.pinSlides.push(`${k}:${orig.x}->${cx}`);
+        for (const k of extraPark) {
+            ps.add(k);
+            if (parks.indexOf(k) < 0) parks.push(k);
+        }
+        return { parkSet: ps, packedOff, anchorKey: aKey, anchorFavX, rects, cross, slides, parks };
+    };
+
+    let sol = solvePack(null);
+    if (!sol) return null;
+
+    // v0.747 FOCUS REVEAL: the engine's minimize pass never hides the FOCUSED
+    // window, so a focused window this plan parks would be applied on its
+    // copy frame — ON TOP of the anchor (observed 2026-12-18: ghost-clicking
+    // a parked window restored it at the park frame straight over the dropped
+    // window, and nothing moved it until the user touched another one).
+    // Activation reveals whole: when the solved plan parks the focus, re-solve
+    // with the focus as the anchor — at its fav x when it has a memory, else
+    // flush to the view edge its cell violated — so the focused window lands
+    // fully in the band and the strip packs contiguous around it. A retry that
+    // still parks the focus (pathological width) keeps the original plan.
+    const fj = (focusKey !== null && keyStr.indexOf(focusKey) >= 0) ? keyStr.indexOf(focusKey) : -1;
+    if (fj >= 0 && sol.parkSet.has(keyStr[fj]) && widths[fj] > 0 && widths[fj] <= wa.width) {
+        const off1 = sol.packedOff !== null ? sol.packedOff : 0;
+        const cx1 = wa.x + (cumOf(fj, sol.parkSet) - off1);
+        let favX = null;
+        if (pins[keyStr[fj]]) favX = pins[keyStr[fj]].x;
+        else if (cx1 + widths[fj] <= viewL - EPS || cx1 < viewL - EPS) favX = viewL;
+        else if (cx1 >= viewR + EPS || cx1 + widths[fj] > viewR + EPS) favX = viewR - widths[fj];
+        if (favX !== null && favX >= viewL - EPS && favX + widths[fj] <= viewR + EPS) {
+            const sol2 = solvePack({ key: keyStr[fj], x: favX });
+            if (sol2 && sol2.packedOff !== null && !sol2.parkSet.has(keyStr[fj])) sol = sol2;
+        }
     }
-    for (const k of extraPark) {
-        parkSet.add(k);
-        if (out.pinParks.indexOf(k) < 0) out.pinParks.push(k);
-    }
+
+    for (const k in sol.rects) out.rectByKey[k] = sol.rects[k];
+    out.crossingKeys = sol.cross;
+    out.pinParks = sol.parks;
+    out.pinSlides = sol.slides;
 
     // v0.745 PARK COLLAPSE (shared with computeScrollLayout pass 5, see
     // packCollapseParked): cells the engine will minimize take ZERO width;
@@ -1799,23 +1855,24 @@ function computeRepositionLayout(opts) {
     // (honest last-known geometry — the copied-neighbor rect of the old
     // planner was a lie the width logic kept swallowing); the lane is
     // ghost-only, the engine never places a real window on it.
-    if (parkSet.size && parkSet.size < n) {
+    if (sol.parkSet.size && sol.parkSet.size < n) {
+        let packedOff = sol.packedOff;
         if (packedOff === null) {
             // No fav-anchored pack fit: anchor the collapse at the leftmost
             // survivor flush to the view's left edge.
-            const surv0 = keyStr.find((q) => !parkSet.has(q));
-            packedOff = surv0 !== undefined ? cumOf(keyStr.indexOf(surv0)) : 0;
+            const surv0 = keyStr.find((q) => !sol.parkSet.has(q));
+            packedOff = surv0 !== undefined ? cumOf(keyStr.indexOf(surv0), sol.parkSet) : 0;
         }
         const sideOf = Object.create(null);
-        const surv0Idx = keyStr.findIndex((q) => !parkSet.has(q));
-        for (const k of parkSet) {
+        const surv0Idx = keyStr.findIndex((q) => !sol.parkSet.has(q));
+        for (const k of sol.parkSet) {
             sideOf[k] = (pins[k]
                 ? (pins[k].x + pins[k].width / 2 < (viewL + viewR) / 2)
                 : (keyStr.indexOf(k) < surv0Idx))
                 ? 'left' : 'right';
         }
         // v0.746 ANCHOR RE-SOLVE: packedOff was solved over the PACK-LOOP
-        // parkSet, but the placement loop may have parked MORE windows via
+        // park set, but the placement loop may have parked MORE windows via
         // extraPark afterwards (cells straddling a view edge that are not
         // hangable). Those cells are now ZERO width, so the stale offset
         // slides every survivor left and the collapse's feasible-slide clamp
@@ -1823,19 +1880,19 @@ function computeRepositionLayout(opts) {
         // frozen at the strip start while the parked neighbour's ghost
         // lands on the drop x" regression, replayed live 2026-12-18.
         // Re-solve the offset over the FINAL park-zeroed cum so the anchor
-        // keeps its fav x exactly (same formula the pack loop used).
+        // keeps its fav x exactly (same formula the pack loop used). v0.747:
+        // the anchor's fav x is sol.anchorFavX — a memory-less focus anchor
+        // has no pins[] entry, so read the solved value, not pins[anchor].
         let collapseOff = packedOff;
-        if (anchorKey && pins[anchorKey]) {
-            let cumZ = 0;
-            const ai2 = keyStr.indexOf(anchorKey);
-            for (let t = 0; t < ai2; t++) cumZ += parkSet.has(keyStr[t]) ? 0 : widths[t];
-            collapseOff = wa.x + cumZ - pins[anchorKey].x;
+        if (sol.anchorKey && Number.isFinite(sol.anchorFavX)) {
+            const cumZ = cumOf(keyStr.indexOf(sol.anchorKey), sol.parkSet);
+            collapseOff = wa.x + cumZ - sol.anchorFavX;
         }
         const r5 = packCollapseParked({
             keys, workArea: wa, widths, innerGap,
             laneW: Math.max(8, Math.min(400, Math.floor(Number(o.ghostSliverPx) || 72))),
-            mon: monB, parkSet,
-            anchorIdx: anchorKey ? keyStr.indexOf(anchorKey) : -1,
+            mon: monB, parkSet: sol.parkSet,
+            anchorIdx: sol.anchorKey ? keyStr.indexOf(sol.anchorKey) : -1,
             offset: collapseOff, rects: out.rectByKey, sides: sideOf,
             crossOkKeys: new Set(out.crossingKeys.map(String)),
             noPadKeys: new Set(Object.keys(pins)),
@@ -1844,7 +1901,7 @@ function computeRepositionLayout(opts) {
         if (r5.ok) {
             // Emitted lists are STRIP-ORDERED (parkSet insertion order was a
             // solver detail; the engine iterates them for logs/ghosts).
-            const collapsed = keyStr.filter((q) => parkSet.has(q));
+            const collapsed = keyStr.filter((q) => sol.parkSet.has(q));
             for (const k of collapsed) {
                 const fav = pins[k];
                 if (fav) {
@@ -1855,9 +1912,9 @@ function computeRepositionLayout(opts) {
                     // made copying the prev of two equal rects dangerous.
                     const j = keyStr.indexOf(k);
                     let src = null;
-                    for (let q = j + 1; q < n; q++) if (!parkSet.has(keyStr[q])) { src = keyStr[q]; break; }
-                    if (!src) for (let q = j - 1; q >= 0; q--) if (!parkSet.has(keyStr[q])) { src = keyStr[q]; break; }
-                    out.rectByKey[k] = Object.assign({}, out.rectByKey[src] || out.rectByKey[keyStr.find((q) => !parkSet.has(q))]);
+                    for (let q = j + 1; q < n; q++) if (!sol.parkSet.has(keyStr[q])) { src = keyStr[q]; break; }
+                    if (!src) for (let q = j - 1; q >= 0; q--) if (!sol.parkSet.has(keyStr[q])) { src = keyStr[q]; break; }
+                    out.rectByKey[k] = Object.assign({}, out.rectByKey[src] || out.rectByKey[keyStr.find((q) => !sol.parkSet.has(q))]);
                 }
                 out.offscreenKeys.push(k);
             }
