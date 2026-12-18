@@ -124,16 +124,21 @@ retile (arg=force), reset-layout, toggle-float, defloat-all, show-status,
 notify, dump-geometry, dump-stats, perf-reset, perf-ab.
 
 Screen-edge click focus is an optional C helper in this repo
-(`hyprmon-edge.c`): invisible strips at every monitor edge; a click steps
-the strip toward the edge (same monitor) or activates the managed window
-closest to the clicked edge (another monitor). Strips map only while the
-edge-state gate is fresh and tiling is on — otherwise clicks pass through
-to the windows underneath. The helper also adds pointer friction at
-vertical monitor boundaries (`--fric-px`; the installer uses 24, 0
-disables). `./install.sh` builds it into `~/.local/bin` and registers its
-autostart entry pointing at this engine's hooks dir; `--no-edge` skips
-it, and missing gcc/X11 headers only downgrade the install — the engine
-itself never needs the helper.
+(`hyprmon-edge.c`): invisible 2px strips ON the exact left/right edges of
+every monitor, full screen height (panel row and window area included) —
+the pointer's hard stop at the screen boundary is the aiming aid, so the
+strips stay thin and steal almost nothing from the windows. Adjacent
+monitors get mirrored 2px columns inside the gap between them. A click
+steps the strip toward the edge (same monitor) or activates the managed
+window closest to the clicked edge (another monitor). Strips map only
+while the edge-state gate is fresh and tiling is on — otherwise clicks
+pass through to the windows underneath. `./install.sh` builds it into
+`~/.local/bin` and registers its autostart entry pointing at this
+engine's hooks dir; `--no-edge` skips it, and missing gcc/X11 headers
+only downgrade the install — the engine itself never needs the helper.
+(Width/top stay tunable via `--width`/`--top`; the earlier pointer
+friction at monitor boundaries was removed — with the strips on the
+boundary themselves it only got in the way.)
 
 Model modules come from hyprmon: tiling-state-io.js and forced-float-rules.js
 are reused verbatim; scrolling-layout.js, window-utils.js and window-grabs.js

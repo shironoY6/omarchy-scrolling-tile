@@ -1,34 +1,28 @@
 /* hyprmon-edge.c — Omarchy-style screen-edge click zones for the
  * omarchy-scrolling-tile engine.
  *
- * Creates thin override-redirect InputOnly windows at the left/right edges of
- * every monitor (inside the tiling gap, below the panel). A left click there
- * atomically writes a "focus-edge" command into the engine's command.json IPC
- * file: on the clicked monitor the strip steps one window toward the edge;
- * on another monitor the engine activates the managed window closest to the
- * clicked edge. The click is swallowed by the edge window, so it never reaches
- * windows/desktop behind it.
+ * Creates thin override-redirect InputOnly windows as 2px columns at the
+ * exact left/right edges of every monitor, full screen height (y=0..bottom:
+ * panel row and window area included). The strip sits ON the screen
+ * boundary — the hard stop the pointer cannot overshoot — so aiming is the
+ * boundary itself, no friction assist needed. A left click there atomically
+ * writes a "focus-edge" command into the engine's command.json IPC file: on
+ * the clicked monitor the strip steps one window toward the edge; on another
+ * monitor the engine activates the managed window closest to the clicked
+ * edge. The click is swallowed by the edge window, so it never reaches
+ * windows/desktop behind it. Adjacent monitors get mirrored strips inside
+ * the gap between them (each pixel column belongs to exactly one strip).
  *
  * Gating: the engine writes hooks/edge-state every second with "enabled=0|1"
- * (tiling enabled on the active workspace) and "gap=<px>" (outer gap). Strips
- * are mapped only while enabled. Their width is the configured click width
- * (default 32px), widened to the gap when the gap is larger, so the whole
- * tiled edge-gap is always clickable too. A stale/missing file (extension
- * gone) keeps strips unmapped so clicks pass through to windows underneath.
+ * (tiling enabled on the active workspace; other lines are ignored). Strips
+ * are mapped only while enabled. A stale/missing file (extension gone) keeps
+ * strips unmapped so clicks pass through to windows underneath.
  *
- * Pointer friction: at vertical monitor boundaries the cursor is "sticky" —
- * it hovers just short of the border (last pixel of the monitor being left,
- * inside that side's edge-click strip) until the user moves another
- * fric_px of motion, then releases. This makes the gap/edge-click zones
- * between monitors easy to target. Fast flicks pass straight through;
- * button-held drags are never fought.
- *
- * Usage: hyprmon-edge [--width N] [--top N] [--cmd PATH] [--state PATH] [--fric-px N] [--verbose]
- *   --width N       edge strip width in px            (default 32; widened to the gap if the gap is larger)
- *   --top N         top reserve to skip the panel     (default: _NET_WORKAREA y, else 40)
+ * Usage: hyprmon-edge [--width N] [--top N] [--cmd PATH] [--state PATH] [--verbose]
+ *   --width N       edge strip width in px            (default 2, min 2)
+ *   --top N         top reserve in px                 (default 0: full height)
  *   --cmd PATH      command.json path                 (default: $XDG_CONFIG_HOME/omarchy-scrolling-tile@shirono/hooks/command.json)
  *   --state PATH    gate file                         (default: sibling of --cmd, named "edge-state")
- *   --fric-px N     boundary friction buffer in px    (default 12; 0 disables friction)
  *   --verbose       log every command to stderr
  *
  * Single instance via flock on <hooks-dir>/hyprmon-edge.lock (next to --cmd;
@@ -80,26 +74,6 @@ static long now_ms(void)
     return (long)tv.tv_sec * 1000L + (long)(tv.tv_usec / 1000L);
 }
 
-/* Read the top of _NET_WORKAREA (panel height). Returns fallback on failure. */
-static int workarea_top(Display *dpy, int fallback)
-{
-    Atom type = None;
-    int fmt = 0;
-    unsigned long nitems = 0, after = 0;
-    unsigned char *data = NULL;
-
-    if (XGetWindowProperty(dpy, RootWindow(dpy, DefaultScreen(dpy)),
-                           XInternAtom(dpy, "_NET_WORKAREA", False),
-                           0, 4, False, XA_CARDINAL, &type, &fmt,
-                           &nitems, &after, &data) == Success && data) {
-        long *vals = (long *)data;
-        int y = (fmt == 32 && nitems >= 2) ? (int)vals[1] : fallback;
-        XFree(data);
-        return y;
-    }
-    return fallback;
-}
-
 typedef struct {
     Window win;
     int monX;   /* monitor x offset — sent as monitorX so the WM maps it */
@@ -107,27 +81,16 @@ typedef struct {
 } Strip;
 
 typedef struct {
-    int x0;     /* boundary x — the right monitor's origin */
-    int mode;   /* 0 = free, 1 = holding R (cursor pinned at x0), 2 = holding L (pinned at x0-1) */
-    int acc;    /* movement absorbed toward release, px */
-    int last_x; /* pointer x on the previous poll */
-} Bound;
-
-typedef struct {
     Display *dpy;
     Window root;
     Strip *strips;
     int nstrips;
-    int width;
-    int click_px; /* configured click-strip width (width may grow to the gap) */
-    int top;
+    int width;      /* click-strip width in px (configured; not gap-widened) */
+    int top;        /* top reserve in px (0 = full screen height) */
     const char *cmdpath;
     const char *edgepath; /* hooks/edge-state gate file */
     int verbose;
     int enabled;          /* -1 unknown, 0 = strips unmapped, 1 = mapped */
-    int fric_px;          /* boundary friction buffer (0 = off) */
-    Bound *bounds;
-    int nbounds;
     unsigned long last_config_ts;
 } Edge;
 
@@ -162,8 +125,6 @@ static void destroy_strips(Edge *e)
     e->strips = NULL;
     e->nstrips = 0;
 }
-
-static void build_bounds(Edge *e);
 
 /* (Re)create edge strips for the current monitor set. */
 static int build_strips(Edge *e)
@@ -236,14 +197,14 @@ static int build_strips(Edge *e)
         e->last_config_ts = res2->configTimestamp;
         XRRFreeScreenResources(res2);
     }
-    build_bounds(e);
     return n;
 }
 
-/* Read hooks/edge-state ("enabled=0|1", "gap=<px>"). Returns 1 only when
- * enabled AND fresh (<5 s old; the engine rewrites it every second while it
- * runs). Missing/stale file => 0: the extension is gone, keep strips down. */
-static int read_edge_state(const char *path, int *gap_out)
+/* Read hooks/edge-state ("enabled=0|1"; other lines are ignored). Returns 1
+ * only when enabled AND fresh (<5 s old; the engine rewrites it every second
+ * while it runs). Missing/stale file => 0: the extension is gone, keep
+ * strips down. */
+static int read_edge_state(const char *path)
 {
     struct stat st;
     if (stat(path, &st) != 0) return 0;
@@ -253,32 +214,18 @@ static int read_edge_state(const char *path, int *gap_out)
     if (!f) return 0;
     char line[128];
     int enabled = 0;
-    while (fgets(line, sizeof(line), f)) {
+    while (fgets(line, sizeof(line), f))
         if (!strncmp(line, "enabled=", 8)) enabled = (line[8] == '1');
-        else if (!strncmp(line, "gap=", 4)) {
-            int g = atoi(line + 4);
-            if (g >= 0) *gap_out = g;
-        }
-    }
     fclose(f);
     return enabled;
 }
 
-/* Apply the gate: rebuild strips when the effective width changed, map/unmap
- * on enable. Effective width = configured click width, widened to the gap
- * when the gap is larger (the whole gap must stay clickable). */
+/* Apply the gate: map/unmap the strips on enable. Width is exactly the
+ * configured value — strips stay thin ON the monitor edge, never widened
+ * into the gap or the window area. */
 static void sync_edge_state(Edge *e)
 {
-    int gap = e->width;
-    int want = read_edge_state(e->edgepath, &gap);
-
-    int want_w = e->click_px;
-    if (gap >= 2 && gap <= 64 && gap > want_w) want_w = gap;
-    if (want == 1 && want_w != e->width) {
-        if (e->verbose) fprintf(stderr, "hyprmon-edge: click width %d (gap=%d), rebuilding strips\n", want_w, gap);
-        e->width = want_w;
-        build_strips(e);
-    }
+    int want = read_edge_state(e->edgepath);
 
     if (want != e->enabled) {
         e->enabled = want;
@@ -290,111 +237,6 @@ static void sync_edge_state(Edge *e)
         XFlush(e->dpy);
         if (e->verbose)
             fprintf(stderr, "hyprmon-edge: edge clicks %s\n", want ? "ON" : "OFF");
-    }
-}
-
-/* Discover vertical monitor boundaries (b sits directly right of a) and
- * reset friction state for them. */
-static void build_bounds(Edge *e)
-{
-    free(e->bounds);
-    e->bounds = NULL;
-    e->nbounds = 0;
-
-    int nmon = 0;
-    XRRMonitorInfo *mons = XRRGetMonitors(e->dpy, e->root, True, &nmon);
-    if (!mons || nmon <= 0) { if (mons) XRRFreeMonitors(mons); return; }
-
-    e->bounds = calloc((size_t)nmon * (size_t)nmon, sizeof(Bound));
-    if (!e->bounds) { XRRFreeMonitors(mons); return; }
-
-    Window rr, cw;
-    int rx = 0, ry = 0, wx, wy;
-    unsigned int mask;
-    XQueryPointer(e->dpy, e->root, &rr, &cw, &rx, &ry, &wx, &wy, &mask);
-
-    for (int i = 0; i < nmon; i++) {
-        for (int j = 0; j < nmon; j++) {
-            XRRMonitorInfo *a = &mons[i];
-            XRRMonitorInfo *b = &mons[j];
-            if (a == b) continue;
-            if (a->x + a->width != b->x) continue; /* b directly right of a */
-            if (a->y + a->height <= b->y || b->y + b->height <= a->y) continue; /* y overlap */
-            e->bounds[e->nbounds].x0 = b->x;
-            e->bounds[e->nbounds].mode = 0;
-            e->bounds[e->nbounds].acc = 0;
-            e->bounds[e->nbounds].last_x = rx;
-            e->nbounds++;
-        }
-    }
-    XRRFreeMonitors(mons);
-    if (e->verbose && e->nbounds > 0)
-        fprintf(stderr, "hyprmon-edge: %d pointer boundar%s (fric=%dpx)\n",
-                e->nbounds, e->nbounds == 1 ? "y" : "ies", e->fric_px);
-}
-
-/* Pointer friction at monitor boundaries: crossing the edge is sticky — the
- * cursor hovers on the boundary pixel until the user has moved another
- * fric_px of motion, then releases. Single-poll jumps of >= fric_px (fast
- * flicks) pass straight through. Button-held drags are never fought. */
-static void friction_step(Edge *e)
-{
-    if (e->fric_px <= 0 || e->nbounds <= 0) return;
-
-    Window rr, cw;
-    int rx, ry, wx, wy;
-    unsigned int mask;
-    if (!XQueryPointer(e->dpy, e->root, &rr, &cw, &rx, &ry, &wx, &wy, &mask)) return;
-
-    const int btn = (mask & (Button1Mask | Button2Mask | Button3Mask |
-                             Button4Mask | Button5Mask)) != 0;
-    const int T = e->fric_px;
-
-    for (int i = 0; i < e->nbounds; i++) {
-        Bound *b = &e->bounds[i];
-        const int x0 = b->x0;
-
-        if (b->mode == 0) {
-            if (!btn) {
-                if (b->last_x < x0 && rx >= x0) {        /* entering from the left */
-                    int over = rx - (x0 - 1);           /* px past the pin (x0-1) */
-                    if (over < T) {
-                        b->mode = 1;
-                        b->acc = over;
-                        XWarpPointer(e->dpy, None, e->root, 0, 0, 0, 0, x0 - 1, ry);
-                        XFlush(e->dpy);
-                    }
-                } else if (b->last_x >= x0 && rx < x0) { /* entering from the right */
-                    int under = x0 - rx;                /* px past the pin (x0) */
-                    if (under < T) {
-                        b->mode = 2;
-                        b->acc = under;
-                        XWarpPointer(e->dpy, None, e->root, 0, 0, 0, 0, x0, ry);
-                        XFlush(e->dpy);
-                    }
-                }
-            }
-            b->last_x = rx;
-            continue;
-        }
-
-        /* Holding just short of the boundary. */
-        if (btn) { b->mode = 0; b->acc = 0; b->last_x = rx; continue; }
-
-        if (b->mode == 1) {                             /* pin at x0-1 (left monitor) */
-            if (rx < x0 - 1) { b->mode = 0; b->acc = 0; b->last_x = rx; continue; }
-            b->acc += rx - (x0 - 1);
-            if (b->acc >= T) { b->mode = 0; b->last_x = rx; continue; }
-            XWarpPointer(e->dpy, None, e->root, 0, 0, 0, 0, x0 - 1, ry);
-            XFlush(e->dpy);
-        } else { /* mode == 2: pin at x0 (right monitor) */
-            if (rx > x0) { b->mode = 0; b->acc = 0; b->last_x = rx; continue; }
-            b->acc += x0 - rx;
-            if (b->acc >= T) { b->mode = 0; b->last_x = rx; continue; }
-            XWarpPointer(e->dpy, None, e->root, 0, 0, 0, 0, x0, ry);
-            XFlush(e->dpy);
-        }
-        b->last_x = rx;
     }
 }
 
@@ -433,11 +275,10 @@ static void raise_strips(Edge *e)
 
 int main(int argc, char **argv)
 {
-    int width = 32;
-    int top = -1; /* -1 = read _NET_WORKAREA */
+    int width = 2;
+    int top = 0;  /* 0 = full screen height, panel row included */
     const char *cmdpath = NULL;
     const char *edgepath = NULL;
-    int fric_px = 12;
     int verbose = 0;
 
     for (int i = 1; i < argc; i++) {
@@ -445,15 +286,13 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--top") && i + 1 < argc) top = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--cmd") && i + 1 < argc) cmdpath = argv[++i];
         else if (!strcmp(argv[i], "--state") && i + 1 < argc) edgepath = argv[++i];
-        else if (!strcmp(argv[i], "--fric-px") && i + 1 < argc) fric_px = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--verbose")) verbose = 1;
         else {
-            fprintf(stderr, "usage: hyprmon-edge [--width N] [--top N] [--cmd PATH] [--state PATH] [--fric-px N] [--verbose]\n");
+            fprintf(stderr, "usage: hyprmon-edge [--width N] [--top N] [--cmd PATH] [--state PATH] [--verbose]\n");
             return 2;
         }
     }
-    if (fric_px < 0) fric_px = 0;
-    if (fric_px > 64) fric_px = 64;
+    if (top < 0) top = 0;
     if (width < 2) width = 2;
     if (width > 128) width = 128;
 
@@ -522,13 +361,11 @@ int main(int argc, char **argv)
     e.dpy = dpy;
     e.root = RootWindow(dpy, DefaultScreen(dpy));
     e.width = width;
-    e.click_px = width;
-    e.top = (top >= 0) ? top : workarea_top(dpy, 40);
+    e.top = top;
     e.cmdpath = cmdpath;
     e.edgepath = edgepath;
     e.verbose = verbose;
     e.enabled = -1;
-    e.fric_px = fric_px;
 
     if (build_strips(&e) <= 0) {
         XCloseDisplay(dpy);
@@ -558,31 +395,25 @@ int main(int argc, char **argv)
             }
         }
 
-        /* Pointer friction (~200 Hz). */
-        friction_step(&e);
-
-        /* Wait up to 5 ms for X activity (signals interrupt select). */
+        /* Wait up to 100 ms for X activity (signals interrupt select). */
         fd_set fds;
         FD_ZERO(&fds);
         FD_SET(fd, &fds);
         struct timeval tv;
         tv.tv_sec = 0;
-        tv.tv_usec = 5000;
+        tv.tv_usec = 100000;
         int r = select(fd + 1, &fds, NULL, NULL, &tv);
         if (r < 0) {
             if (errno == EINTR) continue;
             break;
         }
 
-        /* Apply the edge-click gate (enabled + gap width) ~every 100 ms. */
-        if (++tick % 20 == 0) {
-            sync_edge_state(&e);
-            /* Keep the strips on top even if the WM sank them in between. */
-            if (e.enabled) raise_strips(&e);
-        }
+        /* Apply the edge-click gate + keep strips raised (~every 100 ms). */
+        sync_edge_state(&e);
+        if (e.enabled) raise_strips(&e);
 
         /* Re-check monitors ~every 400 ms (dock/undock, resolution changes). */
-        if (tick % 80 == 0)
+        if (++tick % 4 == 0)
             check_monitors(&e);
     }
 

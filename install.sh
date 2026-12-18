@@ -160,7 +160,8 @@ remove_translations() {
 }
 
 # ---- edge-click helper (optional C component) ----
-# hyprmon-edge: screen-edge click strips + monitor-boundary pointer friction.
+# hyprmon-edge: 2px screen-edge click strips, full screen height (the strip
+# sits on the monitor boundary itself, so the pointer's edge stop is the aim).
 # Built into ~/.local/bin; its autostart entry points it at this engine's
 # hooks dir. The engine's JS half (focus-edge action + edge-state gate) is
 # always installed — without the helper the strips simply don't exist and
@@ -211,8 +212,8 @@ install_edge_helper() {
 [Desktop Entry]
 Type=Application
 Name=omarchy-scrolling-tile edge focus
-Comment=Screen-edge click focus zones + monitor boundary friction
-Exec=$BIN_DIR/hyprmon-edge --fric-px 24 --cmd $CFG_HOME/$UUID/hooks/command.json
+Comment=Screen-edge click focus zones
+Exec=$BIN_DIR/hyprmon-edge --cmd $CFG_HOME/$UUID/hooks/command.json
 Terminal=false
 X-GNOME-Autostart-enabled=true
 EOF
