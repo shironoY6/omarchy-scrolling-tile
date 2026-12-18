@@ -174,8 +174,9 @@ function minOnscreenBandPx(width) {
 // between them) and leaves each parked window a thin ghost LANE flush at
 // the strip end, so the leftover lands BEYOND the strip end instead of
 // inside the strip.
-//   - the anchor window keeps its exact x; gaps close toward it from both
-//     sides (a parked cell after the anchor moves nothing);
+//   - the anchor window keeps its exact FRAME x (v0.749: the caller's
+//     offset already folds in the gap inset of the anchor's cell); gaps close
+//     toward it from both sides (a parked cell after the anchor moves nothing);
 //   - survivor widths are kept exactly (the no-stretch rule);
 //   - a lane is CLAMPED into the strip's monitor band (v0.746): one that
 //     would dangle past the edge keeps its on-band part; only a lane with
@@ -234,17 +235,19 @@ function packCollapseParked(o) {
     if (isFinite(loOff) && isFinite(hiOff) && loOff <= hiOff) off = Math.max(loOff, Math.min(hiOff, off));
     const rects = Object.create(null);
     const survIdx = [];
-    // PINS are never gap-padded (their resolved rect is sacred — the seam
-    // lands on the neighbours). Callers list them in noPadKeys.
-    const noPad = o.noPadKeys || null;
+    // v0.749: EVERY survivor cell is gap-inset. The caller's widths are CELL
+    // widths that already carry each window's seam share (reposition's
+    // pinCellWidth mirrors keptCellWidth for remembered frames), so frames
+    // render at their remembered widths exactly AND every adjacent pair gets
+    // a full innerGap seam. (The old noPadKeys exemption emitted pin cells
+    // RAW — pin↔pin pairs sat flush: the live "the gap between windows are
+    // gone", 2026-12-18.)
     for (let j = 0; j < n; j++) {
         const kS = String(keys[j]);
         if (parkSet.has(kS)) continue;
         survIdx.push(j);
         const raw = { x: wa.x + (cum[j] - off), y: wa.y, width: cellW[j], height: wa.height };
-        rects[kS] = (noPad && noPad.has(kS))
-            ? raw
-            : applyInnerGapsToRect(raw, wa, innerGap);
+        rects[kS] = applyInnerGapsToRect(raw, wa, innerGap);
     }
     // LIVE-HANG survivors may legitimately cross the work-area edge — the
     // caller lists them in crossOkKeys (mirrors its own hang predicate);
@@ -1612,9 +1615,12 @@ function computeRepositionLayout(opts) {
     // the strip CONTIGUOUS in strip order (every survivor separated by
     // exactly one innerGap seam) and uses the memories only three ways:
     //   - ORDER: the strip order (keysInOrder) decides the pack order;
-    //   - WIDTH: a validated pin contributes its remembered width (the
-    //     overrides table and honest realized frames may widen it — widths
-    //     are never shrunk below the remembered one);
+    //   - WIDTH: a validated pin contributes its remembered width as a
+    //     CELL that carries its own innerGap seam share (v0.749 — the frame
+    //     renders at exactly the remembered width, and the seam between any
+    //     two survivors is a full innerGap; the overrides table and honest
+    //     realized frames may widen cells, and widths are never shrunk
+    //     below the remembered one);
     //   - PAN: one anchor window keeps its fav x EXACTLY and the whole pack
     //     pans by that offset. The anchor is the DROP WINNER (the most
     //     recent drop or activation — v0.736's rule survives: the newest
@@ -1648,6 +1654,20 @@ function computeRepositionLayout(opts) {
         return Math.max(minW, rw + padL + padR);
     };
 
+    // v0.749: THE PIN'S CELL CARRIES ITS SEAM. A remembered frame was
+    // realized gap-padded, so the cell that reproduces it exactly under the
+    // gap-inset emission is the frame PLUS the padding applyInnerGapsToRect()
+    // takes back (same edge-touch rule as keptCellWidth) — but with NO minW
+    // clamp: a valid memory is never clamped. Feeding the raw frame width as
+    // the cell width and emitting it RAW (v0.745) made pin frames exact but
+    // left pin↔pin pairs FLUSH and pin↔neighbour pairs HALF-seamed — the
+    // live "the gap between windows are gone" once every window had memory.
+    const pinCellWidth = (p) => {
+        const padL = (Math.abs(p.x - wa.x) <= EPS) ? 0 : gapHalfA;
+        const padR = (Math.abs((p.x + p.width) - (wa.x + wa.width)) <= EPS) ? 0 : gapHalfB;
+        return p.width + padL + padR;
+    };
+
     // Remembered even-split space between validated favs, per gap of
     // consecutive unpinned windows in strip order (the pre-pack run-space
     // notion, computed straight from the memories, replaces the old walk).
@@ -1679,7 +1699,7 @@ function computeRepositionLayout(opts) {
     for (let j = 0; j < n; j++) {
         const k = keyStr[j];
         let wpx = 0;
-        if (pins[k]) wpx = pins[k].width; // remembered width EXACT — minW clamps computed widths, never a valid memory
+        if (pins[k]) wpx = pinCellWidth(pins[k]); // remembered width EXACT (as a seam-carrying cell, v0.749) — minW clamps computed widths, never a valid memory
         else {
             const ow = Math.floor(Number(overrides ? overrides[k] : 0));
             if (Number.isFinite(ow) && ow > 0) wpx = ow;
@@ -1742,7 +1762,7 @@ function computeRepositionLayout(opts) {
         const cross = [];
         const slides = [];
         const parks = [];
-        let aKey = null, packedOff = null, anchorFavX = null;
+        let aKey = null, packedOff = null, anchorFavX = null, anchorPadL = 0;
         for (let guard = 0; guard <= n; guard++) {
             let aKey2 = anchorOv ? anchorOv.key
                 : (dropWinner && !ps.has(dropWinner) ? dropWinner : null);
@@ -1751,9 +1771,17 @@ function computeRepositionLayout(opts) {
             if (!aKey2) break; // nothing left to anchor the pan
             const aj = keyStr.indexOf(aKey2);
             const ax = anchorOv ? anchorOv.x : pins[aKey2].x;
+            // v0.749: the anchor's FRAME must land on its fav x — emission
+            // gap-insets every cell, so a pinned anchor's CELL starts padL
+            // left of the fav x (same remembered-edge rule pinCellWidth
+            // used). A memory-less anchor (the v0.747 reveal flush) is a
+            // CELL anchor: its flush target is already a cell position.
+            const aPin = pins[aKey2] || null;
+            const aPadL = (aPin && Math.abs(aPin.x - wa.x) > EPS) ? gapHalfA : 0;
             // Strip coordinates: cell_x(j) = wa.x + cumOf(j) - off; the anchor
-            // keeps its fav x, so solve off from cell_x(aj) === ax.
-            const off = wa.x + cumOf(aj, ps) - ax;
+            // keeps its fav x (its frame), so solve off from
+            // cell_x(aj) === ax - aPadL.
+            const off = wa.x + cumOf(aj, ps) - (ax - aPadL);
             let bad = -1;
             for (let j = 0; j < n; j++) {
                 const k = keyStr[j];
@@ -1764,7 +1792,7 @@ function computeRepositionLayout(opts) {
                 // classify pass below decides hang-vs-park for what remains.
                 if (cx + widths[j] <= viewL - EPS || cx >= viewR + EPS) { bad = j; break; }
             }
-            if (bad < 0) { aKey = aKey2; packedOff = off; anchorFavX = ax; break; }
+            if (bad < 0) { aKey = aKey2; packedOff = off; anchorFavX = ax; anchorPadL = aPadL; break; }
             ps.add(keyStr[bad]);   // violators park (pinParks below keeps order-stable names)
         }
         for (const k of ps) parks.push(k);
@@ -1791,11 +1819,14 @@ function computeRepositionLayout(opts) {
                 continue;
             }
             const raw = { x: cx, y: wa.y, width: cw, height: wa.height };
-            // A validated pin keeps its fav y/height and is NEVER gap-padded
-            // (the pin rect is sacred; seams land on the neighbours).
-            const pr = pins[k]
-                ? (raw.y = pins[k].y, raw.height = pins[k].height, raw)
-                : applyInnerGapsToRect(raw, wa, innerGap);
+            // v0.749: EVERY rect is the gap-inset cell — the pin's cell
+            // carries its own seam (pinCellWidth), so frames render at the
+            // remembered widths exactly and the seam between any adjacent
+            // pair is a FULL innerGap (v0.745 emitted pin cells RAW and
+            // pin↔pin pairs sat flush). A validated pin keeps its fav
+            // y/height (sacred, never padded on the vertical axis).
+            const pr = applyInnerGapsToRect(raw, wa, innerGap);
+            if (pins[k]) { pr.y = pins[k].y; pr.height = pins[k].height; }
             rects[k] = pr;
             if (pr.x < viewL - EPS || pr.x + pr.width > viewR + EPS) {
                 // With NO monitor mirror the topology is unknown — stay a
@@ -1807,13 +1838,13 @@ function computeRepositionLayout(opts) {
                 else { extraPark.add(k); delete rects[k]; }
             }
             const orig = pins[k];
-            if (orig && orig.x !== cx) slides.push(`${k}:${orig.x}->${cx}`);
+            if (orig && orig.x !== pr.x) slides.push(`${k}:${orig.x}->${pr.x}`); // FRAME x (v0.749)
         }
         for (const k of extraPark) {
             ps.add(k);
             if (parks.indexOf(k) < 0) parks.push(k);
         }
-        return { parkSet: ps, packedOff, anchorKey: aKey, anchorFavX, rects, cross, slides, parks };
+        return { parkSet: ps, packedOff, anchorKey: aKey, anchorFavX, anchorPadL, rects, cross, slides, parks };
     };
 
     let sol = solvePack(null);
@@ -1886,7 +1917,10 @@ function computeRepositionLayout(opts) {
         let collapseOff = packedOff;
         if (sol.anchorKey && Number.isFinite(sol.anchorFavX)) {
             const cumZ = cumOf(keyStr.indexOf(sol.anchorKey), sol.parkSet);
-            collapseOff = wa.x + cumZ - sol.anchorFavX;
+            // v0.749: same frame-vs-cell anchor solve as solvePack — the
+            // collapse re-emits rects, so its offset must keep the anchor's
+            // FRAME (not its now-wider cell) on the fav x.
+            collapseOff = wa.x + cumZ - (sol.anchorFavX - sol.anchorPadL);
         }
         const r5 = packCollapseParked({
             keys, workArea: wa, widths, innerGap,
@@ -1895,7 +1929,6 @@ function computeRepositionLayout(opts) {
             anchorIdx: sol.anchorKey ? keyStr.indexOf(sol.anchorKey) : -1,
             offset: collapseOff, rects: out.rectByKey, sides: sideOf,
             crossOkKeys: new Set(out.crossingKeys.map(String)),
-            noPadKeys: new Set(Object.keys(pins)),
             offsetParksHandled: true, // packedOff was solved over the park-zeroed cum
         });
         if (r5.ok) {

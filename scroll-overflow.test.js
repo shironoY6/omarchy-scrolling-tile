@@ -1957,27 +1957,95 @@ test('reposition: pin at an edge puts every window on the other side', () => {
     assert.deepStrictEqual(rectOf(rightPinned, 'w2'), { x: 1280, y: 0, width: 640, height: 1040 });
 });
 
-test('reposition: inner gap pads the neighbours, never the pin', () => {
+test('reposition: v0.749 pins carry their own seam — full innerGap everywhere', () => {
     const res = reposition({
         winKeys: ['w0', 'w1', 'w2'],
         pinnedKey: 'w1',
         pinnedRect: { x: 500, y: 0, width: 600, height: 1040 },
         innerGap: 18,
     });
-    // Pin untouched: the dropped rect is sacred.
+    // Pin renders at its remembered rect EXACTLY — as a seam-carrying cell.
     assert.deepStrictEqual(rectOf(res, 'w1'), { x: 500, y: 0, width: 600, height: 1040 });
-    // w0 touches the left/top/bottom work-area edges: only its inner (right)
-    // edge is padded (ceil(18/2) = 9).
-    assert.deepStrictEqual(rectOf(res, 'w0'), { x: 0, y: 0, width: 491, height: 1040 });
-    // w2 touches the right edge: only its inner (left) edge is padded.
-    assert.deepStrictEqual(rectOf(res, 'w2'), { x: 1109, y: 0, width: 811, height: 1040 });
+    // w0 touches the left work-area edge: no left pad, and a FULL 18px seam
+    // to the pin (500 - 482 = 18). Pre-v0.749 this was 491 (half seam).
+    assert.deepStrictEqual(rectOf(res, 'w0'), { x: 0, y: 0, width: 482, height: 1040 });
+    // w2 touches the right edge: 1118 - (500+600) = 18 seam, flush at 1920.
+    assert.deepStrictEqual(rectOf(res, 'w2'), { x: 1118, y: 0, width: 802, height: 1040 });
+});
+
+test('reposition v0.749: ALL-PINNED strip — every pair keeps a full innerGap', () => {
+    // The live regression (2026-12-18 "the gap between windows are gone"):
+    // every dragged window has a memory, so EVERY seam went through the old
+    // raw-pin emission and the strip packed FLUSH. Every adjacent pair must
+    // be separated by exactly innerGap, and every frame must render at its
+    // remembered width EXACTLY (cells carry the seam share instead).
+    const wa = { x: 0, y: 0, width: 1920, height: 1040 };
+    const pins = {
+        A: { x: 100, y: 0, width: 400, height: 1040 },
+        B: { x: 600, y: 0, width: 500, height: 1040 },
+        C: { x: 1200, y: 0, width: 600, height: 1040 },
+    };
+    const res = computeRepositionLayout({
+        winKeys: ['A', 'B', 'C'], workArea: wa, innerGap: 18, minWidth: 120,
+        pinsByKey: pins,
+    });
+    assert.ok(res);
+    const ra = rectOf(res, 'A'), rb = rectOf(res, 'B'), rc = rectOf(res, 'C');
+    // Anchor (A, first pin / drop-winner rule) keeps its fav x EXACTLY...
+    assert.strictEqual(ra.x, 100);
+    // ...remembered widths render EXACTLY for every pin...
+    assert.deepStrictEqual([ra.width, rb.width, rc.width], [400, 500, 600]);
+    // ...and both seams are a FULL innerGap, never 0 and never 9.
+    assert.strictEqual(rb.x - (ra.x + ra.width), 18);
+    assert.strictEqual(rc.x - (rb.x + rb.width), 18);
+    // No overlaps anywhere.
+    assert.ok(rb.x >= ra.x + ra.width && rc.x >= rb.x + rb.width);
+});
+
+test('reposition v0.749: pin-to-pin seam is full even when the anchor is not first', () => {
+    // Drop winner B anchors the pan at its fav x; A and C pack around it,
+    // each keeping its remembered width and a full seam to both sides.
+    const wa = { x: 0, y: 0, width: 1920, height: 1040 };
+    const res = computeRepositionLayout({
+        winKeys: ['A', 'B', 'C'], workArea: wa, innerGap: 18, minWidth: 120,
+        pinsByKey: {
+            A: { x: 100, y: 0, width: 400, height: 1040 },
+            B: { x: 600, y: 0, width: 500, height: 1040 },
+            C: { x: 1200, y: 0, width: 600, height: 1040 },
+        },
+        dropWinnerKey: 'B',
+    });
+    assert.ok(res);
+    assert.strictEqual(rectOf(res, 'B').x, 600); // anchor frame EXACT
+    assert.strictEqual(rectOf(res, 'A').width, 400);
+    assert.strictEqual(rectOf(res, 'C').width, 600);
+    assert.strictEqual(rectOf(res, 'B').x - (rectOf(res, 'A').x + 400), 18);
+    assert.strictEqual(rectOf(res, 'C').x - (600 + 500), 18);
+});
+
+test('reposition v0.749: a pin flush at the work-area edge stays flush, no phantom pad', () => {
+    // The remembered frame touching wa.x contributes NO left padding — the
+    // cell starts AT the edge and the frame lands flush, seam only inward.
+    const wa = { x: 1938, y: 60, width: 1884, height: 1002 };
+    const res = computeRepositionLayout({
+        winKeys: ['P', 'Q'], workArea: wa, innerGap: 18, minWidth: 120,
+        pinsByKey: {
+            P: { x: 1938, y: 60, width: 469, height: 1002 }, // live Home rect
+            Q: { x: 2407, y: 60, width: 974, height: 1002 }, // live OC rect (flush — the bug)
+        },
+    });
+    assert.ok(res);
+    const rp = rectOf(res, 'P'), rq = rectOf(res, 'Q');
+    assert.deepStrictEqual(rp, { x: 1938, y: 60, width: 469, height: 1002 }); // anchor, exact
+    assert.strictEqual(rq.width, 974);
+    assert.strictEqual(rq.x - (1938 + 469), 18); // was 0 (flush) pre-v0.749
 });
 
 test('reposition: realized widths are un-padded — kept width survives repeated runs (v0.725)', () => {
-    // The realistic feedback: a neighbour applied at cell (900, 310) with
-    // innerGap 18 realizes frame (909, 292) — 9px padding on both inner
-    // edges. The reposition must reconstruct cell 310 from that frame, so
-    // the applied frame stays 292. Feeding the RAW frame width as the cell
+    // The realistic feedback: a neighbour's cell lands at 881 with innerGap
+    // 18, realizing frame (890, 292) — 9px padding on both inner edges. The
+    // reposition must reconstruct cell 310 from that frame (keptCellWidth),
+    // so the applied frame stays 292. Feeding the RAW frame width as the cell
     // width would plan 292 and apply 274 — shaving 18px off EVERY reposition
     // run (the shrink feedback loop computeScrollLayout fixed in v0.698).
     const opts = {
@@ -1989,20 +2057,23 @@ test('reposition: realized widths are un-padded — kept width survives repeated
     let res = reposition(Object.assign({}, opts, {
         realizedByKey: { w0: { x: 909, y: 0, width: 292, height: 1040 } },
     }));
-    assert.deepStrictEqual(rectOf(res, 'w0'), { x: 899, y: 0, width: 292, height: 1040 });
+    // v0.749: the pin's cell carries its seam, so w0's frame sits 18px full
+    // seam left of the pin frame: (890, 292), pin frame still exact at 1200.
+    assert.deepStrictEqual(rectOf(res, 'w0'), { x: 890, y: 0, width: 292, height: 1040 });
     // Feed the applied rect back: the second run must be a fixed point.
     res = reposition(Object.assign({}, opts, {
         realizedByKey: { w0: rectOf(res, 'w0') },
     }));
-    assert.deepStrictEqual(rectOf(res, 'w0'), { x: 899, y: 0, width: 292, height: 1040 });
+    assert.deepStrictEqual(rectOf(res, 'w0'), { x: 890, y: 0, width: 292, height: 1040 });
 });
 
 test('reposition: un-padded kept width overhangs as a sliver, not a squeeze (v0.725)', () => {
     // Neighbour cell 700 realized as frame 682 (gap 18). Against only 400px
-    // of left space the kept cell must OVERHANG: rect (-300, 700) still
-    // intersects the view, so it stays placed, applies at (-291, 682) and is
-    // reported crossing — the engine minimizes it and ghosts the visible
-    // sliver. It is never squeezed into the side, never parked.
+    // of left space the kept cell must OVERHANG: rect (-309, 700) still
+    // intersects the view, so it stays placed, applies at (-300, 682) — a
+    // FULL 18px seam to the pin frame at 400 — and is reported crossing; the
+    // engine minimizes it and ghosts the visible sliver. It is never squeezed
+    // into the side, never parked.
     const res = reposition({
         winKeys: ['w0', 'w1'],
         pinnedKey: 'w1',
@@ -2012,7 +2083,7 @@ test('reposition: un-padded kept width overhangs as a sliver, not a squeeze (v0.
     });
     assert.deepStrictEqual(res.offscreenKeys, []);
     assert.deepStrictEqual(res.crossingKeys, ['w0']);
-    assert.deepStrictEqual(rectOf(res, 'w0'), { x: -291, y: 0, width: 682, height: 1040 });
+    assert.deepStrictEqual(rectOf(res, 'w0'), { x: -300, y: 0, width: 682, height: 1040 });
 });
 
 test('reposition: unusable input declines with null', () => {
@@ -2265,31 +2336,32 @@ test('reposition v0.745: the live activate-repack — survivors unmoved, lane fl
         ghostSliverPx: 72,
     });
     assert.ok(res);
-    // Nemo (drop winner) and OC hold their exact planned frames.
+    // Nemo (drop winner) holds its exact planned frame; OC shifts 9px right
+    // so the pin↔neighbour seam is a FULL innerGap (v0.749).
     assert.deepStrictEqual(res.rectByKey['6'], { x: 1938, y: 60, width: 629, height: 1002 });
-    assert.deepStrictEqual(res.rectByKey['5'], { x: 2576, y: 60, width: 707, height: 1002 });
+    assert.deepStrictEqual(res.rectByKey['5'], { x: 2585, y: 60, width: 707, height: 1002 });
     // Brave (1149 wide at 3292): only 548px would stay on mon1 — not
     // hangable -> parks; its frame copies the surviving neighbour.
     assert.deepStrictEqual(res.rectByKey['1'], res.rectByKey['5']);
     assert.deepStrictEqual(res.offscreenKeys, ['1']);
     assert.deepStrictEqual(res.crossingKeys, []);
     assert.deepStrictEqual(res.collapsedKeys, ['1']);
-    // The ghost lane: one innerGap seam after OC's frame, fully on mon1,
-    // overlapping no survivor.
+    // The ghost lane: one FULL innerGap seam after OC's frame (3292+18=3310),
+    // fully on mon1, overlapping no survivor.
     const lane = res.ghostLaneByKey['1'];
     assert.ok(lane, 'lane emitted for the collapsed slot');
     assert.strictEqual(lane.y, 60);
     assert.strictEqual(lane.height, 1002);
     assert.ok(lane.x >= res.rectByKey['5'].x + res.rectByKey['5'].width);
     assert.ok(lane.x + lane.width <= 3840);
-    assert.strictEqual(lane.x, 3301);
+    assert.strictEqual(lane.x, 3310);
     assert.strictEqual(lane.width, 54); // 72 minus the gap padding
 });
 
 test('reposition v0.745: a hangable crossing survives the pack (no collapse, no lane)', () => {
-    // Same live strip, Brave only 900 wide: 3292..4192 keeps 548px on mon1
-    // (> half) and touches no neighbour -> live hang, cell stays in the
-    // width budget.
+    // Same live strip, Brave only 900 wide: cell 3301..4201 realizes the
+    // frame 3310..4192 — 530px stays on mon1 (> half) and it touches no
+    // neighbour -> live hang, cell stays in the width budget.
     const wa = { x: 1938, y: 60, width: 1884, height: 1002 };
     const res = computeRepositionLayout({
         winKeys: ['6', '5', '1'],
@@ -2306,7 +2378,7 @@ test('reposition v0.745: a hangable crossing survives the pack (no collapse, no 
     assert.deepStrictEqual(res.offscreenKeys, []);
     assert.deepStrictEqual(res.collapsedKeys, []);
     assert.strictEqual(Object.keys(res.ghostLaneByKey).length, 0);
-    assert.deepStrictEqual(res.rectByKey['1'], { x: 3301, y: 60, width: 882, height: 1002 });
+    assert.deepStrictEqual(res.rectByKey['1'], { x: 3310, y: 60, width: 882, height: 1002 });
 });
 
 // v0.738 -> v0.745: PHYSICAL MONITOR BOUNDS. A cell whose on-monitor slice
@@ -2391,14 +2463,15 @@ test('reposition v0.746: ANCHOR RE-SOLVE — the dropped window keeps its fav x,
     // The three drops from the live bug report (17:11:40/53/58). Pre-v0.746
     // ALL THREE put OC at 1938 (the clamp floor) no matter where it landed.
     const cases = [
-        { pinX: 2327, braveX: 3046, laneX: 2264, laneW: 54 },
-        { pinX: 1979, braveX: 2698, laneX: 1920, laneW: 50 }, // clamped lane — see the next test
-        { pinX: 2312, braveX: 3031, laneX: 2249, laneW: 54 },
+        { pinX: 2327, braveX: 3055, laneX: 2255, laneW: 54 },
+        { pinX: 1979, braveX: 2707, laneX: 1920, laneW: 41 }, // clamped lane — see the next test
+        { pinX: 2312, braveX: 3040, laneX: 2240, laneW: 54 },
     ];
     for (const c of cases) {
         const res = liveDrop746(c.pinX);
         assert.ok(res, `plan exists for drop@${c.pinX}`);
-        // The anchor keeps its fav rect EXACTLY (pin: no gap padding, fav y/height).
+        // The anchor keeps its fav rect EXACTLY (v0.749: the pin's CELL is
+        // wider by its seam share, but the FRAME lands on fav x).
         assert.deepStrictEqual(rectOf(res, '5'),
             { x: c.pinX, y: 58, width: 710, height: 994 },
             `drop@${c.pinX}: the anchor must NOT drift (pre-v0.746 it froze at 1938)`);
@@ -2424,7 +2497,8 @@ test('reposition v0.746: ANCHOR RE-SOLVE — the dropped window keeps its fav x,
 
 test('reposition v0.746: LANE CLAMP — an edge-pinned anchor still gets an on-monitor ghost lane', () => {
     // Drop@1979: OC sits 41px from the view-left edge, so Nemo's natural
-    // 72px left lane (1907..1979) dangles 13px past the monitor edge.
+    // 54px left lane (1889..1961 — a full seam before the anchor's cell)
+    // dangles 31px past the monitor edge.
     // Pre-v0.746 laneOK rejected it entirely and the engine fell back to a
     // frame-based ghost AT THE ANCHOR'S POSITION (the "ghost overlaps OC"
     // complaint). v0.746 clamps the lane into the monitor band: the marker
@@ -2432,7 +2506,7 @@ test('reposition v0.746: LANE CLAMP — an edge-pinned anchor still gets an on-m
     const res = liveDrop746(1979);
     const lane = res.ghostLaneByKey['4'];
     assert.ok(lane, 'the dangling lane clamps instead of vanishing');
-    assert.deepStrictEqual(lane, { x: 1920, y: 60, width: 50, height: 1002 });
+    assert.deepStrictEqual(lane, { x: 1920, y: 60, width: 41, height: 1002 });
     // The clamp only ever shrinks the lane INTO the band — it never grows
     // past the anchor and never covers a survivor. (A lane that is FULLY
     // off the band clamps to zero width and laneOK still rejects it — the

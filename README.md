@@ -49,7 +49,11 @@ ghost sliver to switch into the window partially outside.
   drop or activation (activation is drop-equivalent), else the first valid
   memory — holds its remembered x exactly; every other window abuts its
   strip neighbour, sliding with the pan if its own memory disagrees
-  (pinSlides). Widths are remembered EXACT (fav width, else a learned width
+  (pinSlides). EVERY neighbour pair in the pack — including pairs where both
+  windows hold memories — is separated by exactly one innerGap seam (v0.749:
+  a remembered width becomes a cell that carries its own seam share, so the
+  frame renders at the remembered width while the seam stays full).
+  Widths are remembered EXACT (fav width, else a learned width
   override, else the realized frame width un-padded; only windows with none
   of these split their run's remembered space evenly) — nothing ever
   stretches, and corrupt memories are evicted, not honored. Memories that
