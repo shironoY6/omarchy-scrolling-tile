@@ -1556,6 +1556,14 @@ class Engine {
             const isFocus = (focusKey === k);
             const isOffscreen = offscreenSet.has(k);
             const isCrossing = crossingSet.has(k);
+            // v0.740: does the planned rect still PAINT on the physical
+            // monitor? (The monitor runs past the work-area view; a slot can
+            // be off-VIEW and still show a slice on-screen.) Any minimized
+            // slot with such a slice keeps a clipped ghost sliver — the
+            // sliver is the window's only visible marker off-view.
+            const rectOverlapsClip = !!clip
+                && rect.x < clip.x + clip.width && rect.x + rect.width > clip.x
+                && rect.y < clip.y + clip.height && rect.y + rect.height > clip.y;
             // v0.727: LIVE HANG. A crossing slot whose strict MAJORITY stays
             // inside this strip's own MONITOR — and whose overhang does not
             // reach into ANOTHER monitor — is not minimized: the real window
@@ -1574,7 +1582,14 @@ class Engine {
                 this.#restoreEngineMinimized(k, w);
             } else if (engineMin && needsMinimize) {
                 // Still hanging: stay minimized. Refresh the ghost for crossing
-                // slots; parked/off-view slots have no visible slice — no ghost.
+                // slots. v0.740: PARKED/off-view slots keep their sliver too
+                // whenever the planned rect still has an ON-MONITOR slice —
+                // the work-area clip hides it, but the monitor runs past the
+                // work-area edge, and without the ghost the window lost its
+                // only visible marker (observed: Alt+Tab past Nemo re-parked
+                // it and the left-edge sliver vanished — "not always there
+                // when there should be one"). Only rects fully off the
+                // monitor have nothing to mark.
                 // v0.728: EXCEPT when the user is mid-restore (taskbar click,
                 // Alt+Tab): Muffin applies unminimize asynchronously, so the
                 // stale minimized flag here must not hard-re-assert the hide —
@@ -1582,7 +1597,7 @@ class Engine {
                 // minimized it, repeatedly. Arm a short recheck: if the window
                 // comes back, it wins (reconcile + retile + activation target).
                 if (this.#activationIsIntentional()) this.#armEngineMinRecheck(k);
-                if (!isOffscreen) this.#refreshGhostForRect(k, w, rect, clip);
+                if (!isOffscreen || rectOverlapsClip) this.#refreshGhostForRect(k, w, rect, clip);
                 else this.#ghosts.destroy(k);
                 continue;
             }
@@ -1627,7 +1642,8 @@ class Engine {
                             `rect=${Math.round(rect.x)},${Math.round(rect.y)} ${rect.width}x${rect.height} ` +
                             `focus=${focusKey} engineMin=${engineMin}`);
                     }
-                    this.#minimizeEngineWindow(k, w, rect, wa, !isOffscreen, clip);
+                    this.#minimizeEngineWindow(k, w, rect, wa,
+                        (!isOffscreen || rectOverlapsClip), clip);
                     continue; // no geometry apply — it is hidden
                 }
                 if (!engineMin) {

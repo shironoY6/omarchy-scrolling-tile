@@ -88,7 +88,9 @@ ghost sliver to switch into the window partially outside.
   instead of hiding content in the dead zone beyond the screen. A park
   stamps the window's current width as an override first, so the width
   survives the park — Muffin clamps frames at unminimize, and the planner
-  keeps the stamped width instead of the clamped lie. A forced
+  keeps the stamped width instead of the clamped lie. A parked slot keeps
+  a clipped sliver whenever its planned rect still paints on the monitor
+  (v0.740) — off-view never means invisible. A forced
   recompute that reproduces the remembered plan exactly (same order,
   offset, off-view and crossing sets) is skipped — the layout stands and
   the ghost slots stop churning.
