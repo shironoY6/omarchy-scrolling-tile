@@ -85,7 +85,10 @@ ghost sliver to switch into the window partially outside.
   taken from). Runs placed around pins never grow PAST the physical
   monitor edge: a window whose on-monitor slice would be under half its
   width parks (minimized, memory kept, back via taskbar/Alt+Tab/edge)
-  instead of hiding content in the dead zone beyond the screen. A forced
+  instead of hiding content in the dead zone beyond the screen. A park
+  stamps the window's current width as an override first, so the width
+  survives the park — Muffin clamps frames at unminimize, and the planner
+  keeps the stamped width instead of the clamped lie. A forced
   recompute that reproduces the remembered plan exactly (same order,
   offset, off-view and crossing sets) is skipped — the layout stands and
   the ghost slots stop churning.

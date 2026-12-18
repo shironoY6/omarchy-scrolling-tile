@@ -1224,21 +1224,14 @@ class Engine {
             // stacking on top of an older fav position.
             let dropWinnerKey = (monStHere && monStHere.pin && pinsByKey[String(monStHere.pin.key)])
                 ? String(monStHere.pin.key) : null;
-            // v0.738: ANY deliberate activation of a memory-having window is
-            // drop-equivalent (spec: "with memory to the fav pos") — not just
-            // the ghost click, which already claims. An Alt+Tab / taskbar /
-            // Super+arrows activation of a favourited window re-stamps the
-            // pin mirror from its coords so the reveal lands at the fav rect
-            // and the neighbours slide/park around it.
-            if (focusK && pinsByKey[String(focusK)] && dropWinnerKey !== String(focusK)
-                && this.#activationTargetKey === String(focusK)
-                && this.#activationTargetUntil > Date.now()) {
-                this.#claimDropWinner(ws, mon, focusK);
-                if (monStHere && monStHere.pin && String(monStHere.pin.key) === String(focusK))
-                    dropWinnerKey = String(focusK);
-                if (this.#sdBool('debugRetileLog', false))
-                    global.log(`tile-DBG claim-on-activate mon=${mon} ws=${ws} key=${focusK}`);
-            }
+            // v0.738/v0.739: ANY deliberate activation of a memory-having
+            // window is drop-equivalent (spec: "with memory to the fav pos").
+            // The claim itself runs in onFocusChanged (the moment activation
+            // is known — a debounced retile could never see the target marker,
+            // which onFocusChanged clears synchronously; the v0.738 claim
+            // here was dead code, keyboard/taskbar activations kept falling
+            // to whatever pin was newest). By here the mirror already names
+            // the winner and the initialization above reads it.
             const pinActive = Object.keys(pinsByKey).length > 0 && !pushKey;
             let pinPlan = null;
             let pinYielded = false;
@@ -1608,6 +1601,27 @@ class Engine {
             }
             if (needsMinimize && wu.canMinimize(w)) {
                 if (!wu.isMinimized(w)) {
+                    // v0.739: WIDTH SURVIVES THE PARK. #minimizeEngineWindow
+                    // snaps the window onto its slot before hiding it, and
+                    // Muffin CLAMPS the frame at unminimize when that frame
+                    // hung past the screen edge — either way the width the
+                    // planner sees after a restore is a lie (observed: Brave
+                    // 1461 -> 364 -> 518 across park cycles). Stamp the REAL
+                    // frame width as the cell-width override now, while the
+                    // frame is still the user's arrangement. A learned
+                    // override (resize) wins over this one; a window already
+                    // minimized by the engine has a fake frame and is skipped.
+                    if (!engineMin && !this.#engineMinimizedKeys.has(k)
+                        && snap.monSt && snap.monSt.widths && snap.monSt.widths[k] === undefined) {
+                        try {
+                            const fr0 = w.get_frame_rect();
+                            if (fr0 && fr0.width > 0) {
+                                snap.monSt.widths[k] = Math.max(1,
+                                    Math.floor(fr0.width) + Math.max(0, Math.floor(snap.innerGap || 0)));
+                                this.#save('park-width-override');
+                            }
+                        } catch (e) {}
+                    }
                     if (this.#sdBool('debugRetileLog', false)) {
                         global.log(`tile-DBG minimize key=${k} (${isOffscreen ? 'offscreen' : 'crossing'}) ` +
                             `rect=${Math.round(rect.x)},${Math.round(rect.y)} ${rect.width}x${rect.height} ` +
