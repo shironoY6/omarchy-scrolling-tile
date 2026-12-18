@@ -41,38 +41,38 @@ ghost sliver to switch into the window partially outside.
   grab left it at; the neighbours are placed end-to-end around it, so its new
   width pushes them away (earlier windows left, later windows right). A live
   MOVE grab skips the retile; the drop settles the layout.
-- Manual reposition: a plain title-bar drag records the window's coords —
-  the dropped rect, clamped to the work area (dropped y/height kept) — in a
-  per-monitor, per-window table. EVERY valid entry is honoured at once
-  (v0.734 multi-pin): pinned windows sit at their remembered rects exactly
-  and only the UNPINNED windows reflow around them in strip order — runs
-  before a pin grow left, runs after it grow right — KEEPING their widths
-  (learned width override, else their realized frame width; only windows
-  with neither split the leftover evenly). No stretching: an undershooting
-  run leaves its gap at the outer edge, an overflowing run keeps its
-  widths. A remembered position that does not hold its window FULLY inside
-  the work area is CORRUPT memory — evicted on sight, so fav positions
-  never hang a window off-view. Fav positions that OVERLAP each other are
-  mutually unsatisfiable: THE MOST RECENT DROP WINS — it holds its exact
-  rect absolutely and every neighbour re-tiles around it (observed live: a
-  drop that stacked onto an older fav without moving anyone). Colliding
-  pins slide to abut — their own side first, the opposite side if that is
-  where the space is — and a pin with no fully-visible spot left PARKS:
-  minimized with its memory kept, back via taskbar/Alt+Tab, and activating
-  a pinned window is drop-equivalent: it becomes the winner of the next
-  retile, so the conflict resolves in its favour. A focus with no
-  remembered home that the
-  plan would leave hanging YIELDS the pins for that retile: the strip pans
-  and edge-pins the focus instead (the pins pause, never clear, and take
-  over again once the focus is showable). Coords
-  survive minimize, restore and focus changes; they are forgotten only by
+- Manual reposition (v0.745 pack model): a plain title-bar drag records the
+  window's coords — the dropped rect, clamped to the work area (dropped y/height
+  kept) — in a per-monitor, per-window table. Positions are PAN HINTS, never
+  absolute placements: a gap is never allowed in the scrolling tile, so every
+  retile is ONE CONTIGUOUS PACK in strip order. The anchor — the most recent
+  drop or activation (activation is drop-equivalent), else the first valid
+  memory — holds its remembered x exactly; every other window abuts its
+  strip neighbour, sliding with the pan if its own memory disagrees
+  (pinSlides). Widths are remembered EXACT (fav width, else a learned width
+  override, else the realized frame width un-padded; only windows with none
+  of these split their run's remembered space evenly) — nothing ever
+  stretches, and corrupt memories are evicted, not honored. Memories that
+  stack or contradict each other never produce stacks or wallpaper seams:
+  the pack resolves them into slides. CELLS WITH NO ROOM PARK (pack
+  collapse): a packed cell that leaves the band, and a crossing slot the
+  live-hang rule would minimize anyway (its on-monitor slice under half its
+  width, or reaching another monitor), takes ZERO width — survivors repack
+  contiguous around the anchor, the parked window minimizes with an honest
+  frame (its own memory, else its surviving neighbour), and its ghost gets
+  a marker LANE flush at the strip end, fully on the monitor (dropped when
+  no lane fits — the engine's edge sliver covers that case). Leftover
+  wallpaper exists only PAST the strip end, never between windows. With no
+  monitor list available the planner never strands a crossing: it stays
+  placed and the engine decides hang vs minimize. Coords survive minimize,
+  restore and focus changes; they are forgotten only by
   deliberate acts: reset, window close, reorder (both swap partners), or
   a work-area change that leaves a remembered rect not fully showable. A click without
   travel records nothing. A window crossing the work-area edge stays a real
   window hanging off-view (its visible slice is clickable, see the
   click-activation rule above) as long as its majority stays on its own
   monitor; crossing slots that reach into another monitor or sit fully
-  off-view minimize with a ghost sliver instead.
+  off-view minimize with a ghost lane instead.
 - Reorder: Super+title-bar drag drops the window into the neighbour under the
   drop center — visible windows by their frame, minimized windows by their
   ghost sliver (aim at what you see) — and the strip re-snaps to its slots
@@ -91,9 +91,10 @@ ghost sliver to switch into the window partially outside.
   instead of hiding content in the dead zone beyond the screen. A park
   stamps the window's current width as an override first, so the width
   survives the park — Muffin clamps frames at unminimize, and the planner
-  keeps the stamped width instead of the clamped lie. A parked slot keeps
-  a clipped sliver whenever its planned rect still paints on the monitor
-  (v0.740) — off-view never means invisible. A forced
+  keeps the stamped width instead of the clamped lie. A parked slot's ghost
+  sits on its marker LANE flush at the strip end when one fits on the
+  monitor, else on the edge sliver (v0.740/v0.745) — off-view never means
+  invisible. A forced
   recompute that reproduces the remembered plan exactly (same order,
   offset, off-view and crossing sets) is skipped — the layout stands and
   the ghost slots stop churning.

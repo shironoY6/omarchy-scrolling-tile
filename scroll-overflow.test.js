@@ -2032,7 +2032,7 @@ test('reposition: unusable input declines with null', () => {
 // v0.734: MULTI-PIN — every validated remembered position is honoured at
 // once; a memory that does not hold the window fully inside the work area
 // is CORRUPT and ignored (caller evicts it).
-test('reposition v0.734: MULTIPLE pins all honoured — fav positions survive', () => {
+test('reposition v0.745: MULTIPLE pins pack contiguous — slides, no interior gaps', () => {
     const res = reposition({
         winKeys: ['w0', 'w1', 'w2', 'w3'],
         pinsByKey: {
@@ -2041,12 +2041,20 @@ test('reposition v0.734: MULTIPLE pins all honoured — fav positions survive', 
         },
     });
     assert.ok(res);
+    // The anchor (first valid pin) holds its fav x; the pack slides w2 LEFT
+    // to abut — its remembered 100px gap was an interior GAP and the gap
+    // rule kills it (v0.745: a gap is never allowed in the scrolling tile).
     assert.deepStrictEqual(rectOf(res, 'w1'), { x: 400, y: 0, width: 600, height: 1040 });
-    assert.deepStrictEqual(rectOf(res, 'w2'), { x: 1100, y: 0, width: 600, height: 1040 });
-    // w0 (strip-before w1) sits left of w1, w3 (strip-after w2) right of w2.
-    const r0 = rectOf(res, 'w0'), r3 = rectOf(res, 'w3');
-    assert.ok(r0.x + r0.width <= 400, `w0 (${r0.x}+${r0.width}) must end at/before pin w1`);
-    assert.ok(r3.x >= 1700, `w3 (${r3.x}) must start at/after pin w2's right edge`);
+    assert.deepStrictEqual(rectOf(res, 'w2'), { x: 1000, y: 0, width: 600, height: 1040 });
+    assert.ok(res.pinSlides.some((s) => s.startsWith('w2:')), `slide reported: ${res.pinSlides}`);
+    // Runs fill their remembered space flush; the strip is CONTIGUOUS —
+    // no wallpaper between cells (leftover, if any, is past the strip END).
+    assert.deepStrictEqual(rectOf(res, 'w0'), { x: 0, y: 0, width: 400, height: 1040 });
+    assert.deepStrictEqual(rectOf(res, 'w3'), { x: 1600, y: 0, width: 220, height: 1040 });
+    assert.strictEqual(rectOf(res, 'w0').x + rectOf(res, 'w0').width, 400);
+    assert.strictEqual(rectOf(res, 'w1').x + rectOf(res, 'w1').width, 1000);
+    assert.strictEqual(rectOf(res, 'w2').x + rectOf(res, 'w2').width, 1600);
+    assert.deepStrictEqual(res.pinParks, []);
     assert.deepStrictEqual(res.crossingKeys, []);
     assert.deepStrictEqual(res.offscreenKeys, []);
 });
@@ -2072,9 +2080,13 @@ test('reposition v0.734: a pin that hangs the work area is CORRUPT — ignored',
     assert.deepStrictEqual(res.offscreenKeys, []);
 });
 
-test('reposition v0.734: run fills the screen gap between pins (strip/screen order split)', () => {
-    // Strip order w0 < w1 < w2 but w0 sits RIGHT of w2 on screen: the run
-    // between them fills the visible gap right-to-left from the prev pin.
+test('reposition v0.745: screen-order inversion — pack wins, the outcast parks with a flush lane', () => {
+    // Strip order w0 < w1 < w2 but w0 sits RIGHT of w2 on screen. v0.734
+    // honoured both favs absolute and filled the visible gap (a wallpaper
+    // seam at the band edges); v0.745 packs STRIP order contiguous anchored
+    // at the first pin: w1 fills right (crossing sliver), and w2 — no room
+    // in the pack — PARKS: collapsed cell, fav frame kept, ghost lane flush
+    // at the strip's left end.
     const res = reposition({
         winKeys: ['w0', 'w1', 'w2'],
         pinsByKey: {
@@ -2084,31 +2096,43 @@ test('reposition v0.734: run fills the screen gap between pins (strip/screen ord
     });
     assert.ok(res);
     assert.deepStrictEqual(rectOf(res, 'w0'), { x: 1200, y: 0, width: 400, height: 1040 });
+    assert.deepStrictEqual(rectOf(res, 'w1'), { x: 1600, y: 0, width: 600, height: 1040 });
+    assert.deepStrictEqual(res.crossingKeys, ['w1']);
+    // The outcast parks: frame stays its fav rect, cell collapses.
     assert.deepStrictEqual(rectOf(res, 'w2'), { x: 200, y: 0, width: 400, height: 1040 });
-    assert.deepStrictEqual(rectOf(res, 'w1'), { x: 600, y: 0, width: 600, height: 1040 });
-    assert.deepStrictEqual(res.crossingKeys, []);
-    assert.deepStrictEqual(res.offscreenKeys, []);
+    assert.deepStrictEqual(res.offscreenKeys, ['w2']);
+    assert.deepStrictEqual(res.collapsedKeys, ['w2']);
+    // The lane sits flush BEFORE the strip start (one lane per side; the
+    // survivors keep their contiguous pack).
+    const lane = res.ghostLaneByKey['w2'];
+    assert.ok(lane, `lane emitted: ${JSON.stringify(res.ghostLaneByKey)}`);
+    assert.strictEqual(lane.x + lane.width, 1200); // flush against w0's left edge
 });
 
-test('reposition v0.734: run past the band parks (live-hang keeps own slot)', () => {
+test('reposition v0.745: a run past the band parks collapsed (copy, not own slot)', () => {
     const res = reposition({
         winKeys: ['w0', 'w1', 'w2', 'w3', 'w4'],
         pinsByKey: { w0: { x: 1000, y: 0, width: 800, height: 1040 } },
-        parkMode: 'keep',
     });
     assert.ok(res);
     assert.deepStrictEqual(rectOf(res, 'w0'), { x: 1000, y: 0, width: 800, height: 1040 });
-    // 120px of leftover split to minW=40 cells: w4 lands fully at/over the
-    // right edge -> parks with its OWN slot (parkMode keep), flagged crossing.
+    // 120px of leftover split to minW=40 cells: w4's cell lands fully past
+    // the right edge -> PARKS and collapses (v0.745): its frame copies the
+    // nearest surviving neighbour (the old "own slot past the edge" parked
+    // an invisible window nobody could click).
     assert.ok(res.offscreenKeys.includes('w4'));
-    assert.ok(res.crossingKeys.includes('w4'));
-    const r4 = rectOf(res, 'w4');
-    assert.ok(r4.x >= 1920, `w4 parked own slot beyond the band (${r4.x})`);
+    assert.deepStrictEqual(res.crossingKeys, []);
+    assert.deepStrictEqual(res.collapsedKeys, ['w4']);
+    assert.deepStrictEqual(rectOf(res, 'w4'), rectOf(res, 'w3'));
+    // The lane would dangle past the band's monitor -> skipped; the engine
+    // falls back to its edge sliver for the ghost.
+    assert.strictEqual(Object.keys(res.ghostLaneByKey).length, 0);
 });
 
-// v0.735: PIN CONFLICT RESOLUTION — overlapping favs never stack: the
-// strip-later pin slides to abut; pins with no fully-visible spot PARK
-// (engine minimizes them; activation re-drops them as the winner).
+// v0.735 -> v0.745: PIN CONFLICT RESOLUTION — overlapping/inverted favs
+// never stack and never leave gaps: the pack (strip order, anchor = drop
+// winner else first pin) holds the anchor exact and SLIDES the others to
+// abut; cells with no room at all PARK (collapse + lane, v0.745).
 test('reposition v0.735: overlapping pins slide to abut (right)', () => {
     const res = reposition({
         winKeys: ['w0', 'w1'],
@@ -2123,7 +2147,7 @@ test('reposition v0.735: overlapping pins slide to abut (right)', () => {
     assert.deepStrictEqual(rectOf(res, 'w1'), { x: 600, y: 0, width: 600, height: 1040 });
 });
 
-test('reposition v0.735: a fav left of its blocker slides left', () => {
+test('reposition v0.745: a fav left of its blocker — the pack packs in strip order (slides right)', () => {
     const res = reposition({
         winKeys: ['w0', 'w1'],
         pinsByKey: {
@@ -2133,36 +2157,46 @@ test('reposition v0.735: a fav left of its blocker slides left', () => {
     });
     assert.ok(res);
     assert.deepStrictEqual(res.pinParks, []);
-    assert.deepStrictEqual(rectOf(res, 'w1'), { x: 500, y: 0, width: 300, height: 1040 });
+    // Strip order is w0 < w1, so the pack puts w1 right of w0 — the fav is
+    // a PAN hint, never an absolute placement (v0.745).
+    assert.deepStrictEqual(rectOf(res, 'w0'), { x: 800, y: 0, width: 400, height: 1040 });
+    assert.deepStrictEqual(rectOf(res, 'w1'), { x: 1200, y: 0, width: 300, height: 1040 });
+    assert.ok(res.pinSlides.some((s) => s.startsWith('w1:')), `slide reported: ${res.pinSlides}`);
 });
 
-test('reposition v0.736: unsatisfiable pin PARKS — fake off-view rect, no stack, no hang', () => {
+test('reposition v0.745: over-constrained favs abut, the overflow crosses — no stacks', () => {
     // Over-constrained like the live 5/7/4 case: the three favs cannot all
-    // fit the band. Strip-earlier pins hold exact; the colliding pin finds
-    // no fully-visible abut either way and parks at its own width just past
-    // the right view edge (engine minimizes + offscreen treatment).
+    // keep their absolute spots. v0.745: the pack keeps them in strip order
+    // contiguous (each remembered width EXACT, fav x only a hint), and the
+    // one that runs past the band becomes a crossing sliver — with the live
+    // engine's monitor mirror it would hang (633px stay on the monitor) or
+    // park+collapse if it were not hangable. Without the mirror (here) it
+    // stays a placed crossing.
     const res = reposition({
         winKeys: ['w5', 'w7', 'w4'],
         pinsByKey: {
             w5: { x: 0, y: 0, width: 489, height: 1040 },
             w7: { x: 499, y: 0, width: 798, height: 1040 },
-            w4: { x: 919, y: 0, width: 965, height: 1040 }, // overlaps w7, no abut fits
+            w4: { x: 919, y: 0, width: 965, height: 1040 }, // over-constrained
         },
     });
     assert.ok(res);
-    assert.deepStrictEqual(res.pinParks, ['w4']);
+    assert.deepStrictEqual(res.pinParks, []);
+    assert.deepStrictEqual(res.collapsedKeys, []);
+    // Contiguous: w5 keeps its fav x, w7 abuts it (its 10px fav gap was an
+    // interior gap and is gone), w4 follows at full remembered width.
     assert.deepStrictEqual(rectOf(res, 'w5'), { x: 0, y: 0, width: 489, height: 1040 });
-    assert.deepStrictEqual(rectOf(res, 'w7'), { x: 499, y: 0, width: 798, height: 1040 });
-    const r4 = rectOf(res, 'w4');
-    assert.strictEqual(r4.width, 965); // its OWN fav width, not a shrunk run share
-    assert.ok(r4.x >= 1920, `w4 parked fully past the right edge (${r4.x})`);
-    assert.deepStrictEqual(res.offscreenKeys, ['w4']);
-    assert.deepStrictEqual(res.crossingKeys, []);
+    assert.deepStrictEqual(rectOf(res, 'w7'), { x: 489, y: 0, width: 798, height: 1040 });
+    assert.deepStrictEqual(rectOf(res, 'w4'), { x: 1287, y: 0, width: 965, height: 1040 });
+    assert.ok(res.pinSlides.some((s) => s.startsWith('w7:')));
+    assert.deepStrictEqual(res.crossingKeys, ['w4']);
+    assert.deepStrictEqual(res.offscreenKeys, []);
 });
 
-// v0.736: THE DROP WINS — the most recent drop (dropWinnerKey) holds its
-// fav absolutely; strip-earlier colliding pins yield (slide, or park).
-test('reposition v0.736: drop-winner holds exact, the strip-earlier pin slides across', () => {
+// v0.736 -> v0.745: THE DROP WINS — the most recent drop (dropWinnerKey)
+// is the pack ANCHOR: its fav x and width hold exactly; every other fav is
+// a hint that slides with the pan (or parks collapsed if it has no room).
+test('reposition v0.736: drop-winner holds exact, the strip-earlier pin takes its pack slot', () => {
     const res = reposition({
         winKeys: ['wA', 'wB'],
         pinsByKey: {
@@ -2174,12 +2208,17 @@ test('reposition v0.736: drop-winner holds exact, the strip-earlier pin slides a
     assert.ok(res);
     assert.deepStrictEqual(res.pinParks, []);
     assert.deepStrictEqual(rectOf(res, 'wB'), { x: 300, y: 0, width: 600, height: 1040 });
-    // wA cannot abut left (-300) — the opposite side is free and wins.
-    assert.deepStrictEqual(rectOf(res, 'wA'), { x: 900, y: 0, width: 600, height: 1040 });
+    // Strip order: wA BEFORE wB -> its packed cell reaches 300px past the
+    // left edge: kept placed as a crossing sliver (no monitor mirror here).
+    // The live engine decides: hangable stays a live hang, else it parks
+    // collapsed with a ghost lane flush at the strip's left end (600px
+    // fully out: not hangable -> parks there).
+    assert.deepStrictEqual(rectOf(res, 'wA'), { x: -300, y: 0, width: 600, height: 1040 });
+    assert.deepStrictEqual(res.crossingKeys, ['wA']);
     assert.ok(res.pinSlides.some((s) => s.startsWith('wA:')), `slide reported: ${res.pinSlides}`);
 });
 
-test('reposition v0.736: winner flips the park — activation is drop-equivalent', () => {
+test('reposition v0.745: winner flips the pack — the outcast parks collapsed with a flush lane', () => {
     const pins = {
         wA: { x: 400, y: 0, width: 1200, height: 1040 },
         wB: { x: 0, y: 0, width: 1000, height: 1040 }, // 2200 total: one must park
@@ -2188,53 +2227,136 @@ test('reposition v0.736: winner flips the park — activation is drop-equivalent
     assert.ok(r1);
     assert.deepStrictEqual(rectOf(r1, 'wB'), { x: 0, y: 0, width: 1000, height: 1040 });
     assert.deepStrictEqual(r1.pinParks, ['wA']);
+    assert.deepStrictEqual(r1.collapsedKeys, ['wA']);
+    assert.deepStrictEqual(r1.crossingKeys, []);
+    assert.deepStrictEqual(r1.offscreenKeys, ['wA']);
+    // Parked pin: frame stays its FAV rect (honest geometry for the restore),
+    // its cell collapses, and the ghost lane lands FLUSH after the strip end.
+    assert.deepStrictEqual(rectOf(r1, 'wA'), { x: 400, y: 0, width: 1200, height: 1040 });
+    const laneA = r1.ghostLaneByKey['wA'];
+    assert.ok(laneA, `lane emitted: ${JSON.stringify(r1.ghostLaneByKey)}`);
+    assert.strictEqual(laneA.x, 1000);
+    // Winner wA: the pack keeps wA exact, wB's cell falls fully past the
+    // right edge -> crossing here (no monitor mirror; the live engine's
+    // mirror makes it park+collapse since only 320px stay on the monitor).
     const r2 = reposition({ winKeys: ['wA', 'wB'], pinsByKey: pins, dropWinnerKey: 'wA' });
     assert.ok(r2);
     assert.deepStrictEqual(rectOf(r2, 'wA'), { x: 400, y: 0, width: 1200, height: 1040 });
-    assert.deepStrictEqual(r2.pinParks, ['wB']);
-    // wB's fav centre is left of the band centre -> parks off the left edge.
-    const rb = rectOf(r2, 'wB');
-    assert.strictEqual(rb.width, 1000);
-    assert.ok(rb.x + rb.width <= 0, `wB parked fully off the left edge (${rb.x})`);
+    assert.deepStrictEqual(r2.pinParks, []);
+    assert.deepStrictEqual(rectOf(r2, 'wB'), { x: 1600, y: 0, width: 1000, height: 1040 });
+    assert.deepStrictEqual(r2.crossingKeys, ['wB']);
 });
 
-// v0.738: PHYSICAL MONITOR BOUNDS. A run must not park a window into the
-// dead zone PAST the monitor's own edge (Muffin does not clamp programmatic
-// frames — content placed beyond the physical edge is unreachable and the
-// crossing ghost would clip to nothing). With a monitor passed, a run window
-// whose on-monitor slice is under half its width PARKS at its own slot
-// (offscreenKeys — the engine minimizes it; taskbar/Alt+Tab/edge bring it
-// back). Without the param, the legacy view-edge semantics stand unchanged.
-test('reposition v0.738: monitor bounds — a run window that cannot half-fit past the edge parks', () => {
+// v0.745 LIVE SHAPE: activate a parked/crossing window while another one
+// must park — the survivors keep their exact rects (zero motion), the
+// outcast collapses, and its ghost lane sits FLUSH at the strip end so the
+// wallpaper is only visible PAST the strip end, never inside the strip
+// (the 2026-12-18 "gap right of OC-Read" hole, nailed).
+test('reposition v0.745: the live activate-repack — survivors unmoved, lane flush at the strip end', () => {
+    const wa = { x: 1938, y: 60, width: 1884, height: 1002 }; // mon1 minus panel
+    const res = computeRepositionLayout({
+        winKeys: ['6', '5', '1'],
+        workArea: wa, innerGap: 18, minWidth: 120,
+        widthOverrides: { 1: 1149, 6: 629, 5: 725 },
+        pinsByKey: { '6': { x: 1938, y: 60, width: 629, height: 1002 } },
+        dropWinnerKey: '6',
+        monitor: { x: 1920, y: 0, width: 1920, height: 1080, right: 3840, bottom: 1080 },
+        monitors: [{ x: 0, y: 0, width: 1920, height: 1080 }, { x: 1920, y: 0, width: 1920, height: 1080 }],
+        ghostSliverPx: 72,
+    });
+    assert.ok(res);
+    // Nemo (drop winner) and OC hold their exact planned frames.
+    assert.deepStrictEqual(res.rectByKey['6'], { x: 1938, y: 60, width: 629, height: 1002 });
+    assert.deepStrictEqual(res.rectByKey['5'], { x: 2576, y: 60, width: 707, height: 1002 });
+    // Brave (1149 wide at 3292): only 548px would stay on mon1 — not
+    // hangable -> parks; its frame copies the surviving neighbour.
+    assert.deepStrictEqual(res.rectByKey['1'], res.rectByKey['5']);
+    assert.deepStrictEqual(res.offscreenKeys, ['1']);
+    assert.deepStrictEqual(res.crossingKeys, []);
+    assert.deepStrictEqual(res.collapsedKeys, ['1']);
+    // The ghost lane: one innerGap seam after OC's frame, fully on mon1,
+    // overlapping no survivor.
+    const lane = res.ghostLaneByKey['1'];
+    assert.ok(lane, 'lane emitted for the collapsed slot');
+    assert.strictEqual(lane.y, 60);
+    assert.strictEqual(lane.height, 1002);
+    assert.ok(lane.x >= res.rectByKey['5'].x + res.rectByKey['5'].width);
+    assert.ok(lane.x + lane.width <= 3840);
+    assert.strictEqual(lane.x, 3301);
+    assert.strictEqual(lane.width, 54); // 72 minus the gap padding
+});
+
+test('reposition v0.745: a hangable crossing survives the pack (no collapse, no lane)', () => {
+    // Same live strip, Brave only 900 wide: 3292..4192 keeps 548px on mon1
+    // (> half) and touches no neighbour -> live hang, cell stays in the
+    // width budget.
+    const wa = { x: 1938, y: 60, width: 1884, height: 1002 };
+    const res = computeRepositionLayout({
+        winKeys: ['6', '5', '1'],
+        workArea: wa, innerGap: 18, minWidth: 120,
+        widthOverrides: { 1: 900, 6: 629, 5: 725 },
+        pinsByKey: { '6': { x: 1938, y: 60, width: 629, height: 1002 } },
+        dropWinnerKey: '6',
+        monitor: { x: 1920, y: 0, width: 1920, height: 1080, right: 3840, bottom: 1080 },
+        monitors: [{ x: 0, y: 0, width: 1920, height: 1080 }, { x: 1920, y: 0, width: 1920, height: 1080 }],
+        ghostSliverPx: 72,
+    });
+    assert.ok(res);
+    assert.deepStrictEqual(res.crossingKeys, ['1']);
+    assert.deepStrictEqual(res.offscreenKeys, []);
+    assert.deepStrictEqual(res.collapsedKeys, []);
+    assert.strictEqual(Object.keys(res.ghostLaneByKey).length, 0);
+    assert.deepStrictEqual(res.rectByKey['1'], { x: 3301, y: 60, width: 882, height: 1002 });
+});
+
+// v0.738 -> v0.745: PHYSICAL MONITOR BOUNDS. A cell whose on-monitor slice
+// is under half its width CANNOT live-hang — with the engine's monitor
+// mirror it PARKS and collapses (frame copies the surviving neighbour,
+// ghost lane flush at the strip end; content past the physical edge is
+// unreachable, so no own-slot parking). Without the mirror the planner
+// stays conservative: the overhang remains a placed crossing and the
+// engine decides hang-vs-minimize itself.
+test('reposition v0.745: monitor mirror — a run window that cannot half-fit past the edge parks collapsed', () => {
     const wa = { x: 0, y: 0, width: 1000, height: 1040 };
-    const mon = { x: 0, right: 1060 };
-    const pins = { wA: { x: 800, y: 0, width: 150, height: 1040 } };
-    const real = { wB: { x: 100, y: 0, width: 400, height: 1040 } };
+    const mon = { x: 0, y: 0, width: 1060, height: 1040, right: 1060, bottom: 1040 };
+    const mons = [{ x: 0, y: 0, width: 1060, height: 1040 }];
     const r1 = computeRepositionLayout({
         winKeys: ['wA', 'wB'], workArea: wa, innerGap: 0, minWidth: 40,
-        pinsByKey: pins, realizedByKey: real, parkMode: 'keep', monitor: mon,
+        pinsByKey: { wA: { x: 800, y: 0, width: 150, height: 1040 } },
+        realizedByKey: { wB: { x: 100, y: 0, width: 400, height: 1040 } },
+        monitor: mon, monitors: mons,
     });
     assert.ok(r1);
-    assert.ok(r1.offscreenKeys.indexOf('wB') >= 0, 'wB parks — its 60..110px monitor slice cannot hang');
-    // Legacy (no monitor param): wB stays placed as a crossing sliver.
+    // wB's 50..110px monitor slice cannot hang -> parks and collapses.
+    assert.ok(r1.offscreenKeys.indexOf('wB') >= 0, 'wB parks — its thin monitor slice cannot hang');
+    assert.deepStrictEqual(r1.crossingKeys, []);
+    assert.deepStrictEqual(r1.collapsedKeys, ['wB']);
+    assert.deepStrictEqual(rectOf(r1, 'wB'), rectOf(r1, 'wA')); // neighbour copy
+    const lane = r1.ghostLaneByKey['wB'];
+    assert.ok(lane, 'lane flush at the strip end');
+    assert.strictEqual(lane.x, 950);
+    assert.ok(lane.x + lane.width <= 1060); // fully on the monitor
+    // Legacy (no monitor mirror): wB stays placed as a crossing sliver.
     const r2 = computeRepositionLayout({
         winKeys: ['wA', 'wB'], workArea: wa, innerGap: 0, minWidth: 40,
-        pinsByKey: pins, realizedByKey: real, parkMode: 'keep',
+        pinsByKey: { wA: { x: 800, y: 0, width: 150, height: 1040 } },
+        realizedByKey: { wB: { x: 100, y: 0, width: 400, height: 1040 } },
     });
     assert.ok(r2);
     assert.strictEqual(r2.offscreenKeys.indexOf('wB'), -1);
     assert.ok(r2.crossingKeys.indexOf('wB') >= 0);
     // A window that DOES half-fit past the view edge stays placed (live-hang).
-    const pins2 = { wA: { x: 400, y: 0, width: 150, height: 1040 } };
-    const real2 = { wB: { x: 100, y: 0, width: 600, height: 1040 } };
     const r3 = computeRepositionLayout({
         winKeys: ['wA', 'wB'], workArea: wa, innerGap: 0, minWidth: 40,
-        pinsByKey: pins2, realizedByKey: real2, parkMode: 'keep', monitor: mon,
+        pinsByKey: { wA: { x: 400, y: 0, width: 150, height: 1040 } },
+        realizedByKey: { wB: { x: 100, y: 0, width: 600, height: 1040 } },
+        monitor: mon, monitors: mons,
     });
     assert.ok(r3);
     assert.strictEqual(r3.offscreenKeys.indexOf('wB'), -1);
     assert.strictEqual(rectOf(r3, 'wB').x, 550);
     assert.ok(r3.crossingKeys.indexOf('wB') >= 0, 'the 950..1150 spill past the view edge stays a hangable crossing');
+    assert.strictEqual(Object.keys(r3.ghostLaneByKey).length, 0);
 });
 
 test('clampPinRect: shrinks overhang, keeps position inside the area', () => {
@@ -2266,68 +2388,59 @@ test('clampRectExact: inside the area is exact, overhang is clamped', () => {
     assert.strictEqual(clampRectExact({ x: 0, y: 0, width: 0, height: 5 }, WA), null);
 });
 
-test('reposition parkMode=keep: parked windows keep their OWN slot, not a copy', () => {
-    const res = reposition({
+// v0.727 -> v0.745: parkMode and anchorRect are RETIRED inputs — the planner
+// no longer reads them. Parking is always pack-collapse (collapsed cell +
+// frame copy of the surviving neighbour + a ghost lane flush at the strip
+// end when one fits on-screen), and overhanging memories are plain pins.
+// The legacy pinnedKey/pinnedRect entry still works (clamped on entry).
+test('reposition v0.745: parkMode ignored — parked windows collapse with a neighbour copy', () => {
+    const base = {
         winKeys: ['w0', 'w1'],
         pinnedKey: 'w0',
         pinnedRect: { x: 1620, y: 0, width: 300, height: 1040 },
-        parkMode: 'keep',
-    });
+    };
+    const res = reposition(Object.assign({}, base, { parkMode: 'keep' }));
     assert.ok(res);
     assert.deepStrictEqual(rectOf(res, 'w0'), { x: 1620, y: 0, width: 300, height: 1040 });
-    // w1 parks RIGHT of the band edge at its own slot (negative space -> zero
-    // leftover; with an even share floor of minWidth it sits past viewR).
+    // w1 has no room (w0 flush at the right edge): it parks COLLAPSED, frame
+    // copies the surviving neighbour — the old "own slot past the band"
+    // parked an invisible window nobody could click.
     assert.deepStrictEqual(res.offscreenKeys, ['w1']);
-    const r1 = rectOf(res, 'w1');
-    assert.ok(r1.x >= 1920, `parked slot stays past the band edge: x=${r1.x}`);
-    assert.notDeepStrictEqual(r1, rectOf(res, 'w0')); // NOT the anchor copy
+    assert.deepStrictEqual(res.collapsedKeys, ['w1']);
+    assert.deepStrictEqual(rectOf(res, 'w1'), rectOf(res, 'w0')); // copy, not own slot
+    // The lane would dangle past the band edge (no monitor mirror given) —
+    // skipped; the engine falls back to its edge sliver for the ghost.
+    assert.strictEqual(Object.keys(res.ghostLaneByKey).length, 0);
+    // parkMode is IGNORED: the result is identical without it.
+    const same = reposition(base);
+    assert.deepStrictEqual(same.rectByKey, res.rectByKey);
+    assert.deepStrictEqual(same.offscreenKeys, res.offscreenKeys);
+    assert.deepStrictEqual(same.collapsedKeys, res.collapsedKeys);
 });
 
-test('reposition parkMode default stays copy (legacy)', () => {
-    const res = reposition({
-        winKeys: ['w0', 'w1'],
-        pinnedKey: 'w0',
-        pinnedRect: { x: 1620, y: 0, width: 300, height: 1040 },
-    });
-    assert.deepStrictEqual(rectOf(res, 'w1'), rectOf(res, 'w0')); // wholesale copy
-});
-
-test('reposition anchorRect: overhanging anchor clamps to the band edge, neighbours flank inland', () => {
-    // The live-hang case: remembered coords sit past the band edge (proved
-    // same-monitor by the caller). The anchor shows as much as possible at
-    // the right edge; the neighbour gets a kept slot to its left.
-    const res = reposition({
-        winKeys: ['w1', 'w0'],
-        pinnedKey: 'w0',
-        pinnedRect: { x: 1500, y: 100, width: 600, height: 800 }, // clamped -> 1320
-        anchorRect: { x: 1500, y: 100, width: 600, height: 800 },
-        realizedByKey: { w1: { x: 100, y: 0, width: 400, height: 1040 } },
-        parkMode: 'keep',
-    });
-    assert.ok(res);
-    // anchor: x clamped to viewR - width = 1320, y/height kept as-is.
-    assert.deepStrictEqual(rectOf(res, 'w0'), { x: 1320, y: 100, width: 600, height: 800 });
-    // neighbour keeps its realized width (400 cell) flanking the anchor's left.
-    const r1 = rectOf(res, 'w1');
-    assert.strictEqual(r1.width, 400);
-    assert.ok(r1.x + r1.width <= 1320 + 8);
-});
-
-test('reposition anchorRect: fully off-view anchor keeps the anchor at the band edge and parks the rest (keep)', () => {
-    const res = reposition({
+test('reposition v0.745: anchorRect ignored — the clamped pin drives the plan', () => {
+    // Fully off-view remembered coords clamp INTO the band edge on entry
+    // (clampPinRect), and the pack flanks that pin. anchorRect changes
+    // nothing: the same plan comes out with or without it.
+    const base = {
         winKeys: ['w0', 'w1', 'w2'],
         pinnedKey: 'w0',
-        pinnedRect: { x: 2000, y: 0, width: 300, height: 1040 },
+        pinnedRect: { x: 2000, y: 0, width: 300, height: 1040 }, // clamped -> 1620
+    };
+    const res = reposition(Object.assign({}, base, {
         anchorRect: { x: 2000, y: 0, width: 300, height: 1040 },
         parkMode: 'keep',
-    });
+    }));
     assert.ok(res);
-    // anchor clamped INTO the band edge (live-hang edge placement)
     assert.deepStrictEqual(rectOf(res, 'w0'), { x: 1620, y: 0, width: 300, height: 1040 });
     assert.deepStrictEqual(res.offscreenKeys, ['w1', 'w2']);
-    // parked windows have their own (past-edge) slots, distinct from the anchor
-    const a = rectOf(res, 'w1'), b = rectOf(res, 'w2');
-    assert.ok(a.x >= 1920 && b.x > a.x, `own slots past the band: ${JSON.stringify(a)} ${JSON.stringify(b)}`);
+    assert.deepStrictEqual(res.collapsedKeys, ['w1', 'w2']);
+    assert.deepStrictEqual(rectOf(res, 'w1'), rectOf(res, 'w0'));
+    assert.deepStrictEqual(rectOf(res, 'w2'), rectOf(res, 'w0'));
+    assert.strictEqual(Object.keys(res.ghostLaneByKey).length, 0); // no room past the band
+    const noAnchor = reposition(base);
+    assert.deepStrictEqual(noAnchor.rectByKey, res.rectByKey);
+    assert.deepStrictEqual(noAnchor.offscreenKeys, res.offscreenKeys);
 });
 
 // ---------------- v0.730: click-activation hit-test helpers ----------------

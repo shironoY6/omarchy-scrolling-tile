@@ -880,6 +880,22 @@ class Engine {
         return g ? { x: g.x, y: g.y, width: g.width, height: g.height, right: g.x + g.width, bottom: g.y + g.height } : null;
     }
 
+    // v0.745: the live monitor list (all geometries) — the planner park-
+    // collapse mirrors #slotLiveHangable with it, so a crossing slot only
+    // survives as a live hang in the plan when the engine really will hang
+    // it, and a ghost lane never dangles off a monitor.
+    #monitorGeometries() {
+        const out = [];
+        try {
+            const n = global.display.get_n_monitors();
+            for (let i = 0; i < n; i++) {
+                const g = global.display.get_monitor_geometry(i);
+                if (g) out.push({ x: g.x, y: g.y, width: g.width, height: g.height });
+            }
+        } catch (e) {}
+        return out;
+    }
+
     // X screen bounds = union of all monitor geometries (the pane slack lives
     // between the cut edge and the real screen edge, not the inset work area).
     #screenBounds() {
@@ -1241,8 +1257,6 @@ class Engine {
             const monStHere = snap.monSt || null;
             const coordsTbl = (monStHere && monStHere.coords) ? monStHere.coords : null;
             const focusK = snap.focusIndex !== null ? stripKeys[snap.focusIndex] : null;
-            const bandFit = (r) => !!(r && Number.isFinite(r.x) && Number.isFinite(r.width)
-                && r.x >= snap.workArea.x && r.x + r.width <= snap.workArea.x + snap.workArea.width);
             // v0.734: EVERY valid remembered position is a PIN (multi-pin).
             // USER RULE: a memory that does not hold the window FULLY inside
             // the work area is CORRUPT — evict it. This retires the v0.727
@@ -1315,43 +1329,39 @@ class Engine {
                     realizedByKey,
                     pinsByKey,
                     dropWinnerKey,
-                    parkMode: 'keep',
                     monitor: this.#monitorBounds(mon) || null,
+                    monitors: this.#monitorGeometries(),
+                    ghostSliverPx: this.#sdNum('ghostSliverPx', 72),
                 });
                 if (reposition) {
                     pinPlan = reposition;
-                    // v0.733/v0.734: THE ARRANGEMENT MUST NOT HANG THE FOCUS.
-                    // If the PLAN places the focused window's cell off the
-                    // band — and the focus has no pin of its own (a pinned
-                    // home is validated fully-in-band, so it can never hang)
-                    // — the pins pause for THIS retile (state never cleared)
-                    // and the scroll path edge-pins the focus whole. Without
-                    // this the clicked window flashed whole then the pin
-                    // chain re-hung and re-minimized it 70 ms later.
-                    const frP = focusK ? reposition.rectByKey[String(focusK)] : null;
-                    const focusPinParked = reposition.pinParks.indexOf(String(focusK || '')) >= 0;
-                    if (focusK && (!focusPinned || focusPinParked) && !bandFit(frP)) {
-                        pinYielded = true; // v0.737: the re-pin overlay below MUST honour the yield
-                        if (this.#sdBool('debugRetileLog', false))
-                            global.log(`tile-DBG reposition-yield mon=${mon} ws=${ws} pins=${Object.keys(pinsByKey).join(',')} winner=${dropWinnerKey || '-'} parks=[${reposition.pinParks}] focus=${focusK} plan-hangs-focus`);
-                    } else {
-                        this.#lastLayout[wsKey] = this.#lastLayout[wsKey] || Object.create(null);
-                        this.#lastLayout[wsKey][monKey] = {
-                            keysInOrder: reposition.keysInOrder.slice(),
-                            offset: 0,
-                            offscreenKeys: reposition.offscreenKeys.slice(),
-                            crossingKeys: reposition.crossingKeys.slice(),
-                            scroll: true,
-                        };
-                        if (this.#sdBool('debugRetileLog', false)) {
-                            const rk = Object.keys(reposition.rectByKey)
-                                .map(k => `${k}@${Math.round(reposition.rectByKey[k].x)},${Math.round(reposition.rectByKey[k].width)}`).join(' ');
-                            global.log(`tile-DBG reposition mon=${mon} ws=${ws} pins=${Object.keys(pinsByKey).join(',')} winner=${dropWinnerKey || '-'} parks=[${reposition.pinParks}] slides=[${reposition.pinSlides}] focusPin=${focusPinned || '-'} -> off=[${reposition.offscreenKeys}] cross=[${reposition.crossingKeys}] rects {${rk}}`);
-                        }
-                        this.#applyRects(snap, reposition, skipApplyKey);
-                        this.#markStatusDirty();
-                        continue;
+                    // v0.745: NO FOCUS YIELD ANY MORE. v0.733..v0.742 paused
+                    // the pins whenever the plan hung the focus, because the
+                    // pin honouring kept a pin at an absolute fav x and could
+                    // dangle the focus off the band. Pins are now ORDER +
+                    // WIDTH + PAN hints: the plan packs the strip contiguous,
+                    // the anchor keeps its fav x, everything that cannot fit
+                    // PARKS (collapse, ghost lane at the strip end) — there
+                    // is no plan shape that hangs the focus while a gap
+                    // survives. The focus is either fully visible, parked
+                    // like any other violator, or a live-hang sliver exactly
+                    // as in the plain scroll path.
+                    this.#lastLayout[wsKey] = this.#lastLayout[wsKey] || Object.create(null);
+                    this.#lastLayout[wsKey][monKey] = {
+                        keysInOrder: reposition.keysInOrder.slice(),
+                        offset: 0,
+                        offscreenKeys: reposition.offscreenKeys.slice(),
+                        crossingKeys: reposition.crossingKeys.slice(),
+                        scroll: true,
+                    };
+                    if (this.#sdBool('debugRetileLog', false)) {
+                        const rk = Object.keys(reposition.rectByKey)
+                            .map(k => `${k}@${Math.round(reposition.rectByKey[k].x)},${Math.round(reposition.rectByKey[k].width)}`).join(' ');
+                        global.log(`tile-DBG reposition mon=${mon} ws=${ws} pins=${Object.keys(pinsByKey).join(',')} winner=${dropWinnerKey || '-'} parks=[${reposition.pinParks}] slides=[${reposition.pinSlides}] focusPin=${focusPinned || '-'} collapsed=[${reposition.collapsedKeys || []}] -> off=[${reposition.offscreenKeys}] cross=[${reposition.crossingKeys}] rects {${rk}}`);
                     }
+                    this.#applyRects(snap, reposition, skipApplyKey);
+                    this.#markStatusDirty();
+                    continue;
                 }
                 // Planner declined (unusable pin rect): fall through to the
                 // normal layout; the pin state stays but stops steering.
@@ -1514,6 +1524,11 @@ class Engine {
                 // strip while keeping the inland shift modest.
                 snapPeekPx: Math.max(0, Math.floor(this.#sdNum('snapPeekPx', 72))),
                 minimizeOffscreen: this.#sdBool('minimizeOffscreenWindows', true),
+                // v0.745: park collapse — the ghost lane width and the live
+                // monitor mirror (which crossing slots survive as live hangs
+                // instead of collapsing; mirrors #slotLiveHangable).
+                ghostSliverPx: this.#sdNum('ghostSliverPx', 72),
+                monitors: this.#monitorGeometries(),
             });
 
             // v0.738: IDENTICAL-PLAN GUARD. When a recompute reproduces the
@@ -1664,11 +1679,19 @@ class Engine {
                 // rect's clipped clone was the near-fullscreen mon1-edge
                 // ghost). Only a slot fully on this monitor keeps the
                 // whole-rect ghost.
-                if (!isOffscreen || rectOverlapsClip) {
+                // v0.745 PARK COLLAPSE: when the planner collapsed this
+                // slot's width to zero it also emitted a ghost LANE flush
+                // after the last surviving cell (or before the first) — use
+                // it instead of the edge sliver: the marker sits where the
+                // window really was in the strip, and the wallpaper is only
+                // visible beyond the strip end.
+                const lane = (strip.ghostLaneByKey && strip.ghostLaneByKey[k]) || null;
+                if (lane || !isOffscreen || rectOverlapsClip) {
                     const side = isOffscreen
                         ? ((strip.parkSideByKey && strip.parkSideByKey[k]) || this.#touchSide(rect, clip))
                         : this.#touchSide(rect, clip);
-                    if (side) this.#ghostSliverFor(k, w, rect, clip, side);
+                    if (lane) this.#ghostSliverFor(k, w, rect, clip, side, lane);
+                    else if (side) this.#ghostSliverFor(k, w, rect, clip, side);
                     else this.#refreshGhostForRect(k, w, rect, clip);
                 } else this.#ghosts.destroy(k);
                 continue;
@@ -1716,13 +1739,16 @@ class Engine {
                             `focus=${focusKey} engineMin=${engineMin}`);
                     }
                     this.#minimizeEngineWindow(k, w, rect, wa,
-                        (!isOffscreen || rectOverlapsClip), clip,
+                        (!isOffscreen || rectOverlapsClip
+                            || (strip.ghostLaneByKey && strip.ghostLaneByKey[k])), clip,
                         // v0.743: parked side (planner-reported) or the edge
                         // the slot reaches past — either way the ghost is a
                         // thin sliver, not the full copied/straddling rect.
                         isOffscreen
                             ? ((strip.parkSideByKey && strip.parkSideByKey[k]) || this.#touchSide(rect, clip))
-                            : this.#touchSide(rect, clip));
+                            : this.#touchSide(rect, clip),
+                        // v0.745: flush-at-strip-end ghost lane (planner).
+                        (strip.ghostLaneByKey && strip.ghostLaneByKey[k]) || null);
                     continue; // no geometry apply — it is hidden
                 }
                 if (!engineMin) {
@@ -1809,14 +1835,26 @@ class Engine {
     // right-parked one its LEFT) — enough to recognise and click ("transit
     // into"), never enough to mask a neighbour. The edge window itself IS the
     // full marker; the sliver only marks the hidden one.
-    #ghostSliverFor(key, w, rect, clip, side) {
+    #ghostSliverFor(key, w, rect, clip, side, lane) {
         if (!this.#ghosts) return;
+        // v0.745: PARK COLLAPSE lane — a planner-emitted marker flush at the
+        // strip end (not the monitor edge). Same content rule (the window
+        // edge nearest the lane), different placement. The lane rect is
+        // monitor-contained and gap-free by planner construction.
+        if (lane) {
+            const lside = side || (lane.x + lane.width / 2 >= rect.x + rect.width / 2 ? 'right' : 'left');
+            const target = (lside === 'left')
+                ? { x: lane.x + lane.width - rect.width, y: rect.y, width: rect.width, height: rect.height }
+                : { x: lane.x, y: rect.y, width: rect.width, height: rect.height };
+            this.#ghosts.ensure(key, w, lane, target);
+            return;
+        }
         const sliver = computeGhostSliver(clip, rect, side, this.#sdNum('ghostSliverPx', 72));
         if (!sliver) { this.#refreshGhostForRect(key, w, rect, clip); return; }
         this.#ghosts.ensure(key, w, sliver.slice, sliver.target);
     }
 
-    #minimizeEngineWindow(key, w, rect, wa, withGhost, clip, sliverSide) {
+    #minimizeEngineWindow(key, w, rect, wa, withGhost, clip, sliverSide, lane) {
         // The minimize animation outlives SUPPRESS_MS; keep our own geometry
         // side-effects out of the re-tile trigger for the whole animation.
         this.#suppressGeomUntilByKey[key] = Date.now() + SUPPRESS_MS * 3;
@@ -1850,7 +1888,7 @@ class Engine {
         // actor (decorations included) is taken while the window is mapped.
         // v0.743: parked / seam-touching slots get the thin edge sliver.
         if (withGhost) {
-            if (sliverSide) this.#ghostSliverFor(key, w, rect, clip || wa, sliverSide);
+            if (lane || sliverSide) this.#ghostSliverFor(key, w, rect, clip || wa, sliverSide, lane);
             else this.#refreshGhostForRect(key, w, rect, clip || wa);
         } else this.#ghosts.destroy(key);
         this.#engineMinimizedKeys.add(key);
