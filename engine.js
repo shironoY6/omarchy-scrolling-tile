@@ -1121,6 +1121,8 @@ class Engine {
     #scheduleRetile(ws, reason) {
         this.#perfStats.retileScheduled++;
         const key = String(ws);
+        if (this.#sdBool('debugRetileLog', false))
+            global.log(`tile-DBG schedule ws=${ws} reason=${reason}`);
         if (this.#schedTimers[key]) return;
         this.#schedTimers[key] = Mainloop.timeout_add(DEBOUNCE_MS, () => {
             this.#schedTimers[key] = 0;
@@ -1138,6 +1140,21 @@ class Engine {
             if (!this.#isScrolling(ws, mon)) continue;
             const snap = this.#stripSnapshot(ws, mon);
             if (!snap) continue;
+
+            // v0.742: NO FOCUS, NO MOVEMENT. Every strip move in this design
+            // is anchored on an activation; with no focused window (a panel/
+            // desktop click unfocused everything, or the last focused window
+            // just closed before Muffin refocused) the planner would pick a
+            // phantom drop winner and churn the layout — observed: a panel
+            // corner click re-tiled the monitor, stretched a window across
+            // the boundary and minimized an unrelated one. A transitional
+            // activation target or a pending click activation still settles
+            // through this path.
+            if (snap.focusIndex === null && !this.#activeTargetKey() && !this.#pendingClickActivation) {
+                if (this.#sdBool('debugRetileLog', false))
+                    global.log(`tile-DBG focus-null-skip ws=${ws} mon=${mon} (no reflow)`);
+                continue;
+            }
 
             const stripKeys = snap.stripKeys;
             const realizedByKey = snap.realizedByKey;
@@ -2359,6 +2376,29 @@ class Engine {
             const skip = (why) => {
                 if (dbg) global.log(`tile-DBG click-skip ws=${ws} mon=${mon} at=${Math.round(x)},${Math.round(y)} ${why}`);
             };
+
+            // v0.742: EDGE-COLUMN catch (panel row). The hyprmon-edge helper
+            // normally swallows edge presses, so they never reach this
+            // handler. Over the panel rows its InputOnly strip loses input
+            // to Muffin's panel window (observed boundary: the panel strut
+            // bottom): the press falls onto the panel, unfocuses everything,
+            // and the resulting focus-less retile churned the strip. The
+            // stage sees EVERY press — so if an edge-column press is here,
+            // the strip did not swallow it: run the same edge action the
+            // helper's focus-edge command triggers. EDGE matches the
+            // helper's strip width (default 2).
+            const EDGE = 2;
+            const mg = geos[mon];
+            if (mg) {
+                let dir = null;
+                if (x >= mg.x && x < mg.x + EDGE) dir = 'W';
+                else if (x >= mg.x + mg.width - EDGE && x < mg.x + mg.width) dir = 'E';
+                if (dir) {
+                    if (dbg) global.log(`tile-DBG click-edge ws=${ws} mon=${mon} at=${Math.round(x)},${Math.round(y)} dir=${dir}`);
+                    this.#focusEdgeMonitor(mg.x, dir, mon);
+                    return;
+                }
+            }
 
             const snap = this.#stripSnapshot(ws, mon);
             if (!snap || !snap.stripKeys || !snap.stripKeys.length) { skip('no-strip'); return; }

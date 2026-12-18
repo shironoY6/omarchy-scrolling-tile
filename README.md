@@ -132,7 +132,12 @@ monitors get mirrored 2px columns inside the gap between them. A click
 steps the strip toward the edge (same monitor) or activates the managed
 window closest to the clicked edge (another monitor). Strips map only
 while the edge-state gate is fresh and tiling is on — otherwise clicks
-pass through to the windows underneath. `./install.sh` builds it into
+pass through to the windows underneath. Over the panel rows the panel
+window keeps input (an X11 stacking limit the strips can't beat), so
+there the engine itself catches the edge press from its stage handler
+instead — the click also reaches the panel background, but a plain
+panel click no longer disturbs the layout (no focused window, no
+reflow). `./install.sh` builds it into
 `~/.local/bin` and registers its autostart entry pointing at this
 engine's hooks dir; `--no-edge` skips it, and missing gcc/X11 headers
 only downgrade the install — the engine itself never needs the helper.
