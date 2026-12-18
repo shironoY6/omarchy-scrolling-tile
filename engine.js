@@ -145,7 +145,16 @@ class Engine {
     // window that hangs past the work-area edge activates it even though
     // focus-follows-mouse already focused it (no focus notify follows the
     // click). Held until release, where a drag (grab in flight) vetoes it.
+    // v0.744: press/release now come from the hyprmon-edge XI2 click relay
+    // (hooks/x-clicks -> ExternalHooks -> ctx.onXClick), NOT from the stage:
+    // the Clutter stage never sees presses landing on client windows.
     #pendingClickActivation = null; // { ws, mon, key, pressX, pressY, at }
+    // v0.744: recent edge-action X server press times ("xt"). One physical
+    // strip click can reach the engine twice — the helper's focus-edge
+    // command and (on the raw-first race) the XI2 relay line for the same
+    // press; both carry the identical X server time. First one acts, the
+    // duplicate is dropped on an exact match in this ring.
+    #recentEdgeXt = [];
 
     #perfStats = {
         retiles: 0, focusRetiles: 0, retileScheduled: 0,
@@ -300,16 +309,18 @@ class Engine {
                 }
                 if (t === Clutter.EventType.BUTTON_PRESS || t === Clutter.EventType.BUTTON_RELEASE) {
                     this.#lastActivateInputAt = Date.now();
-                    // v0.730: a press can BE the activation. Under
-                    // focus-follows-mouse a click on a hanging window's
-                    // sliver changes nothing observable — the hover already
-                    // focused it, so no focus notify follows and the
-                    // engine (driven by notify::focus-window) never sees
-                    // the click. Hit-test the press point against the
-                    // strip windows instead. Never consume: the press
-                    // still reaches the app.
-                    if (t === Clutter.EventType.BUTTON_PRESS) this.#onClickActivate(ev);
-                    else this.#finishClickActivation();
+                    // v0.744: click-activation left this handler. The Clutter
+                    // stage only receives events routed to Cinnamon's own
+                    // windows (panel, desktop, overview, ghosts): presses
+                    // landing on CLIENT windows go straight to those windows
+                    // in X and never reach here (root-level core ButtonPress
+                    // selection verified empty for them — the exact blind spot
+                    // that made click-activation flaky). hyprmon-edge's XI2
+                    // raw-button snooper sees every click at the device level
+                    // and relays it through hooks/x-clicks; ctx.onXClick (the
+                    // ExternalHooks wiring below) is the single activation
+                    // source now. This handler keeps only the "real input"
+                    // stamp for the hover-vs-activation focus rule.
                 } else if (t === Clutter.EventType.KEY_PRESS || t === Clutter.EventType.KEY_RELEASE) {
                     let m = 0;
                     try {
@@ -428,7 +439,20 @@ class Engine {
             revealEdgeOnFocusedMonitor: (ws, mon) => this.#revealEdge(ws, this.#hookMonitor(mon)),
             focusNeighbor: (ws, mon, dir) => this.#focusNeighbor(ws, this.#hookMonitor(mon), dir),
             focusNeighborPointer: (ws, mon, dir) => this.#focusNeighborPointer(ws, this.#hookMonitor(mon), dir),
-            focusEdgeMonitor: (monitorX, dir, monitorHint) => this.#focusEdgeMonitor(monitorX, dir, monitorHint),
+            focusEdgeMonitor: (monitorX, dir, monitorHint, xt) => this.#focusEdgeMonitor(monitorX, dir, monitorHint, xt),
+            // v0.744: the hyprmon-edge XI2 raw-button relay (hooks/x-clicks)
+            // — THE click-activation source. Press hit-tests the strip rects,
+            // release finishes it (drag vetoes live inside). The press also
+            // stamps the activation-input window, same as the stage handler
+            // (which stays as an extra stamp source for panel/desktop clicks).
+            onXClick: (x, y, button, isPress, clickTime) => {
+                if (isPress) {
+                    this.#lastActivateInputAt = Date.now();
+                    this.#onClickActivate(x, y, button, clickTime);
+                } else {
+                    this.#finishClickActivation();
+                }
+            },
             swapNeighbor: (ws, mon, dir) => this.#swapNeighbor(ws, this.#hookMonitor(mon), dir),
             resizeStep: (ws, mon, sign) => this.#resizeStep(ws, this.#hookMonitor(mon), sign),
             openTerminal: () => this.#openTerminal(),
@@ -2408,7 +2432,12 @@ class Engine {
     // visible window never moves the arrangement. The activation lands on
     // RELEASE so a title-bar drag (grab in flight) vetoes it — the drop
     // path settles drags with fresh coords instead.
-    #onClickActivate(ev) {
+    // v0.744: called from the hyprmon-edge XI2 click relay, NOT the Clutter
+    // stage — the stage never sees clicks on client windows, which is exactly
+    // where click-activation used to go blind. clickTime is the press's X
+    // server time, handed to the edge-column catch so it can collapse against
+    // the helper's own focus-edge command for the same physical strip click.
+    #onClickActivate(x, y, button, clickTime) {
         this.#pendingClickActivation = null;
         try {
             // v0.743: every early-out below gets a debug line. The silent
@@ -2416,7 +2445,7 @@ class Engine {
             // that hid the v0.730 dead path for a whole release — a left
             // click that produces NO log at all is now impossible.
             const dbg0 = this.#sdBool('debugRetileLog', false);
-            const btn = ev.get_button ? ev.get_button() : (ev.button !== undefined ? ev.button : 1);
+            const btn = Number(button);
             if (btn !== 1) {
                 // v0.743: silent by default (right/middle clicks are everywhere),
                 // but under debug a non-left press must still leave a trace —
@@ -2425,14 +2454,9 @@ class Engine {
                 if (dbg0) global.log(`tile-DBG click-ignore btn=${btn}`);
                 return;
             }
-            let x = null, y = null;
-            if (ev.get_coords) { const c = ev.get_coords(); if (c) { x = c[0]; y = c[1]; } }
-            if (x === null && ev.x !== undefined) { x = ev.x; y = ev.y; }
+            x = Number(x); y = Number(y);
             if (!Number.isFinite(x) || !Number.isFinite(y)) {
-                if (dbg0) {
-                    global.log(`tile-DBG click-skip btn=${btn} no-coords ` +
-                        `(get_coords=${typeof ev.get_coords} ev.x=${ev.x} ev.y=${ev.y})`);
-                }
+                if (dbg0) global.log(`tile-DBG click-skip btn=${btn} no-coords (${x},${y})`);
                 return;
             }
 
@@ -2475,16 +2499,18 @@ class Engine {
                 if (dbg) global.log(`tile-DBG click-skip ws=${ws} mon=${mon} at=${Math.round(x)},${Math.round(y)} ${why}`);
             };
 
-            // v0.742: EDGE-COLUMN catch (panel row). The hyprmon-edge helper
-            // normally swallows edge presses, so they never reach this
-            // handler. Over the panel rows its InputOnly strip loses input
-            // to Muffin's panel window (observed boundary: the panel strut
-            // bottom): the press falls onto the panel, unfocuses everything,
-            // and the resulting focus-less retile churned the strip. The
-            // stage sees EVERY press — so if an edge-column press is here,
-            // the strip did not swallow it: run the same edge action the
-            // helper's focus-edge command triggers. EDGE matches the
-            // helper's strip width (default 2).
+            // v0.742: EDGE-COLUMN catch (panel row), v0.744: fed by the XI2
+            // relay. The hyprmon-edge helper normally swallows edge presses
+            // (and suppresses their relay lines), so they never get here.
+            // Over the panel rows its InputOnly strip loses input to Muffin's
+            // panel window (observed boundary: the panel strut bottom): the
+            // press falls onto the panel, unfocuses everything, and the
+            // resulting focus-less retile churned the strip. XI2 raw events
+            // don't care which window took the press — so if an edge-column
+            // press is in the relay, the strip did not swallow it: run the
+            // same edge action the helper's focus-edge command triggers. The
+            // xt dedup in #focusEdgeMonitor collapses a double (raw-first
+            // race). EDGE matches the helper's strip width (default 2).
             const EDGE = 2;
             const mg = geos[mon];
             if (mg) {
@@ -2492,8 +2518,8 @@ class Engine {
                 if (x >= mg.x && x < mg.x + EDGE) dir = 'W';
                 else if (x >= mg.x + mg.width - EDGE && x < mg.x + mg.width) dir = 'E';
                 if (dir) {
-                    if (dbg) global.log(`tile-DBG click-edge ws=${ws} mon=${mon} at=${Math.round(x)},${Math.round(y)} dir=${dir}`);
-                    this.#focusEdgeMonitor(mg.x, dir, mon);
+                    if (dbg) global.log(`tile-DBG click-edge ws=${ws} mon=${mon} at=${Math.round(x)},${Math.round(y)} dir=${dir} xt=${clickTime === null || clickTime === undefined ? '-' : clickTime}`);
+                    this.#focusEdgeMonitor(mg.x, dir, mon, clickTime);
                     return;
                 }
             }
@@ -2731,9 +2757,27 @@ class Engine {
     // one window toward the edge. Another monitor: activate the managed
     // window closest to the clicked edge. Mirrors hyprmon's #focusEdgeMonitor
     // with this fork's landing-rule membership (not Muffin's stored monitor).
-    #focusEdgeMonitor(monitorX, dir, monitorHint) {
+    // v0.744: xt = X server time of the press (focus-edge command) or of the
+    // relayed raw press (edge-column catch). One physical strip click can
+    // reach the engine through BOTH paths (raw events can be queued before
+    // the strip's core ButtonPress reaches the helper); both carry the
+    // identical server time, so the first one acts and the exact-match
+    // duplicate in #recentEdgeXt is dropped.
+    #focusEdgeMonitor(monitorX, dir, monitorHint, xt) {
         const d = String(dir || '').toUpperCase();
         if (d !== 'W' && d !== 'E') return;
+
+        const xtN = Number(xt);
+        if (Number.isFinite(xtN) && xtN !== 0) {
+            const now = Date.now();
+            if (this.#recentEdgeXt.some(e => e.xt === xtN && now - e.at < 3000)) {
+                if (this.#sdBool('debugRetileLog', false))
+                    global.log(`tile-DBG edge-dedup xt=${xtN} dir=${d} monitorX=${monitorX}`);
+                return;
+            }
+            this.#recentEdgeXt.push({ xt: xtN, at: now });
+            if (this.#recentEdgeXt.length > 16) this.#recentEdgeXt.shift();
+        }
 
         const ws = this.#activeWsIndex();
         // Gate: edge clicks only act while tiling is enabled. The helper also

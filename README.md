@@ -29,6 +29,9 @@ ghost sliver to switch into the window partially outside.
   has none), and the pointer follows the window if the pan slid it out from
   under the cursor. Clicking a FULLY VISIBLE window never moves the layout
   — a side-by-side copy/paste arrangement survives clicking either window.
+  The click source is the hyprmon-edge helper's XI2 raw-button relay
+  (v0.744, see below): Cinnamon's stage never sees presses landing on
+  client windows, and only device-level XI2 raw events see every click.
 - An engine-minimized window that the user brings back (taskbar click,
   Alt+Tab) stays back: the engine notices the escape and reflows the strip
   around it instead of re-hiding it.
@@ -136,7 +139,8 @@ mac-keys installer offers to switch this engine keyless, making mac-keys
 the hotkey owner.
 
 Actions accepted in command.json: focus-neighbor, focus-edge (dir W/E +
-monitorX, for screen-edge click strips), swap-neighbor, resize-step,
+monitorX + xt, the strip press's X server time, for screen-edge click
+strips), swap-neighbor, resize-step,
 toggle-scrolling, reveal-edge, open-terminal, toggle-tiling, toggle-gaps,
 retile (arg=force), reset-layout, toggle-float, defloat-all, show-status,
 notify, dump-geometry, dump-stats, perf-reset, perf-ab.
@@ -152,7 +156,7 @@ window closest to the clicked edge (another monitor). Strips map only
 while the edge-state gate is fresh and tiling is on — otherwise clicks
 pass through to the windows underneath. Over the panel rows the panel
 window keeps input (an X11 stacking limit the strips can't beat), so
-there the engine itself catches the edge press from its stage handler
+there the engine itself catches the edge press from the XI2 click relay
 instead — the click also reaches the panel background, but a plain
 panel click no longer disturbs the layout (no focused window, no
 reflow). `./install.sh` builds it into
@@ -162,6 +166,23 @@ only downgrade the install — the engine itself never needs the helper.
 (Width/top stay tunable via `--width`/`--top`; the earlier pointer
 friction at monitor boundaries was removed — with the strips on the
 boundary themselves it only got in the way.)
+
+XI2 click relay (v0.744): the same helper also selects XI2 RAW button
+events on the root window (device-level snooping — no grabs, nothing
+consumed; `XIAllDevices`, the only selection that delivers every
+press AND release on this Xorg) and appends one NDJSON line per
+left/middle/right event to `hooks/x-clicks`: root coords resolved with
+XQueryPointer at event time, plus the X server time and wall-clock
+`ts`. This is why click-activation works over CLIENT windows at all:
+neither Cinnamon's Clutter stage nor a root core-selection ever sees
+those presses — they go straight to the client. The engine consumes
+the file incrementally on its 100 ms poll (stale-guarded via `ts`,
+rotated at 64 KiB, self-healing if the file is deleted); duplicate
+slave/master copies collapse on the server time, presses swallowed by
+the strips are suppressed (and the focus-edge command carries the
+press's server time as `xt` so a raw-first race dedups exactly — one
+physical edge click, one action). Needs `libxi-dev` (+ `-lXi`);
+without it the helper degrades to strips-only, as before.
 
 Model modules come from hyprmon: tiling-state-io.js and forced-float-rules.js
 are reused verbatim; scrolling-layout.js, window-utils.js and window-grabs.js

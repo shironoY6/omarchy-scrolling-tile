@@ -3,7 +3,7 @@
 //
 // Same protocol as hyprmon's: ~/.config/<uuid>/hooks/command.json is consumed
 // once per poll (100 ms), status.json is rewritten on dirty or every 1 s.
-// Three additions over the original:
+// Four additions over the original:
 //   - the new strip actions (focus-neighbor, swap-neighbor, resize-step,
 //     open-terminal, toggle-float, reset-layout);
 //   - the edge-click gate for the hyprmon-edge C helper: hooks/edge-state
@@ -13,6 +13,10 @@
 //     a key pressed while the engine was reloading must not fire on the next
 //     load. In-process hotkey dispatch (hotkeys.js) omits ts and is never
 //     stale.
+//   - v0.744: hooks/x-clicks — the hyprmon-edge XI2 click relay (NDJSON,
+//     consumed incrementally per poll). Raw button events from the X server
+//     are the engine's only complete view of real clicks (see engine.js
+//     #onClickActivate); they drive click-activation via ctx.onXClick.
 
 const Gio = imports.gi.Gio;
 const GLib = imports.gi.GLib;
@@ -32,6 +36,8 @@ class ExternalHooks {
     #statusPath;
     #commandPath;
     #edgeStatePath;
+    #xClicksPath;        // v0.744: NDJSON click relay from hyprmon-edge (XI2)
+    #xClicksConsumed = 0; // bytes of x-clicks already processed
     #lastBadCommandText = '';
     #lastBadCommandAt = 0;
 
@@ -44,6 +50,7 @@ class ExternalHooks {
         this.#statusPath = `${this.#baseDir}/status.json`;
         this.#commandPath = `${this.#baseDir}/command.json`;
         this.#edgeStatePath = `${this.#baseDir}/edge-state`;
+        this.#xClicksPath = `${this.#baseDir}/x-clicks`;
 
         this.#ensureDir();
         this.requestStatusRefresh('init');
@@ -82,6 +89,7 @@ class ExternalHooks {
     #pollOnce() {
         this.#ensureDir();
         this.#consumeCommandFile();
+        this.#consumeXClicksFile();
 
         const now = Date.now();
         if (this.#statusDirty || (now - this.#lastStatusWriteAt) >= 1000) {
@@ -161,6 +169,51 @@ class ExternalHooks {
         this.requestStatusRefresh('command-applied');
     }
 
+    // v0.744: consume the hyprmon-edge XI2 click relay (hooks/x-clicks).
+    // NDJSON: one line per raw button event, appended by the C helper
+    // ({x, y, button, press, time, ts}). We track a consumed byte offset;
+    // when the file SHRINKS the helper rotated it — restart at 0 (the drop
+    // is at most a few stale clicks). Only lines ending in \n are processed;
+    // a partial tail stays unconsumed until complete. ts gets the same
+    // stale guard as commands: a click recorded before an engine reload must
+    // not fire on the next load.
+    #consumeXClicksFile() {
+        if (!this.#ctx.onXClick) return;
+        let text;
+        try {
+            const file = Gio.File.new_for_path(this.#xClicksPath);
+            if (!file.query_exists(null)) { this.#xClicksConsumed = 0; return; }
+            const [ok, contents] = file.load_contents(null);
+            if (!ok) return;
+            text = String(contents || ''); // ASCII NDJSON: bytes == chars
+        } catch (e) {
+            return;
+        }
+        if (text.length < this.#xClicksConsumed) this.#xClicksConsumed = 0; // rotated
+        const fresh = text.slice(this.#xClicksConsumed);
+        const nl = fresh.lastIndexOf('\n');
+        if (nl < 0) return; // no complete line yet
+        this.#xClicksConsumed += nl + 1;
+
+        const lines = fresh.slice(0, nl).split('\n');
+        if (lines.length > 200) lines.splice(0, lines.length - 200); // flood cap: newest win
+        for (const line of lines) {
+            const t = line.trim();
+            if (!t) continue;
+            let ev;
+            try { ev = JSON.parse(t); } catch (e2) { continue; } // torn line: drop
+            if (!ev || typeof ev !== 'object') continue;
+            const x = Number(ev.x), y = Number(ev.y), button = Number(ev.button);
+            if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(button)) continue;
+            if (this.#isStale({ ts: Number(ev.ts) })) continue;
+            try {
+                this.#ctx.onXClick(x, y, button, !!ev.press, Number.isFinite(Number(ev.time)) ? Number(ev.time) : null);
+            } catch (e3) {
+                global.logError(`omarchy-scrolling-tile: external-hooks x-click failed: ${e3}`);
+            }
+        }
+    }
+
     #parseWorkspaceIndex(cmd) {
         if (!cmd || typeof cmd !== 'object') return this.#ctx.getActiveWorkspaceIndex ? this.#ctx.getActiveWorkspaceIndex() : 0;
 
@@ -234,7 +287,10 @@ class ExternalHooks {
             if (action === 'focus-edge') {
                 // hyprmon-edge C helper: click on a monitor's edge strip.
                 // dir is W/E, monitorX is the clicked monitor's x origin.
-                if (this.#ctx.focusEdgeMonitor) this.#ctx.focusEdgeMonitor(cmd.monitorX, dir, monitor);
+                // xt (v0.744) is the X server time of the strip press — the
+                // engine uses it to collapse this command against the XI2
+                // click relay's copy of the same physical click.
+                if (this.#ctx.focusEdgeMonitor) this.#ctx.focusEdgeMonitor(cmd.monitorX, dir, monitor, cmd.xt);
                 return;
             }
             if (action === 'swap-neighbor') {

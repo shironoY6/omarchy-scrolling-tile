@@ -30,14 +30,31 @@
  * Monitor hotplug/dock changes are picked up automatically (config timestamp
  * poll every ~4 s): strips are rebuilt when the monitor set changes.
  *
- * Build: gcc -O2 -o hyprmon-edge hyprmon-edge.c -lX11 -lXrandr
- *        (needs libx11-dev + libxrandr-dev on Debian/Ubuntu,
- *         libX11-devel + libXrandr-devel on Fedora)
+ * v0.744 — XI2 click relay (hooks/x-clicks, sibling of --cmd): the engine's
+ * click-activation needs every real button press, but neither Cinnamon's
+ * Clutter stage nor a core ButtonPress selection on root ever sees presses
+ * landing on client windows — in X those go straight to the client. XI2 RAW
+ * events are device-level and see everything. The helper selects
+ * RawButtonPress|RawButtonRelease on root for XIAllDevices (snoop-only:
+ * no grabs, nothing consumed) and appends one NDJSON line per left/middle/
+ * right event — {x, y from XQueryPointer at event time; button; press;
+ * X server time; wall-clock ts} — to hooks/x-clicks, which the engine
+ * consumes incrementally on its 100 ms poll. Duplicate copies of one click
+ * (slave + master devices report the same server time) collapse through a
+ * small (time,button,kind) ring; presses the strips themselves swallowed are
+ * recorded in the same ring so they never get relayed twice (the focus-edge
+ * command carries the press's X time as "xt" for the engine's own dedup).
+ * If XI2 is unavailable the helper degrades to strips-only, as before.
+ *
+ * Build: gcc -O2 -o hyprmon-edge hyprmon-edge.c -lX11 -lXrandr -lXi
+ *        (needs libx11-dev + libxrandr-dev + libxi-dev on Debian/Ubuntu,
+ *         libX11-devel + libXrandr-devel + libXi-devel on Fedora)
  */
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/Xatom.h>
 #include <X11/extensions/Xrandr.h>
+#include <X11/extensions/XInput2.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -74,6 +91,30 @@ static long now_ms(void)
     return (long)tv.tv_sec * 1000L + (long)(tv.tv_usec / 1000L);
 }
 
+/* v0.744: identity of one button event as the X SERVER stamped it. The same
+ * physical click is delivered several times (slave + master copies of one XI2
+ * event share the same server time and button; the strip's core ButtonPress
+ * shares it too). This small ring of recently seen ids collapses the
+ * duplicates: the first copy acts, later copies are ignored. A zero time
+ * never matches (CurrentTime placeholders). */
+struct BtnId { Time t; unsigned int b; char kind; }; /* kind: 'p'ress/'r'elease */
+static struct BtnId g_seen[32];
+static int g_seen_next = 0;
+
+static int seen_or_remember(Time t, unsigned int b, char kind)
+{
+    const int n = (int)(sizeof(g_seen) / sizeof(g_seen[0]));
+    if (t != 0) {
+        for (int i = 0; i < n; i++)
+            if (g_seen[i].t == t && g_seen[i].b == b && g_seen[i].kind == kind)
+                return 1;
+    }
+    struct BtnId *slot = &g_seen[g_seen_next];
+    g_seen_next = (g_seen_next + 1) % n;
+    slot->t = t; slot->b = b; slot->kind = kind;
+    return 0;
+}
+
 typedef struct {
     Window win;
     int monX;   /* monitor x offset — sent as monitorX so the WM maps it */
@@ -89,12 +130,15 @@ typedef struct {
     int top;        /* top reserve in px (0 = full screen height) */
     const char *cmdpath;
     const char *edgepath; /* hooks/edge-state gate file */
+    const char *relaypath;/* hooks/x-clicks NDJSON relay (v0.744) */
+    FILE *relay;          /* NULL = XI2 relay unavailable */
+    long relay_bytes;     /* bytes since the relay file was last rotated */
     int verbose;
     int enabled;          /* -1 unknown, 0 = strips unmapped, 1 = mapped */
     unsigned long last_config_ts;
 } Edge;
 
-static void write_command(Edge *e, int monX, char dir)
+static void write_command(Edge *e, int monX, char dir, Time xt)
 {
     char tmppath[4096];
     snprintf(tmppath, sizeof(tmppath), "%s.tmp", e->cmdpath);
@@ -104,13 +148,58 @@ static void write_command(Edge *e, int monX, char dir)
         if (e->verbose) fprintf(stderr, "hyprmon-edge: cannot open %s: %s\n", tmppath, strerror(errno));
         return;
     }
-    fprintf(f, "{\"action\":\"focus-edge\",\"monitorX\":%d,\"dir\":\"%c\",\"ts\":%ld}",
-            monX, dir, now_ms());
+    /* "xt" = the X server time of the strip press. The XI2 relay may carry
+     * the same physical click (raw events are device-level and can be queued
+     * before the strip's core ButtonPress reaches us); the engine dedups the
+     * two paths on this exact server time. */
+    fprintf(f, "{\"action\":\"focus-edge\",\"monitorX\":%d,\"dir\":\"%c\",\"ts\":%ld,\"xt\":%lu}",
+            monX, dir, now_ms(), (unsigned long)xt);
     fclose(f);
     if (rename(tmppath, e->cmdpath) != 0 && e->verbose)
         fprintf(stderr, "hyprmon-edge: rename failed: %s\n", strerror(errno));
     if (e->verbose)
         fprintf(stderr, "hyprmon-edge: focus-edge monitorX=%d dir=%c\n", monX, dir);
+}
+
+/* v0.744: append one NDJSON line per relayed raw button event to
+ * hooks/x-clicks. The engine consumes the file incrementally (byte offset);
+ * at ~64 KiB we rotate (truncate + recreate) so a long session can't grow it
+ * — the engine detects the shrink and restarts at offset 0, losing only
+ * stale unconsumed clicks. Raw events carry NO coordinates, so the caller
+ * resolved root coords with XQueryPointer at event time (verified exact). */
+static void write_xclick(Edge *e, int x, int y, unsigned int button, int press, Time t)
+{
+    /* Self-heal: if the file at relaypath was deleted/replaced since we
+     * opened it (st_ino differs), our FILE* writes to an orphaned inode.
+     * Reopen against the live path. */
+    if (e->relay) {
+        struct stat mine, live;
+        if (fstat(fileno(e->relay), &mine) == 0 && stat(e->relaypath, &live) == 0 &&
+            (mine.st_ino != live.st_ino || mine.st_dev != live.st_dev)) {
+            fclose(e->relay);
+            e->relay = NULL;
+        }
+    }
+    if (!e->relay) e->relay = fopen(e->relaypath, "a");
+    if (!e->relay) return;
+    if (e->relay_bytes > 65536) {
+        fclose(e->relay);
+        e->relay = fopen(e->relaypath, "w");
+        e->relay_bytes = 0;
+        if (!e->relay) return;
+    }
+    char buf[160];
+    int n = snprintf(buf, sizeof(buf),
+                     "{\"x\":%d,\"y\":%d,\"button\":%u,\"press\":%d,\"time\":%lu,\"ts\":%ld}\n",
+                     x, y, button, press, (unsigned long)t, now_ms());
+    if (n <= 0) return;
+    if (fwrite(buf, 1, (size_t)n, e->relay) == (size_t)n) {
+        fflush(e->relay);
+        e->relay_bytes += n;
+    }
+    if (e->verbose)
+        fprintf(stderr, "hyprmon-edge: x-click %s btn=%u at %d,%d xt=%lu\n",
+                press ? "press" : "release", button, x, y, (unsigned long)t);
 }
 
 static void destroy_strips(Edge *e)
@@ -335,6 +424,10 @@ int main(int argc, char **argv)
         edgepath = edgepath_buf;
     }
 
+    /* Click relay: always a sibling of --cmd inside the hooks dir. */
+    static char relaypath_buf[4256];
+    snprintf(relaypath_buf, sizeof(relaypath_buf), "%s/x-clicks", hooksdir);
+
     /* Single instance. */
     int lockfd = open(lockpath, O_CREAT | O_RDWR, 0644);
     if (lockfd < 0) {
@@ -364,6 +457,7 @@ int main(int argc, char **argv)
     e.top = top;
     e.cmdpath = cmdpath;
     e.edgepath = edgepath;
+    e.relaypath = relaypath_buf;
     e.verbose = verbose;
     e.enabled = -1;
 
@@ -376,6 +470,47 @@ int main(int argc, char **argv)
                 e.nstrips, e.width, e.top, e.cmdpath);
     sync_edge_state(&e);
 
+    /* v0.744: XI2 raw button snooper — the click-activation source of truth.
+     * Raw events are device-level: they see every physical click anywhere,
+     * including over client windows, which core-protocol selections never
+     * see (verified against this Xorg: root ButtonPress selection yields
+     * nothing for client-window clicks; only XI2 raw events arrive).
+     * XIAllDevices is deliberate: the XIAllMasterDevices selection delivered
+     * presses inconsistently and NEVER delivered releases (ground-truth
+     * probe, Xorg 21.1.11); XIAllDevices delivers press+release for every
+     * button, as slave copies with identical server times — the g_seen ring
+     * collapses them. Snoop-only: no grabs, nothing consumed, Cinnamon and
+     * the apps keep all their events. XIQueryVersion must be passed the
+     * caller's highest supported version (2.0) or Xorg returns BadValue. */
+    int xi_ok = 0;
+    {
+        int maj = 2, min = 0;
+        if (XIQueryVersion(dpy, &maj, &min) == Success && maj >= 2) {
+            static unsigned char ximask[XIMaskLen(XI_LASTEVENT)];
+            memset(ximask, 0, sizeof(ximask));
+            XISetMask(ximask, XI_RawButtonPress);
+            XISetMask(ximask, XI_RawButtonRelease);
+            XIEventMask em;
+            em.deviceid = XIAllDevices;
+            em.mask_len = (int)sizeof(ximask);
+            em.mask = ximask;
+            if (XISelectEvents(dpy, e.root, &em, 1) == 0) {
+                XSync(dpy, False);
+                xi_ok = 1;
+            }
+        }
+    }
+    if (xi_ok) {
+        e.relay = fopen(relaypath_buf, "a");
+        if (!e.relay)
+            fprintf(stderr, "hyprmon-edge: cannot open click relay %s: %s (will retry per click)\n",
+                    relaypath_buf, strerror(errno));
+    }
+    if (xi_ok && verbose)
+        fprintf(stderr, "hyprmon-edge: XI2 click relay ON -> %s\n", relaypath_buf);
+    else if (!xi_ok)
+        fprintf(stderr, "hyprmon-edge: XI2 click relay unavailable (server too old or selection failed); strips still work\n");
+
     int fd = ConnectionNumber(dpy);
     long tick = 0;
 
@@ -383,13 +518,49 @@ int main(int argc, char **argv)
         while (XPending(dpy) > 0) {
             XEvent ev;
             XNextEvent(dpy, &ev);
+            if (ev.type == GenericEvent) {
+                /* v0.744: XI2 raw button events (press/release), selected on
+                 * root for XIAllDevices. Buttons 1..3 only: the wheel is
+                 * buttons 4/5 and fires at scroll speed — the relay stays
+                 * quiet on it. Same-click slave/master copies share one
+                 * server time; the g_seen ring keeps the first copy only. */
+                XGenericEventCookie *ck = &ev.xcookie;
+                if (xi_ok && (ck->evtype == XI_RawButtonPress || ck->evtype == XI_RawButtonRelease)) {
+                    if (XGetEventData(dpy, ck)) {
+                        XIRawEvent *re = (XIRawEvent *)ck->data;
+                        int press = (ck->evtype == XI_RawButtonPress);
+                        if (re->detail >= Button1 && re->detail <= Button3 &&
+                            !seen_or_remember(re->time, re->detail, press ? 'p' : 'r')) {
+                            /* Raw events carry no coordinates: resolve the
+                             * pointer from the server (exact at event time —
+                             * verified against scripted positions). */
+                            Window rw, cw;
+                            int wx, wy, px = 0, py = 0;
+                            unsigned int km;
+                            if (XQueryPointer(dpy, e.root, &rw, &cw, &px, &py, &wx, &wy, &km))
+                                write_xclick(&e, px, py, re->detail, press, re->time);
+                        }
+                        XFreeEventData(dpy, ck);
+                    }
+                }
+                continue;
+            }
             if (ev.type == ButtonPress) {
                 int idx = strip_index(&e, ev.xbutton.window);
-                if (idx >= 0 && ev.xbutton.button == Button1) {
-                    write_command(&e, e.strips[idx].monX, e.strips[idx].dir);
-                    /* The focus change this triggers will restack windows;
-                     * pull the strips back on top immediately. */
-                    raise_strips(&e);
+                if (idx >= 0) {
+                    /* v0.744: a strip press also arrives as an XI2 raw event
+                     * (device-level, sometimes queued BEFORE this core event).
+                     * Record it so a later raw copy is squashed and never
+                     * relayed; if the raw copy got first, the relay line and
+                     * this command share the same X server time ("xt") and the
+                     * engine's edge-dedup ring collapses the double action. */
+                    seen_or_remember(ev.xbutton.time, ev.xbutton.button, 'p');
+                    if (ev.xbutton.button == Button1) {
+                        write_command(&e, e.strips[idx].monX, e.strips[idx].dir, ev.xbutton.time);
+                        /* The focus change this triggers will restack windows;
+                         * pull the strips back on top immediately. */
+                        raise_strips(&e);
+                    }
                 }
                 /* Any button is swallowed here; only left button acts. */
             }
@@ -418,6 +589,7 @@ int main(int argc, char **argv)
     }
 
     if (verbose) fprintf(stderr, "hyprmon-edge: exiting\n");
+    if (e.relay) fclose(e.relay);
     destroy_strips(&e);
     XCloseDisplay(dpy);
     close(lockfd);

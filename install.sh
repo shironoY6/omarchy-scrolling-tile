@@ -166,7 +166,7 @@ remove_translations() {
 # hooks dir. The engine's JS half (focus-edge action + edge-state gate) is
 # always installed — without the helper the strips simply don't exist and
 # clicks at the screen edges behave normally. Skipped on --no-edge or when
-# gcc / the X11+Xrandr headers are missing.
+# gcc / the X11+Xrandr+XInput2 headers are missing.
 install_edge_helper() {
   if [[ "$NO_EDGE" == "1" ]]; then
     echo "NOTE: --no-edge: skipping the hyprmon-edge helper."
@@ -183,12 +183,12 @@ install_edge_helper() {
   # Header probe before the real build (same graceful pattern as msgfmt).
   local probe
   probe="$(mktemp)"
-  if ! printf '#include <X11/Xlib.h>\n#include <X11/extensions/Xrandr.h>\nint main(void){return 0;}\n' \
-       | gcc -x c - -lX11 -lXrandr -o "$probe" 2>/dev/null; then
+  if ! printf '#include <X11/Xlib.h>\n#include <X11/extensions/Xrandr.h>\n#include <X11/extensions/XInput2.h>\nint main(void){return 0;}\n' \
+       | gcc -x c - -lX11 -lXrandr -lXi -o "$probe" 2>/dev/null; then
     rm -f "$probe"
-    echo "NOTE: X11/Xrandr headers not found; skipping the hyprmon-edge helper."
-    echo "      Install 'libx11-dev' + 'libxrandr-dev' (Debian/Ubuntu)"
-    echo "      or 'libX11-devel' + 'libXrandr-devel' (Fedora), then re-run."
+    echo "NOTE: X11/Xrandr/XInput2 headers not found; skipping the hyprmon-edge helper."
+    echo "      Install 'libx11-dev' + 'libxrandr-dev' + 'libxi-dev' (Debian/Ubuntu)"
+    echo "      or 'libX11-devel' + 'libXrandr-devel' + 'libXi-devel' (Fedora), then re-run."
     return 0
   fi
   rm -f "$probe"
@@ -197,7 +197,7 @@ install_edge_helper() {
   mkdir -p "$BIN_DIR"
   # Build to a temp name + atomic rename: a running hyprmon-edge holds the
   # old binary open, and renaming over a running executable fails (ETXTBSY).
-  if ! gcc -O2 -Wall -o "$BIN_DIR/.hyprmon-edge.new" "$SCRIPT_DIR/hyprmon-edge.c" -lX11 -lXrandr; then
+  if ! gcc -O2 -Wall -o "$BIN_DIR/.hyprmon-edge.new" "$SCRIPT_DIR/hyprmon-edge.c" -lX11 -lXrandr -lXi; then
     rm -f "$BIN_DIR/.hyprmon-edge.new"
     echo "ERROR: hyprmon-edge.c failed to build; leaving any previous binary untouched."
     return 0
