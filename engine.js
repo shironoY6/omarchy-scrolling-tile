@@ -473,6 +473,7 @@ class Engine {
                 return ok;
             },
             dumpGeometry: () => this.#dumpGeometryDebug(),
+            dumpGhosts: () => this.#dumpGhostsDebug(),
             dumpStats: () => this.#dumpStats(),
             perfReset: () => this.#perfReset(),
             perfAB: (off) => wu.setPerfAB(!!off),
@@ -3182,6 +3183,21 @@ class Engine {
                 const r = w.get_frame_rect();
                 global.log(`tile-GEOM-DUMP mon=${m} key=${this.#windowKey(w)} "${(w.get_title && w.get_title()) || ''}" frame=(${r.x},${r.y} ${r.width}x${r.height})`);
             }
+        }
+    }
+
+    // v0.747 DEBUG: where every ghost actor actually sits — the ground truth
+    // for aiming a live ghost click (the planner geometry is many passes deep;
+    // reading the actors beats recomputing them).
+    #dumpGhostsDebug() {
+        const rows = (this.#ghosts && typeof this.#ghosts.debugDump === 'function')
+            ? this.#ghosts.debugDump() : [];
+        if (!rows.length) { global.log('tile-DBG ghost-dump: none'); return; }
+        for (const r of rows) {
+            const s = r.slice || {};
+            const b = r.box || {};
+            global.log(`tile-DBG ghost-dump key=${r.key} slice=(${s.x},${s.y} ${s.width}x${s.height}) ` +
+                `box=(${b.x},${b.y} ${b.width}x${b.height})`);
         }
     }
 

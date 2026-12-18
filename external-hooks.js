@@ -344,6 +344,10 @@ class ExternalHooks {
                 if (this.#ctx.dumpStats) this.#ctx.dumpStats();
                 return;
             }
+            if (action === 'dump-ghosts' || action === 'ghost-dump') {
+                if (this.#ctx.dumpGhosts) this.#ctx.dumpGhosts();
+                return;
+            }
             if (action === 'perf-reset' || action === 'stats-reset') {
                 if (this.#ctx.perfReset) this.#ctx.perfReset();
                 return;

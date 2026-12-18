@@ -102,6 +102,22 @@ class GhostPreview {
         return g ? g.window : null;
     }
 
+    // v0.747 DEBUG: dump every live ghost's on-screen placement — the slice
+    // it was laid out for and the actor's current allocation. Lets a live
+    // test aim a click at a ghost without guessing the planner geometry.
+    debugDump() {
+        const out = [];
+        for (const k in this._ghosts) {
+            const g = this._ghosts[k];
+            let box = null;
+            try {
+                box = { x: g.box.get_x(), y: g.box.get_y(), width: g.box.get_width(), height: g.box.get_height() };
+            } catch (e) {}
+            out.push({ key: k, slice: g.slice || null, box });
+        }
+        return out;
+    }
+
     // Create (or refresh) the ghost for `key`.
     //  - `slice`: the work-area-clipped rect the window occupies on screen.
     //    A null/empty slice removes any existing ghost (nothing to show).
