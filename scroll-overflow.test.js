@@ -2359,6 +2359,88 @@ test('reposition v0.745: monitor mirror — a run window that cannot half-fit pa
     assert.strictEqual(Object.keys(r3.ghostLaneByKey).length, 0);
 });
 
+// ---------------------------------------------------------------------------
+// v0.746: the live "dropped window frozen" regression (2026-12-18)
+// ---------------------------------------------------------------------------
+// The pack loop solves the pan offset over the PACK-LOOP parkSet, but the
+// placement loop parks MORE windows afterwards (extraPark: cells straddling
+// a view edge that cannot live-hang). The collapse pass must re-solve the
+// offset over the FINAL park-zeroed cum — with the stale offset every
+// survivor slides left and the feasible-slide clamp pins the anchor at the
+// view's left edge: the user drops OC-Read at 2327 and it "freezes" at
+// 1938 while the parked neighbour's frame/ghost lands ON the drop x.
+// Replay of the exact live inputs (strip [Nemo=4, OC=5, Brave=1], OC dropped
+// as the winner at 2327/1979/2312, Nemo's cell straddling the view-left edge
+// -> extraPark): the anchor keeps its fav x exactly, every time.
+
+function liveDrop746(pinX) {
+    return computeRepositionLayout({
+        winKeys: ['4', '5', '1'],
+        workArea: { x: 1938, y: 60, width: 1884, height: 1002 }, // mon1 minus panel
+        innerGap: 18, minWidth: 120,
+        widthOverrides: { 1: 1386, 4: 656, 5: 728 },
+        pinsByKey: { '5': { x: pinX, y: 58, width: 710, height: 994 } },
+        dropWinnerKey: '5',
+        monitor: { x: 1920, y: 0, width: 1920, height: 1080, right: 3840, bottom: 1080 },
+        monitors: [{ x: 0, y: 0, width: 1920, height: 1080 }, { x: 1920, y: 0, width: 1920, height: 1080 }],
+        ghostSliverPx: 72,
+    });
+}
+
+test('reposition v0.746: ANCHOR RE-SOLVE — the dropped window keeps its fav x, never freezes at the view-left edge', () => {
+    // The three drops from the live bug report (17:11:40/53/58). Pre-v0.746
+    // ALL THREE put OC at 1938 (the clamp floor) no matter where it landed.
+    const cases = [
+        { pinX: 2327, braveX: 3046, laneX: 2264, laneW: 54 },
+        { pinX: 1979, braveX: 2698, laneX: 1920, laneW: 50 }, // clamped lane — see the next test
+        { pinX: 2312, braveX: 3031, laneX: 2249, laneW: 54 },
+    ];
+    for (const c of cases) {
+        const res = liveDrop746(c.pinX);
+        assert.ok(res, `plan exists for drop@${c.pinX}`);
+        // The anchor keeps its fav rect EXACTLY (pin: no gap padding, fav y/height).
+        assert.deepStrictEqual(rectOf(res, '5'),
+            { x: c.pinX, y: 58, width: 710, height: 994 },
+            `drop@${c.pinX}: the anchor must NOT drift (pre-v0.746 it froze at 1938)`);
+        assert.deepStrictEqual(res.pinSlides, [], `drop@${c.pinX}: no slide — the anchor is honoured`);
+        // Nemo parks collapsed; its hidden frame stays the neighbour copy.
+        assert.deepStrictEqual(res.collapsedKeys, ['4']);
+        assert.deepStrictEqual(res.offscreenKeys, ['4']);
+        assert.deepStrictEqual(rectOf(res, '4'), rectOf(res, '5'));
+        // Brave (1386 wide) keeps the majority-on-its-monitor hang past the edge.
+        assert.deepStrictEqual(res.crossingKeys, ['1']);
+        assert.strictEqual(rectOf(res, '1').x, c.braveX);
+        assert.strictEqual(rectOf(res, '1').width, 1368);
+        // The ghost lane marks the collapsed cell, fully on the monitor.
+        const lane = res.ghostLaneByKey['4'];
+        assert.ok(lane, `drop@${c.pinX}: lane emitted for the collapsed slot`);
+        assert.strictEqual(lane.x, c.laneX);
+        assert.strictEqual(lane.width, c.laneW);
+        assert.strictEqual(lane.y, 60);
+        assert.strictEqual(lane.height, 1002);
+        assert.ok(lane.x >= 1920 && lane.x + lane.width <= 3840, 'the lane never dangles off the monitor');
+    }
+});
+
+test('reposition v0.746: LANE CLAMP — an edge-pinned anchor still gets an on-monitor ghost lane', () => {
+    // Drop@1979: OC sits 41px from the view-left edge, so Nemo's natural
+    // 72px left lane (1907..1979) dangles 13px past the monitor edge.
+    // Pre-v0.746 laneOK rejected it entirely and the engine fell back to a
+    // frame-based ghost AT THE ANCHOR'S POSITION (the "ghost overlaps OC"
+    // complaint). v0.746 clamps the lane into the monitor band: the marker
+    // stays visible and clickable on the on-band part of its true spot.
+    const res = liveDrop746(1979);
+    const lane = res.ghostLaneByKey['4'];
+    assert.ok(lane, 'the dangling lane clamps instead of vanishing');
+    assert.deepStrictEqual(lane, { x: 1920, y: 60, width: 50, height: 1002 });
+    // The clamp only ever shrinks the lane INTO the band — it never grows
+    // past the anchor and never covers a survivor. (A lane that is FULLY
+    // off the band clamps to zero width and laneOK still rejects it — the
+    // v0.745 "no room at the strip end" behavior stands, see the v0.745
+    // scroll tests and the parkMode-ignored reposition test.)
+    assert.ok(lane.x + lane.width <= rectOf(res, '5').x);
+});
+
 test('clampPinRect: shrinks overhang, keeps position inside the area', () => {
     assert.deepStrictEqual(clampPinRect({ x: -50, y: 10, width: 200, height: 100 }, WA),
         { x: 0, y: 10, width: 200, height: 100 });

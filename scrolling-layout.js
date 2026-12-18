@@ -177,9 +177,11 @@ function minOnscreenBandPx(width) {
 //   - the anchor window keeps its exact x; gaps close toward it from both
 //     sides (a parked cell after the anchor moves nothing);
 //   - survivor widths are kept exactly (the no-stretch rule);
-//   - a lane is emitted only when it fits fully on the strip's monitor and
-//     touches no survivor rect; otherwise the caller keeps its own edge
-//     sliver, so a parked window never loses its click target;
+//   - a lane is CLAMPED into the strip's monitor band (v0.746): one that
+//     would dangle past the edge keeps its on-band part; only a lane with
+//     no on-band remnant, or that touches a survivor rect, is dropped —
+//     then the caller keeps its own edge sliver, so a parked window never
+//     loses its click target;
 //   - when the repacked survivors would NOT all stay in the work area the
 //     collapse declines (ok:false) and the caller retries on the next plan.
 // Returns { ok, rects, offset, lanes, collapsed }.
@@ -253,8 +255,24 @@ function packCollapseParked(o) {
         if (!rectFullyInWorkArea(rects[kS], wa, 1)) return ok('survivor-out-of-view');
     }
     const lanes = Object.create(null);
-    const laneAt = (cellStart) => applyInnerGapsToRect(
-        { x: wa.x + (cellStart - off), y: wa.y, width: laneW, height: wa.height }, wa, innerGap);
+    // v0.746 LANE CLAMP: when the anchor is pinned near a view edge the
+    // lane for a parked window can dangle past the monitor/work-area edge.
+    // Clamp the lane INTO the band instead of rejecting it — the marker
+    // stays visible and clickable on the on-band part of its true spot
+    // (a 72px lane with only 50px on the monitor still marks the spot).
+    // A lane that is fully off the band clamps to zero width and laneOK
+    // rejects it as before (the "no room at the strip end" case stands).
+    const clampLane = (lane) => {
+        if (!lane) return lane;
+        const l = mon ? mon.l : wa.x;
+        const r = mon ? mon.r : wa.x + wa.width;
+        const x0 = Math.max(lane.x, l);
+        const x1 = Math.min(lane.x + lane.width, r);
+        if (x1 - x0 >= lane.width) return lane; // nothing dangles
+        return { x: x0, y: lane.y, width: Math.max(0, x1 - x0), height: lane.height };
+    };
+    const laneAt = (cellStart) => clampLane(applyInnerGapsToRect(
+        { x: wa.x + (cellStart - off), y: wa.y, width: laneW, height: wa.height }, wa, innerGap));
     const laneOK = (lane) => {
         if (!lane || !(lane.width >= 8)) return false;
         if (mon) {
@@ -1461,10 +1479,15 @@ function monitorAtPoint(geoms, x, y) {
  *    stays a crossing — unknown topology must never strand a hangable
  *    window; the engine decides hang vs minimize itself.
  *  - PARK COLLAPSE (packCollapseParked, shared with the scroll planner):
- *    parked cells take ZERO width, survivors repack contiguous (the anchor
- *    still holds its x), each parked window gets a ghost LANE flush at the
- *    strip end (dropped when it would dangle off the monitor / band — the
- *    engine falls back to its edge sliver). The parked window's FRAME
+ *    parked cells take ZERO width, survivors repack contiguous — the
+ *    collapse pan is RE-SOLVED over the final park set, so the anchor
+ *    holds its fav x exactly even when windows park late in the classify
+ *    pass (v0.746: the stale pack-loop offset used to slide every
+ *    survivor left and freeze the anchor at the band's left edge). Each
+ *    parked window gets a ghost LANE flush at the strip end; a lane that
+ *    would dangle off the monitor / band is CLAMPED into it (v0.746) and
+ *    dropped only when no on-band remnant remains — the engine falls back
+ *    to its edge sliver there. The parked window's FRAME
  *    stays its fav rect when it has one, else copies its NEXT surviving
  *    neighbour (prev if last) — an honest last-known geometry the width
  *    logic can re-read. The engine minimizes parked windows; leftover
@@ -1791,12 +1814,29 @@ function computeRepositionLayout(opts) {
                 : (keyStr.indexOf(k) < surv0Idx))
                 ? 'left' : 'right';
         }
+        // v0.746 ANCHOR RE-SOLVE: packedOff was solved over the PACK-LOOP
+        // parkSet, but the placement loop may have parked MORE windows via
+        // extraPark afterwards (cells straddling a view edge that are not
+        // hangable). Those cells are now ZERO width, so the stale offset
+        // slides every survivor left and the collapse's feasible-slide clamp
+        // pins the anchor at the view's left edge — the "dropped window
+        // frozen at the strip start while the parked neighbour's ghost
+        // lands on the drop x" regression, replayed live 2026-12-18.
+        // Re-solve the offset over the FINAL park-zeroed cum so the anchor
+        // keeps its fav x exactly (same formula the pack loop used).
+        let collapseOff = packedOff;
+        if (anchorKey && pins[anchorKey]) {
+            let cumZ = 0;
+            const ai2 = keyStr.indexOf(anchorKey);
+            for (let t = 0; t < ai2; t++) cumZ += parkSet.has(keyStr[t]) ? 0 : widths[t];
+            collapseOff = wa.x + cumZ - pins[anchorKey].x;
+        }
         const r5 = packCollapseParked({
             keys, workArea: wa, widths, innerGap,
             laneW: Math.max(8, Math.min(400, Math.floor(Number(o.ghostSliverPx) || 72))),
             mon: monB, parkSet,
             anchorIdx: anchorKey ? keyStr.indexOf(anchorKey) : -1,
-            offset: packedOff, rects: out.rectByKey, sides: sideOf,
+            offset: collapseOff, rects: out.rectByKey, sides: sideOf,
             crossOkKeys: new Set(out.crossingKeys.map(String)),
             noPadKeys: new Set(Object.keys(pins)),
             offsetParksHandled: true, // packedOff was solved over the park-zeroed cum

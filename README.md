@@ -58,12 +58,16 @@ ghost sliver to switch into the window partially outside.
   collapse): a packed cell that leaves the band, and a crossing slot the
   live-hang rule would minimize anyway (its on-monitor slice under half its
   width, or reaching another monitor), takes ZERO width — survivors repack
-  contiguous around the anchor, the parked window minimizes with an honest
+  contiguous around the anchor (the collapse pan is re-solved over the FINAL
+  park set, so windows that park late never drag the anchor off its
+  remembered x — v0.746), the parked window minimizes with an honest
   frame (its own memory, else its surviving neighbour), and its ghost gets
-  a marker LANE flush at the strip end, fully on the monitor, outlined with
+  a marker LANE flush at the strip end, outlined with
   a thin accent border so a featureless slice (a dark nav rail, an empty
-  margin) never reads as a dead pixel column (dropped when
-  no lane fits — the engine's edge sliver covers that case). Leftover
+  margin) never reads as a dead pixel column. A lane that would dangle
+  past the monitor edge is CLAMPED into the band (v0.746), fully on the
+  monitor; only a lane with no on-band remnant is dropped — the engine's
+  edge sliver covers that case. Leftover
   wallpaper exists only PAST the strip end, never between windows. With no
   monitor list available the planner never strands a crossing: it stays
   placed and the engine decides hang vs minimize. Coords survive minimize,
@@ -94,9 +98,9 @@ ghost sliver to switch into the window partially outside.
   stamps the window's current width as an override first, so the width
   survives the park — Muffin clamps frames at unminimize, and the planner
   keeps the stamped width instead of the clamped lie. A parked slot's ghost
-  sits on its marker LANE flush at the strip end when one fits on the
-  monitor, else on the edge sliver (v0.740/v0.745) — off-view never means
-  invisible. A forced
+  sits on its marker LANE flush at the strip end — clamped into the monitor
+  band when it would dangle past the edge (v0.746) — else on the edge
+  sliver (v0.740/v0.745): off-view never means invisible. A forced
   recompute that reproduces the remembered plan exactly (same order,
   offset, off-view and crossing sets) is skipped — the layout stands and
   the ghost slots stop churning.
