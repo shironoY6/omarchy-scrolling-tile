@@ -57,7 +57,7 @@ const Mainloop = imports.mainloop;
 const GLib = imports.gi.GLib;
 const Settings = imports.ui.settings;
 
-const { computeScrollLayout, realizedStripOverlaps, computeRevealEdgeShrink, compareWindowsByPosition, clampPinRect, clampRectExact, computeRepositionLayout, rectFullyInWorkArea, keyAtPoint, monitorAtPoint, rectTouchesOtherMonitor, computeGhostSliver } = require('./hyprmon/scrolling-layout');
+const { computeScrollLayout, realizedStripOverlaps, computeRevealEdgeShrink, compareWindowsByPosition, clampPinRect, clampRectExact, computeRepositionLayout, rectFullyInWorkArea, keyAtPoint, monitorAtPoint, rectTouchesOtherMonitor, computeGhostSliver, slotKeepsGhost } = require('./hyprmon/scrolling-layout');
 const wu = require('./hyprmon/window-utils');
 const { TilingStateIO } = require('./hyprmon/tiling-state-io');
 const { connectWindowGrabs } = require('./hyprmon/window-grabs');
@@ -1885,14 +1885,10 @@ class Engine {
             const isFocus = (focusKey === k);
             const isOffscreen = offscreenSet.has(k);
             const isCrossing = crossingSet.has(k);
-            // v0.740: does the planned rect still PAINT on the physical
-            // monitor? (The monitor runs past the work-area view; a slot can
-            // be off-VIEW and still show a slice on-screen.) Any minimized
-            // slot with such a slice keeps a clipped ghost sliver — the
-            // sliver is the window's only visible marker off-view.
-            const rectOverlapsClip = !!clip
-                && rect.x < clip.x + clip.width && rect.x + rect.width > clip.x
-                && rect.y < clip.y + clip.height && rect.y + rect.height > clip.y;
+            // v0.758: the ghost decision — does this minimized slot still PAINT
+            // on the physical monitor, or is it FULLY off-screen (no ghost) —
+            // lives in scrolling-layout.slotKeepsGhost, used at both minimize
+            // sites below.
             // v0.727: LIVE HANG. A crossing slot whose strict MAJORITY stays
             // inside this strip's own MONITOR — and whose overhang does not
             // reach into ANOTHER monitor — is not minimized: the real window
@@ -1939,7 +1935,13 @@ class Engine {
                 // window really was in the strip, and the wallpaper is only
                 // visible beyond the strip end.
                 const lane = (strip.ghostLaneByKey && strip.ghostLaneByKey[k]) || null;
-                if (lane || !isOffscreen || rectOverlapsClip) {
+                // v0.758: the planner lane must NOT override the rule above — a
+                // slot FULLY off the monitor gets no ghost (README: "Fully
+                // off-screen: minimized with no ghost"), even when the planner
+                // emitted a lane marking where it sat in the strip. Only a slot
+                // that still PAINTS on the monitor (not offscreen, or off-view
+                // yet overlapping the physical monitor) keeps a ghost marker.
+                if (slotKeepsGhost(isOffscreen, rect, clip)) {
                     const side = isOffscreen
                         ? ((strip.parkSideByKey && strip.parkSideByKey[k]) || this.#touchSide(rect, clip))
                         : this.#touchSide(rect, clip);
@@ -2005,8 +2007,9 @@ class Engine {
                             `focus=${focusKey} engineMin=${engineMin}`);
                     }
                     this.#minimizeEngineWindow(k, w, rect, wa,
-                        (!isOffscreen || rectOverlapsClip
-                            || (strip.ghostLaneByKey && strip.ghostLaneByKey[k])), clip,
+                        // v0.758: fully-off-monitor slots get no ghost — the
+                        // lane must not override the README rule.
+                        slotKeepsGhost(isOffscreen, rect, clip), clip,
                         // v0.743: parked side (planner-reported) or the edge
                         // the slot reaches past — either way the ghost is a
                         // thin sliver, not the full copied/straddling rect.

@@ -34,7 +34,7 @@ global.imports = { gi: { Meta: {} }, ui: { main: {} }, mainloop: {} };
 
 const test = require('node:test');
 const assert = require('node:assert');
-const { computeScrollLayout, computeRevealEdgeShrink, minOnscreenBandPx, compareWindowsByPosition, clampPinRect, clampRectExact, computeRepositionLayout, rectFullyInWorkArea, keyAtPoint, monitorAtPoint, rectTouchesOtherMonitor, computeGhostSliver } = require('./hyprmon/scrolling-layout');
+const { computeScrollLayout, computeRevealEdgeShrink, minOnscreenBandPx, compareWindowsByPosition, clampPinRect, clampRectExact, computeRepositionLayout, rectFullyInWorkArea, keyAtPoint, monitorAtPoint, rectTouchesOtherMonitor, computeGhostSliver, slotKeepsGhost } = require('./hyprmon/scrolling-layout');
 
 const WA = { x: 0, y: 0, width: 1920, height: 1040 };
 
@@ -3135,4 +3135,60 @@ test('reposition v0.757: hard widths alone leave no room — the lane still neve
         assert.ok(lane.x >= res.rectByKey['7'].x + res.rectByKey['7'].width,
             'the lane never overlaps the pin');
     }
+});
+
+// ---------------------------------------------------------------------------
+// v0.758: GHOST RULE — "Fully off-screen: minimized with no ghost" (README).
+// A minimized slot keeps its ghost marker ONLY when it still PAINTS on the
+// physical monitor. The planner can emit a ghost LANE for a slot that is fully
+// off the monitor (the lane marks where it sat in the strip and clamps toward
+// the edge) — the engine must NOT let that lane override the rule. Observed
+// 2026-12-19: a parked slot at x=-1679 (fully off the left edge) still ghosted
+// an 18px lane at the monitor edge while its protruding neighbour kept its own.
+// ---------------------------------------------------------------------------
+
+const ghostRuleMon = { x: 0, y: 0, width: 1920, height: 1080 }; // DP-1-4 physical
+
+test('slotKeepsGhost v0.758: an on-view slot (not offscreen) always keeps its ghost', () => {
+    // Even a rect that would be off-monitor is kept when the planner does not
+    // flag it offscreen (the live-hang / crossing cases own their rect).
+    assert.strictEqual(slotKeepsGhost(false, { x: -5000, y: 0, width: 800, height: 1000 }, ghostRuleMon), true);
+    assert.strictEqual(slotKeepsGhost(false, { x: 100, y: 58, width: 900, height: 1004 }, ghostRuleMon), true);
+});
+
+test('slotKeepsGhost v0.758: a protruding offscreen slot keeps its ghost (still paints on the monitor)', () => {
+    // LEFT protrusion (the live key=2 slot): rect -812..37 reaches 37px onto
+    // the monitor -> keeps the 18px marker lane.
+    assert.strictEqual(slotKeepsGhost(true, { x: -812, y: 58, width: 849, height: 1004 }, ghostRuleMon), true);
+    // RIGHT protrusion (the live key=6 slot): rect 1758..2668 paints 1758..1920.
+    assert.strictEqual(slotKeepsGhost(true, { x: 1758, y: 58, width: 910, height: 1004 }, ghostRuleMon), true);
+    // A 1px sliver on the monitor still counts (strict overlap, not majority).
+    assert.strictEqual(slotKeepsGhost(true, { x: 1919, y: 58, width: 900, height: 1004 }, ghostRuleMon), true);
+    assert.strictEqual(slotKeepsGhost(true, { x: -900, y: 58, width: 901, height: 1004 }, ghostRuleMon), true);
+});
+
+test('slotKeepsGhost v0.758: a FULLY off-monitor slot gets NO ghost (the bug)', () => {
+    // LEFT fully-off (the live key=7 slot): rect -1679..-830, nowhere on 0..1920.
+    assert.strictEqual(slotKeepsGhost(true, { x: -1679, y: 58, width: 849, height: 1004 }, ghostRuleMon), false);
+    // RIGHT fully-off (the live key=5 slot): rect 2686..3610, past 1920.
+    assert.strictEqual(slotKeepsGhost(true, { x: 2686, y: 58, width: 924, height: 1004 }, ghostRuleMon), false);
+    // Flush-but-not-overlapping: rect ends exactly AT the monitor edge (x1==0 /
+    // x0==1920) paints nothing -> no ghost (strict < / > overlap test).
+    assert.strictEqual(slotKeepsGhost(true, { x: -849, y: 58, width: 849, height: 1004 }, ghostRuleMon), false);
+    assert.strictEqual(slotKeepsGhost(true, { x: 1920, y: 58, width: 849, height: 1004 }, ghostRuleMon), false);
+});
+
+test('slotKeepsGhost v0.758: vertical-only overlap does not keep a ghost', () => {
+    // Horizontally on the monitor but vertically clear of it -> paints nothing.
+    assert.strictEqual(slotKeepsGhost(true, { x: 100, y: 2000, width: 900, height: 1000 }, ghostRuleMon), false);
+    assert.strictEqual(slotKeepsGhost(true, { x: 100, y: -1100, width: 900, height: 1000 }, ghostRuleMon), false);
+});
+
+test('slotKeepsGhost v0.758: defensive — a missing clip or rect declines for an offscreen slot', () => {
+    // The engine falls back to the work area, so clip is effectively never null;
+    // these guard the pure predicate's contract (offscreen + no geometry = no ghost).
+    assert.strictEqual(slotKeepsGhost(true, { x: 100, y: 58, width: 900, height: 1004 }, null), false);
+    assert.strictEqual(slotKeepsGhost(true, null, ghostRuleMon), false);
+    // A non-offscreen slot keeps its ghost regardless of missing geometry.
+    assert.strictEqual(slotKeepsGhost(false, null, null), true);
 });

@@ -2189,5 +2189,22 @@ function computeGhostSliver(clip, rect, side, sliverPx) {
     return { slice, target };
 }
 
-module.exports = { computeScrollLayout, realizedStripOverlaps, computeRevealEdgeShrink, minOnscreenBandPx, compareWindowsByPosition, clampPinRect, clampRectExact, computeRepositionLayout, rectFullyInWorkArea, keyAtPoint, monitorAtPoint, rectTouchesOtherMonitor, computeGhostSliver };
+// v0.758 GHOST RULE (README: "Fully off-screen: minimized with no ghost").
+// A minimized slot keeps its ghost marker ONLY when the slot still PAINTS on
+// the physical monitor: either it is not offscreen, or its planned rect
+// overlaps the monitor `clip`. A slot FULLY off the monitor is minimized with
+// NO ghost — even when the planner emitted a ghost lane marking where it sat
+// in the strip (the lane must NOT override this rule; observed: a parked slot
+// at x=-1679 fully off the left edge still ghosted an 18px lane clamped to the
+// monitor edge). `clip` is the physical monitor rect; when it (or the rect) is
+// missing the overlap test declines and an offscreen slot keeps no marker — the
+// engine falls back to the work area, so this is a defensive path only.
+function slotKeepsGhost(isOffscreen, rect, clip) {
+    if (!isOffscreen) return true;
+    if (!rect || !clip) return false;
+    return rect.x < clip.x + clip.width && rect.x + rect.width > clip.x
+        && rect.y < clip.y + clip.height && rect.y + rect.height > clip.y;
+}
+
+module.exports = { computeScrollLayout, realizedStripOverlaps, computeRevealEdgeShrink, minOnscreenBandPx, compareWindowsByPosition, clampPinRect, clampRectExact, computeRepositionLayout, rectFullyInWorkArea, keyAtPoint, monitorAtPoint, rectTouchesOtherMonitor, computeGhostSliver, slotKeepsGhost };
 /* scrolling-layout.js END */
