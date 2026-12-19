@@ -9,6 +9,11 @@
     "default": true,
     "description": "New monitors start in scrolling-strip mode (per-monitor toggles persist in tiling-state.json)"
   },
+  "favPositionsEnabled": {
+    "type": "checkbox",
+    "default": false,
+    "description": "Fav positions: remember where manually dragged or resized windows are placed and return them there when activated. OFF: drags never record positions and the strip is always re-derived evenly (recommended until this feature is polished)"
+  },
   "scrollingVisibleColumns": {
     "type": "spinbutton",
     "description": "Scrolling mode: visible columns",

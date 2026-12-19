@@ -2346,16 +2346,16 @@ test('reposition v0.745: the live activate-repack — survivors unmoved, lane fl
     assert.deepStrictEqual(res.offscreenKeys, ['1']);
     assert.deepStrictEqual(res.crossingKeys, []);
     assert.deepStrictEqual(res.collapsedKeys, ['1']);
-    // The ghost lane: one FULL innerGap seam after OC's frame (3292+18=3310),
-    // fully on mon1, overlapping no survivor.
+    // The ghost lane starts FLUSH with OC's cell edge (one half-gap from
+    // OC's frame, 3292+9=3301), fully on mon1, overlapping no survivor.
     const lane = res.ghostLaneByKey['1'];
     assert.ok(lane, 'lane emitted for the collapsed slot');
     assert.strictEqual(lane.y, 60);
     assert.strictEqual(lane.height, 1002);
     assert.ok(lane.x >= res.rectByKey['5'].x + res.rectByKey['5'].width);
     assert.ok(lane.x + lane.width <= 3840);
-    assert.strictEqual(lane.x, 3310);
-    assert.strictEqual(lane.width, 54); // 72 minus the gap padding
+    assert.strictEqual(lane.x, 3301);
+    assert.strictEqual(lane.width, 72); // gap-free, exactly ghostSliverPx (v0.750)
 });
 
 test('reposition v0.745: a hangable crossing survives the pack (no collapse, no lane)', () => {
@@ -2463,9 +2463,9 @@ test('reposition v0.746: ANCHOR RE-SOLVE — the dropped window keeps its fav x,
     // The three drops from the live bug report (17:11:40/53/58). Pre-v0.746
     // ALL THREE put OC at 1938 (the clamp floor) no matter where it landed.
     const cases = [
-        { pinX: 2327, braveX: 3055, laneX: 2255, laneW: 54 },
-        { pinX: 1979, braveX: 2707, laneX: 1920, laneW: 41 }, // clamped lane — see the next test
-        { pinX: 2312, braveX: 3040, laneX: 2240, laneW: 54 },
+        { pinX: 2327, braveX: 3055, laneX: 2246, laneW: 72 },
+        { pinX: 1979, braveX: 2707, laneX: 1920, laneW: 50 }, // clamped lane — see the next test
+        { pinX: 2312, braveX: 3040, laneX: 2231, laneW: 72 },
     ];
     for (const c of cases) {
         const res = liveDrop746(c.pinX);
@@ -2497,8 +2497,8 @@ test('reposition v0.746: ANCHOR RE-SOLVE — the dropped window keeps its fav x,
 
 test('reposition v0.746: LANE CLAMP — an edge-pinned anchor still gets an on-monitor ghost lane', () => {
     // Drop@1979: OC sits 41px from the view-left edge, so Nemo's natural
-    // 54px left lane (1889..1961 — a full seam before the anchor's cell)
-    // dangles 31px past the monitor edge.
+    // 72px left lane (1898..1970, flush with the anchor's cell) dangles
+    // 22px past the monitor edge.
     // Pre-v0.746 laneOK rejected it entirely and the engine fell back to a
     // frame-based ghost AT THE ANCHOR'S POSITION (the "ghost overlaps OC"
     // complaint). v0.746 clamps the lane into the monitor band: the marker
@@ -2506,7 +2506,7 @@ test('reposition v0.746: LANE CLAMP — an edge-pinned anchor still gets an on-m
     const res = liveDrop746(1979);
     const lane = res.ghostLaneByKey['4'];
     assert.ok(lane, 'the dangling lane clamps instead of vanishing');
-    assert.deepStrictEqual(lane, { x: 1920, y: 60, width: 41, height: 1002 });
+    assert.deepStrictEqual(lane, { x: 1920, y: 60, width: 50, height: 1002 });
     // The clamp only ever shrinks the lane INTO the band — it never grows
     // past the anchor and never covers a survivor. (A lane that is FULLY
     // off the band clamps to zero width and laneOK still rejects it — the
@@ -2813,12 +2813,13 @@ test('scroll v0.745: a non-hangable crossing collapses — survivors unmoved, la
     // Survivors hold their exact frames (zero motion).
     assert.deepStrictEqual(res.rectByKey['6'], { x: 1938, y: 60, width: 620, height: 1002 });
     assert.deepStrictEqual(res.rectByKey['5'], { x: 2576, y: 60, width: 707, height: 1002 });
-    // The ghost lane sits ONE innerGap seam after the last survivor's frame,
-    // fully on the monitor — the wallpaper shows only PAST it, never before.
+    // The ghost lane starts FLUSH with the last survivor's cell edge (a
+    // half-gap from its frame), fully on the monitor — the wallpaper shows
+    // only PAST it, never before. v0.750: gap-free, exactly ghostSliverPx.
     const lane = res.ghostLaneByKey['1'];
     assert.ok(lane, `lane emitted: ${JSON.stringify(res.ghostLaneByKey)}`);
-    assert.strictEqual(lane.x, 3301); // 5's frame right 3283 + gap 18
-    assert.strictEqual(lane.width, 54); // 72 minus the gap padding
+    assert.strictEqual(lane.x, 3292); // 5's cell right edge (frame 3283 + half-gap 9)
+    assert.strictEqual(lane.width, 72);
     assert.strictEqual(lane.y, 60);
     assert.strictEqual(lane.height, 1002);
     assert.ok(lane.x + lane.width <= 3840);

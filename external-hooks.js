@@ -252,7 +252,18 @@ class ExternalHooks {
         if (!action) return;
 
         // Stale guard for every action (press during a reload must not fire later).
-        if (this.#isStale(cmd)) return;
+        if (this.#isStale(cmd)) {
+            if (this.#ctx.logCmd) this.#ctx.logCmd(`cmd-stale action=${action}`);
+            return;
+        }
+        if (this.#ctx.logCmd) {
+            const extra = [];
+            if (cmd.workspace !== undefined && cmd.workspace !== null) extra.push(`ws=${cmd.workspace}`);
+            if (cmd.monitor !== undefined && cmd.monitor !== null) extra.push(`mon=${cmd.monitor}`);
+            if (cmd.dir) extra.push(`dir=${cmd.dir}`);
+            if (cmd.key) extra.push(`key=${cmd.key}`);
+            this.#ctx.logCmd(`cmd action=${action}${extra.length ? ' ' + extra.join(' ') : ''}`);
+        }
 
         const wsIndex = this.#parseWorkspaceIndex(cmd);
         // Keep an absent/explicit-null monitor as null (engine resolves the
