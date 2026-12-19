@@ -156,6 +156,20 @@ function _clamp(v, lo, hi) {
     return Math.max(lo, Math.min(hi, v));
 }
 
+// v0.757: GHOST BUDGET. A ghost lane sits flush at a strip end: its own
+// `laneW` plus ONE seam share (gapHalf) — the survivor's own gap inset
+// supplies the other half, so the ghost-to-window seam is a full innerGap.
+// Each ghost side therefore consumes `laneW + gapHalf` px of the width
+// budget. The default column widths subtract the reservation for the ghost
+// sides the strip predicts, so the default strip (2 visible columns + a
+// ghost at each end) tiles the work area EXACTLY: 18 + 18 + 897 + 18 + 897
+// + 18 + 18 = 1884 on the 1920px monitor. Pinned / override / realized
+// widths are never shrunk — when a remembered width leaves no room the lane
+// clamps toward the edge or laneOK drops it (the user's choice).
+function ghostSideReservePx(sides, laneW, gapHalf) {
+    return Math.max(0, sides) * Math.max(0, Math.floor(laneW) + Math.floor(gapHalf));
+}
+
 // v0.697: minimum fraction of the focused window's width that must stay
 // visible in its virtual slot for the SLICE GATE to earn a focus hold.
 const HOLD_SLICE_MIN_FRAC = 0.25;
@@ -200,6 +214,7 @@ function minOnscreenBandPx(width) {
 function packCollapseParked(o) {
     const keys = o.keys, wa = o.workArea, widths = o.widths, n = keys.length;
     const innerGap = o.innerGap, laneW = o.laneW;
+    const gapHalfA = Math.floor(innerGap / 2), gapHalfB = Math.ceil(innerGap / 2);
     const mon = o.mon; // { l, r } physical monitor bounds (lane containment)
     const parkSet = o.parkSet;
     const ok = (v) => ({ ok: false, rects: null, offset: 0, lanes: null, collapsed: null, reason: v });
@@ -288,8 +303,12 @@ function packCollapseParked(o) {
     // v0.750: lanes are NOT gap-inset — the engine's contract says the lane
     // rect is monitor-contained and GAP-FREE by planner construction, and the
     // fold (72 -> 54/63 with innerGap 18) silently broke the ghostSliverPx
-    // promise. The survivor cells are already inset, so a raw lane starts one
-    // half-gap away from the neighbour's frame on its own.
+    // promise. v0.757: the lane now carries its own seam offset — it sits
+    // `gapHalf` AWAY from the survivor cell (toward the strip end), so the
+    // gap between the lane's edge and the neighbour's (already inset) frame
+    // is a FULL innerGap, like every other strip seam. Later parked windows
+    // on the same side stack outward lane-flush (the width budget reserves
+    // one lane per side; further lanes clamp toward the edge or drop).
     const laneAt = (cellStart) => clampLane(
         { x: wa.x + (cellStart - off), y: wa.y, width: laneW, height: wa.height });
     const laneOK = (lane) => {
@@ -316,15 +335,16 @@ function packCollapseParked(o) {
         if (side === 'left') leftParked.push(j); else rightParked.push(j);
     }
     // Strip order preserved: the first right-parked window gets the
-    // innermost lane, later ones stack outward. Left-side lanes mirror.
+    // innermost lane (v0.757: inset by gapHalf so the lane-to-frame seam is
+    // a full innerGap), later ones stack outward. Left-side lanes mirror.
     const firstS = survIdx[0], lastS = survIdx[survIdx.length - 1];
-    let cell = cum[lastS + 1];
+    let cell = cum[lastS + 1] + gapHalfA;
     for (const j of rightParked) {
         const lane = laneAt(cell);
         if (laneOK(lane)) lanes[String(keys[j])] = lane;
         cell += laneW;
     }
-    cell = cum[firstS];
+    cell = cum[firstS] - gapHalfB;
     for (let i = leftParked.length - 1; i >= 0; i--) {
         cell -= laneW;
         const lane = laneAt(cell);
@@ -403,7 +423,11 @@ function computeScrollLayout(opts) {
     // the caller's live-hang predicate. Without `monitors` a CROSSING slot is
     // never collapsed (only fully off-view ones), so an unknown topology can
     // never strand a live-hang window.
-    const ghostSliverPx = Math.max(8, Math.min(400, Math.floor(Number(o.ghostSliverPx) || 72)));
+    // v0.757: default 72 -> 18 — the ghost is a thin edge marker now; the
+    // width budget reserves laneW + gapHalf per ghost side so the default
+    // strip (2 visible columns + a ghost at each end) tiles the work area
+    // exactly. A user setting wins (the budget follows it).
+    const ghostSliverPx = Math.max(8, Math.min(400, Math.floor(Number(o.ghostSliverPx) || 18)));
     const monitorList = Array.isArray(o.monitors) ? o.monitors.filter(g => g && Number.isFinite(Number(g.x)) && Number.isFinite(Number(g.width))) : [];
 
     if (mode === 'park') {
@@ -551,11 +575,27 @@ function computeScrollLayout(opts) {
             if (w) fixed0 += w; else unf0++;
         }
     }
+    // v0.757: GHOST BUDGET. A ghost lane sits flush at a strip end: its own
+    // laneW plus ONE seam share (gapHalf) — the survivor's gap inset supplies
+    // the other half, so the ghost-to-window seam is a full innerGap. Each
+    // ghost side reserves `laneW + gapHalf` px of the width budget, so the
+    // default strip (2 visible columns + a ghost at each end) tiles the work
+    // area EXACTLY: 18 + 18 + 897 + 18 + 897 + 18 + 18 = 1884. The sides are
+    // PREDICTED from the index-based visible set (the windows outside it are
+    // the park/ghost candidates). Pinned / override / realized widths are
+    // NEVER shrunk: when a remembered width leaves no room, the lane clamps
+    // toward the edge or laneOK drops it (the user's choice — a wider window
+    // is the user's arrangement, and the ghost is allowed to go away).
+    // Push mode stands down (parking stands down too — nothing to ghost).
+    const ghostSides = (!pushMode && n > visible)
+        ? ((off0 > 0 ? 1 : 0) + (off0 + visible < n ? 1 : 0))
+        : 0;
+    const ghostReserve = ghostSideReservePx(ghostSides, ghostSliverPx, gapHalfA);
     // Unfixed windows share what is left of the work area. NO proportional
     // rescaling of overrides here: an oversized window keeps its width and
     // protrudes (that is the whole point of overflow mode).
     const slotW = (unf0 > 0)
-        ? Math.max(minW, Math.floor((wa.width - fixed0) / unf0))
+        ? Math.max(minW, Math.floor((wa.width - fixed0 - ghostReserve) / unf0))
         : Math.max(minW, Math.floor(wa.width / visible));
 
     const widths = new Array(n);
@@ -1584,7 +1624,7 @@ function monitorAtPoint(geoms, x, y) {
  *        anchor on its copy frame
  * @param {?{x:number,y:number,width:number,height:number}} opts.monitor the strip's physical monitor (live-hang + lane bounds)
  * @param {?Array<{x:number,y:number,width:number,height:number}>} opts.monitors monitors mirror
- * @param {?number} opts.ghostSliverPx ghost lane width px (default 72)
+ * @param {?number} opts.ghostSliverPx ghost lane width px (default 18)
  * @returns {?{rectByKey: Object, keysInOrder: string[], offset: number, offscreenKeys: string[], crossingKeys: string[], pinParks: string[], pinSlides: string[], collapsedKeys: string[], ghostLaneByKey: Object}}
  *          null when the plan cannot be made (pin unknown / rect unusable)
  */
@@ -1664,7 +1704,15 @@ function computeRepositionLayout(opts) {
         // rect sat fully in-view fell through to a FULL-SIZE ghost painted
         // on top of a surviving window (the Nemo-activation overlap).
         parkSideByKey: Object.create(null),
+        // v0.757: the ghost budget shrank the unfilled cells this run (the
+        // engine logs it — the planner stays pure).
+        ghostBudgetApplied: false,
     };
+
+    // v0.757: the ghost lane width — default 18 (thin edge marker), matching
+    // the scroll planner. The width budget reserves laneW + one seam share per
+    // ghost side so the default strip tiles the work area exactly.
+    const laneW = Math.max(8, Math.min(400, Math.floor(Number(o.ghostSliverPx) || 18)));
 
     // v0.745: PINS ARE ORDER + WIDTH + PAN HINTS — NEVER ABSOLUTE PLACEMENT.
     // v0.734..v0.742 honoured every validated fav position at its exact x,
@@ -1921,16 +1969,73 @@ function computeRepositionLayout(opts) {
     // fully in the band and the strip packs contiguous around it. A retry that
     // still parks the focus (pathological width) keeps the original plan.
     const fj = (focusKey !== null && keyStr.indexOf(focusKey) >= 0) ? keyStr.indexOf(focusKey) : -1;
-    if (fj >= 0 && sol.parkSet.has(keyStr[fj]) && widths[fj] > 0 && widths[fj] <= wa.width) {
-        const off1 = sol.packedOff !== null ? sol.packedOff : 0;
-        const cx1 = wa.x + (cumOf(fj, sol.parkSet) - off1);
+    const revealFocus = (s) => {
+        if (!s || fj < 0 || !s.parkSet.has(keyStr[fj]) || !(widths[fj] > 0) || widths[fj] > wa.width) return s;
+        const off1 = s.packedOff !== null ? s.packedOff : 0;
+        const cx1 = wa.x + (cumOf(fj, s.parkSet) - off1);
         let favX = null;
         if (pins[keyStr[fj]]) favX = pins[keyStr[fj]].x;
         else if (cx1 + widths[fj] <= viewL - EPS || cx1 < viewL - EPS) favX = viewL;
         else if (cx1 >= viewR + EPS || cx1 + widths[fj] > viewR + EPS) favX = viewR - widths[fj];
         if (favX !== null && favX >= viewL - EPS && favX + widths[fj] <= viewR + EPS) {
             const sol2 = solvePack({ key: keyStr[fj], x: favX });
-            if (sol2 && sol2.packedOff !== null && !sol2.parkSet.has(keyStr[fj])) sol = sol2;
+            if (sol2 && sol2.packedOff !== null && !sol2.parkSet.has(keyStr[fj])) return sol2;
+        }
+        return s;
+    };
+    sol = revealFocus(sol);
+
+    // v0.757: GHOST BUDGET RETRY. The solved pack can park windows whose
+    // ghost lanes have NO room at the strip end — the band is overfull from
+    // hard widths (pins / overrides / realized frames). Reserve the lane cost
+    // (laneW + one seam share per ghost side) by shrinking the UNFILLED
+    // (memory-less) cells evenly, then re-solve ONCE. Hard widths are never
+    // shrunk: when they alone leave no room the lane clamps toward the edge
+    // or laneOK drops it (the user's choice — the ghost may go away; the user
+    // fine-tunes the width to bring it back).
+    if (sol.parkSet.size && sol.parkSet.size < n && unfilled.length) {
+        // Predict the ghost sides with collapse's side rule: a pin parks to
+        // the side of its fav center; a memory-less window parks left of the
+        // first survivor, right otherwise.
+        const surv0Idx = keyStr.findIndex((q) => !sol.parkSet.has(q));
+        let needLeft = false, needRight = false;
+        if (surv0Idx >= 0) {
+            for (const k of sol.parkSet) {
+                const side = (pins[k]
+                    ? (pins[k].x + pins[k].width / 2 < (viewL + viewR) / 2)
+                    : (keyStr.indexOf(k) < surv0Idx)) ? 'left' : 'right';
+                if (side === 'left') needLeft = true; else needRight = true;
+            }
+        }
+        // Room check: the pack must leave laneW + innerGap at each ghost end
+        // (the lane's own width plus the seam the neighbour's gap inset
+        // provides). Measured on the solved survivor frames.
+        let leftRoom = Infinity, rightRoom = Infinity;
+        for (const k in sol.rects) {
+            const r = sol.rects[k];
+            leftRoom = Math.min(leftRoom, r.x - viewL);
+            rightRoom = Math.min(rightRoom, viewR - (r.x + r.width));
+        }
+        const need = laneW + innerGap;
+        const needLeftReserve = needLeft && leftRoom < need;
+        const needRightReserve = needRight && rightRoom < need;
+        if (needLeftReserve || needRightReserve) {
+            // Only the unfilled SURVIVORS can create lane room — a parked
+            // cell collapses to zero width, so shrinking it would waste the
+            // reservation.
+            const shrinkable = unfilled.filter((j) => !sol.parkSet.has(keyStr[j]));
+            if (shrinkable.length) {
+                const sides = (needLeftReserve ? 1 : 0) + (needRightReserve ? 1 : 0);
+                const perCell = Math.floor(ghostSideReservePx(sides, laneW, gapHalfA) / shrinkable.length);
+                for (const j of shrinkable) {
+                    if (widths[j] > 0) widths[j] = Math.max(minW, widths[j] - perCell);
+                }
+                const solB = solvePack(null);
+                if (solB) {
+                    sol = revealFocus(solB);
+                    out.ghostBudgetApplied = true;
+                }
+            }
         }
     }
 
@@ -1987,7 +2092,7 @@ function computeRepositionLayout(opts) {
         }
         const r5 = packCollapseParked({
             keys, workArea: wa, widths, innerGap,
-            laneW: Math.max(8, Math.min(400, Math.floor(Number(o.ghostSliverPx) || 72))),
+            laneW: laneW,
             mon: monB, parkSet: sol.parkSet,
             anchorIdx: sol.anchorKey ? keyStr.indexOf(sol.anchorKey) : -1,
             offset: collapseOff, rects: out.rectByKey, sides: sideOf,
@@ -2074,7 +2179,7 @@ function rectTouchesOtherMonitor(rect, wa, monitors) {
 function computeGhostSliver(clip, rect, side, sliverPx) {
     if (!clip || !rect || (side !== 'left' && side !== 'right')) return null;
     const want = Math.floor(Number(sliverPx));
-    const def = Math.max(8, Math.min(Math.floor(clip.width), Number.isFinite(want) && want > 0 ? want : 72));
+    const def = Math.max(8, Math.min(Math.floor(clip.width), Number.isFinite(want) && want > 0 ? want : 18));
     const slice = (side === 'left')
         ? { x: clip.x, y: rect.y, width: def, height: rect.height }
         : { x: clip.x + clip.width - def, y: rect.y, width: def, height: rect.height };

@@ -1532,7 +1532,7 @@ class Engine {
                         && stripKeys[revealIdx]) ? String(stripKeys[revealIdx]) : null,
                     monitor: this.#monitorBounds(mon) || null,
                     monitors: this.#monitorGeometries(),
-                    ghostSliverPx: this.#sdNum('ghostSliverPx', 72),
+                    ghostSliverPx: this.#sdNum('ghostSliverPx', 18),
                 });
                 if (reposition) {
                     pinPlan = reposition;
@@ -1560,9 +1560,9 @@ class Engine {
                         const rk = Object.keys(reposition.rectByKey)
                             .map(k => `${k}@${Math.round(reposition.rectByKey[k].x)},${Math.round(reposition.rectByKey[k].width)}`).join(' ');
                         if (this.#sdBool('debugRetileLog', false)) {
-                            global.log(`tile-DBG reposition mon=${mon} ws=${ws} pins=${Object.keys(pinsByKey).join(',')} winner=${dropWinnerKey || '-'} parks=[${reposition.pinParks}] slides=[${reposition.pinSlides}] focusPin=${focusPinned || '-'} collapsed=[${reposition.collapsedKeys || []}] -> off=[${reposition.offscreenKeys}] cross=[${reposition.crossingKeys}] rects {${rk}}`);
+                            global.log(`tile-DBG reposition mon=${mon} ws=${ws} pins=${Object.keys(pinsByKey).join(',')} winner=${dropWinnerKey || '-'} parks=[${reposition.pinParks}] slides=[${reposition.pinSlides}] focusPin=${focusPinned || '-'} collapsed=[${reposition.collapsedKeys || []}] budget=${reposition.ghostBudgetApplied ? 'shrink' : '-'} -> off=[${reposition.offscreenKeys}] cross=[${reposition.crossingKeys}] rects {${rk}}`);
                         }
-                        this.#logEv(`plan-reposition ws=${ws} mon=${mon} pins=${Object.keys(pinsByKey).join(',')} winner=${dropWinnerKey || '-'} parks=[${reposition.pinParks}] off=[${reposition.offscreenKeys}] rects {${rk}}`);
+                        this.#logEv(`plan-reposition ws=${ws} mon=${mon} pins=${Object.keys(pinsByKey).join(',')} winner=${dropWinnerKey || '-'} parks=[${reposition.pinParks}] off=[${reposition.offscreenKeys}] budget=${reposition.ghostBudgetApplied ? 'shrink' : '-'} rects {${rk}}`);
                     }
                     this.#applyRects(snap, reposition, skipApplyKey);
                     this.#markStatusDirty();
@@ -1764,7 +1764,7 @@ class Engine {
                 // v0.745: park collapse — the ghost lane width and the live
                 // monitor mirror (which crossing slots survive as live hangs
                 // instead of collapsing; mirrors #slotLiveHangable).
-                ghostSliverPx: this.#sdNum('ghostSliverPx', 72),
+                ghostSliverPx: this.#sdNum('ghostSliverPx', 18),
                 monitors: this.#monitorGeometries(),
             });
 
@@ -2131,7 +2131,7 @@ class Engine {
             this.#ghosts.ensure(key, w, lane, target);
             return;
         }
-        const sliver = computeGhostSliver(clip, rect, side, this.#sdNum('ghostSliverPx', 72));
+        const sliver = computeGhostSliver(clip, rect, side, this.#sdNum('ghostSliverPx', 18));
         if (!sliver) {
             // v0.756: sliver computation returned null despite a side — falling
             // back to a full-clone ghost. Log so this path is auditable.

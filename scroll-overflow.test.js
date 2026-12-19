@@ -238,7 +238,9 @@ test('overflow: no focus keeps previous pan, clamped to strip end', () => {
         widthOverrides: { w0: 2500 },
     });
     // no-focus set at off0 = clamp(5, 0, n-visible=1) = 1 => {w1,w2} have
-    // no overrides => slotW = 960; widths [2500, 960, 960], maxOffset 2500
+    // no overrides; the v0.757 ghost budget reserves laneW(18)+gapHalf(0)=18
+    // for the predicted LEFT ghost side => slotW = floor((1920-18)/2) = 951;
+    // widths [2500, 951, 951], maxOffset 2482
     assert.strictEqual(res.offset, 5);
     const r0 = rectOf(res, 'w0');
     assert.strictEqual(r0.x, -5); // protrudes slightly left
@@ -251,7 +253,7 @@ test('overflow: no focus keeps previous pan, clamped to strip end', () => {
         columns: 2,
         widthOverrides: { w0: 2500 },
     });
-    assert.strictEqual(res2.offset, 2500); // maxOffset = cum[3] - 1920
+    assert.strictEqual(res2.offset, 2482); // maxOffset = cum[3] - 1920
 });
 
 test('overflow: single window fills work area, oversized keeps width', () => {
@@ -2366,15 +2368,17 @@ test('reposition v0.745: the live activate-repack — survivors unmoved, lane fl
     assert.deepStrictEqual(res.offscreenKeys, ['1']);
     assert.deepStrictEqual(res.crossingKeys, []);
     assert.deepStrictEqual(res.collapsedKeys, ['1']);
-    // The ghost lane starts FLUSH with OC's cell edge (one half-gap from
-    // OC's frame, 3292+9=3301), fully on mon1, overlapping no survivor.
+    // The ghost lane sits a half-gap PAST OC's cell edge (v0.757: the lane
+    // carries its own seam offset), so the gap from OC's frame (ends 3292)
+    // to the lane (starts 3310) is a FULL innerGap. Fully on mon1, no
+    // survivor overlap.
     const lane = res.ghostLaneByKey['1'];
     assert.ok(lane, 'lane emitted for the collapsed slot');
     assert.strictEqual(lane.y, 60);
     assert.strictEqual(lane.height, 1002);
     assert.ok(lane.x >= res.rectByKey['5'].x + res.rectByKey['5'].width);
     assert.ok(lane.x + lane.width <= 3840);
-    assert.strictEqual(lane.x, 3301);
+    assert.strictEqual(lane.x, 3310);
     assert.strictEqual(lane.width, 72); // gap-free, exactly ghostSliverPx (v0.750)
 });
 
@@ -2483,9 +2487,9 @@ test('reposition v0.746: ANCHOR RE-SOLVE — the dropped window keeps its fav x,
     // The three drops from the live bug report (17:11:40/53/58). Pre-v0.746
     // ALL THREE put OC at 1938 (the clamp floor) no matter where it landed.
     const cases = [
-        { pinX: 2327, braveX: 3055, laneX: 2246, laneW: 72 },
-        { pinX: 1979, braveX: 2707, laneX: 1920, laneW: 50 }, // clamped lane — see the next test
-        { pinX: 2312, braveX: 3040, laneX: 2231, laneW: 72 },
+        { pinX: 2327, braveX: 3055, laneX: 2237, laneW: 72 },
+        { pinX: 1979, braveX: 2707, laneX: 1920, laneW: 41 }, // clamped lane — see the next test
+        { pinX: 2312, braveX: 3040, laneX: 2222, laneW: 72 },
     ];
     for (const c of cases) {
         const res = liveDrop746(c.pinX);
@@ -2517,8 +2521,8 @@ test('reposition v0.746: ANCHOR RE-SOLVE — the dropped window keeps its fav x,
 
 test('reposition v0.746: LANE CLAMP — an edge-pinned anchor still gets an on-monitor ghost lane', () => {
     // Drop@1979: OC sits 41px from the view-left edge, so Nemo's natural
-    // 72px left lane (1898..1970, flush with the anchor's cell) dangles
-    // 22px past the monitor edge.
+    // 72px left lane (1889..1961 — v0.757: a half-gap past the anchor's cell,
+    // a FULL innerGap from OC's frame) dangles 31px past the monitor edge.
     // Pre-v0.746 laneOK rejected it entirely and the engine fell back to a
     // frame-based ghost AT THE ANCHOR'S POSITION (the "ghost overlaps OC"
     // complaint). v0.746 clamps the lane into the monitor band: the marker
@@ -2526,7 +2530,7 @@ test('reposition v0.746: LANE CLAMP — an edge-pinned anchor still gets an on-m
     const res = liveDrop746(1979);
     const lane = res.ghostLaneByKey['4'];
     assert.ok(lane, 'the dangling lane clamps instead of vanishing');
-    assert.deepStrictEqual(lane, { x: 1920, y: 60, width: 50, height: 1002 });
+    assert.deepStrictEqual(lane, { x: 1920, y: 60, width: 41, height: 1002 });
     // The clamp only ever shrinks the lane INTO the band — it never grows
     // past the anchor and never covers a survivor. (A lane that is FULLY
     // off the band clamps to zero width and laneOK still rejects it — the
@@ -2714,11 +2718,16 @@ test('v0.743 parkSideByKey: park mode reports each parked key\'s side', () => {
 });
 
 test('v0.743 parkSideByKey: overflow edge-parks report their side', () => {
+    // Fixed widths overflow the band (1200+800 = 2000 > 1920), so w2 still
+    // parks off-view and reports its side. (The v0.757 ghost budget only
+    // shrinks the COMPUTED default split — fixed widths are never shrunk,
+    // and when they leave no room the lane clamps or drops.)
     const res = computeScrollLayout({
         workArea: WA, mode: 'overflow', columns: 2, minWidth: 40, innerGap: 0,
         winKeys: ['w0', 'w1', 'w2'], focusIndex: 0, prevOffset: 0,
+        widthOverrides: { w0: 1200, w1: 800 },
     });
-    // equal shares 960x3: view at offset 0 shows w0+w1, w2 parks right
+    // view at offset 0 shows w0+w1 (2000px, cut at the edge), w2 parks right
     assert.deepStrictEqual(res.offscreenKeys.slice().sort(), ['w2']);
     assert.strictEqual(res.parkSideByKey.w2, 'right');
     assert.deepStrictEqual(rectOf(res, 'w2'), rectOf(res, 'w1')); // edge copy stands
@@ -2736,14 +2745,19 @@ test('v0.743 planner contract: frame-less (engine-minimized) keys get even share
         realizedByKey: { w1: { x: 960, y: 0, width: 960, height: 1040 } }, // only w1 live
     });
     assert.strictEqual(rectOf(res, 'w1').width, 960);   // honest width honored
-    assert.strictEqual(rectOf(res, 'w1').x, 960);
-    assert.strictEqual(rectOf(res, 'w0').width, 960);   // frame-less: even share
+    // v0.757 ghost budget: the predicted LEFT ghost side (off0=1) reserves
+    // 18px, so the frame-less share is floor((1920-960-18)/1) = 942 and the
+    // pack starts at 0 — w1 lands at 942, not its realized x.
+    assert.strictEqual(rectOf(res, 'w0').width, 942);   // frame-less: even share
     assert.strictEqual(rectOf(res, 'w0').x, 0);
+    assert.strictEqual(rectOf(res, 'w1').x, 942);
     // visible windows never collapse onto one rect
     assert.notStrictEqual(rectOf(res, 'w0').x, rectOf(res, 'w1').x);
-    // w2 off-view right, edge-parked with its side reported
-    assert.ok(res.offscreenKeys.includes('w2'));
-    assert.strictEqual(res.parkSideByKey.w2, 'right');
+    // w2's virtual cell now shows an 18px slice at the right edge (the lane
+    // room the budget freed) instead of parking fully off-view: it is a
+    // crossing slot, minimized + ghosted by the engine.
+    assert.deepStrictEqual(res.offscreenKeys, []);
+    assert.ok(res.crossingKeys.includes('w2'));
 });
 
 test('v0.743 rectTouchesOtherMonitor: any reach into a neighbour is flagged', () => {
@@ -2792,8 +2806,8 @@ test('v0.743 computeGhostSliver: thin edge sliver, never the full clone', () => 
     assert.deepStrictEqual(R.slice, { x: 1920 + 1920 - 72, y: 40, width: 72, height: 1040 });
     assert.strictEqual(R.target.x, R.slice.x);
     assert.strictEqual(R.target.width, 900);
-    // sliver width: default 72, floor 8, capped at the clip width
-    assert.strictEqual(computeGhostSliver(clip, rect, 'left', 0).slice.width, 72);
+    // sliver width: default 18 (v0.757), floor 8, capped at the clip width
+    assert.strictEqual(computeGhostSliver(clip, rect, 'left', 0).slice.width, 18);
     assert.strictEqual(computeGhostSliver(clip, rect, 'left', 4).slice.width, 8);
     assert.strictEqual(computeGhostSliver(clip, rect, 'left', 99999).slice.width, 1920);
     // bad inputs: null (caller falls back)
@@ -2833,12 +2847,14 @@ test('scroll v0.745: a non-hangable crossing collapses — survivors unmoved, la
     // Survivors hold their exact frames (zero motion).
     assert.deepStrictEqual(res.rectByKey['6'], { x: 1938, y: 60, width: 620, height: 1002 });
     assert.deepStrictEqual(res.rectByKey['5'], { x: 2576, y: 60, width: 707, height: 1002 });
-    // The ghost lane starts FLUSH with the last survivor's cell edge (a
-    // half-gap from its frame), fully on the monitor — the wallpaper shows
-    // only PAST it, never before. v0.750: gap-free, exactly ghostSliverPx.
+    // The ghost lane sits a half-gap PAST the last survivor's cell edge
+    // (v0.757: the lane carries its own seam offset), so the gap from 5's
+    // frame (ends 3283) to the lane (starts 3301) is a FULL innerGap — the
+    // wallpaper shows only PAST it, never before. Gap-free, exactly
+    // ghostSliverPx.
     const lane = res.ghostLaneByKey['1'];
     assert.ok(lane, `lane emitted: ${JSON.stringify(res.ghostLaneByKey)}`);
-    assert.strictEqual(lane.x, 3292); // 5's cell right edge (frame 3283 + half-gap 9)
+    assert.strictEqual(lane.x, 3301); // 5's cell right edge (3292) + half-gap 9
     assert.strictEqual(lane.width, 72);
     assert.strictEqual(lane.y, 60);
     assert.strictEqual(lane.height, 1002);
@@ -2987,4 +3003,136 @@ test('reposition v0.747: FOCUS REVEAL — the live 3-window strip: focus whole, 
     // whole at 2051 on its own next activation).
     assert.ok(res.pinParks.includes('4'));
     assert.deepStrictEqual(res.rectByKey['4'], { x: 2051, y: 58, width: 1083, height: 1004 });
+});
+
+// ---------------------------------------------------------------------------
+// v0.757: GHOST BUDGET — the computed default column widths reserve room for
+// the ghost lanes (laneW + one seam share per ghost side), the lanes carry
+// their own seam offset (a FULL innerGap between the ghost and the window),
+// and the default ghostSliverPx drops 72 -> 18. Pinned / override / realized
+// widths are NEVER shrunk: when a remembered width leaves no room the lane
+// clamps toward the edge or laneOK drops it (the user's choice).
+// ---------------------------------------------------------------------------
+
+const ghostBudgetWA = { x: 1938, y: 60, width: 1884, height: 1002 }; // mon1 minus panel
+const ghostBudgetMon = { x: 1920, y: 0, width: 1920, height: 1080, right: 3840, bottom: 1080 };
+const ghostBudgetMons = [
+    { x: 0, y: 0, width: 1920, height: 1080 },
+    ghostBudgetMon,
+];
+
+test('scroll v0.757: default 4-window strip — the budget reserves lane room and the lanes fit', () => {
+    // 4 windows, no widths at all (the fresh-strip default), focus index 1:
+    // the strip predicts 2 ghost sides, slotW = floor((1884 - 2*27) / 2) = 915.
+    const res = computeScrollLayout({
+        winKeys: ['a', 'b', 'c', 'd'], focusIndex: 1, columns: 2, mode: 'overflow',
+        workArea: ghostBudgetWA, innerGap: 18, minWidth: 120,
+        monitor: ghostBudgetMon, monitors: ghostBudgetMons, minimizeOffscreen: true,
+        // ghostSliverPx default 18
+    });
+    assert.ok(res);
+    // The mid-strip survivor frame is 915 - 9 - 9 = 897; the flush-left
+    // survivor saves its left pad: 915 - 9 = 906.
+    assert.strictEqual(rectOf(res, 'b').width, 897);
+    assert.strictEqual(rectOf(res, 'a').width, 906);
+    // Both parked windows collapsed; each keeps an 18px lane.
+    assert.deepStrictEqual(res.collapsedKeys.slice().sort(), ['c', 'd']);
+    const laneC = res.ghostLaneByKey['c'];
+    const laneD = res.ghostLaneByKey['d'];
+    assert.ok(laneC, `lane for c: ${JSON.stringify(res.ghostLaneByKey)}`);
+    assert.ok(laneD, `lane for d: ${JSON.stringify(res.ghostLaneByKey)}`);
+    assert.strictEqual(laneC.width, 18);
+    assert.strictEqual(laneD.width, 18);
+    // FULL innerGap seam from the last survivor's frame to the first lane.
+    assert.strictEqual(laneC.x - (rectOf(res, 'b').x + rectOf(res, 'b').width), 18);
+    // Later lanes stack outward lane-flush (the budget reserves one lane per
+    // side; further ones clamp or drop).
+    assert.strictEqual(laneD.x, laneC.x + laneC.width);
+    // Monitor-contained, never over a survivor.
+    assert.ok(laneC.x >= 1920 && laneC.x + laneC.width <= 3840);
+    assert.ok(laneD.x >= 1920 && laneD.x + laneD.width <= 3840);
+    assert.ok(laneC.x >= rectOf(res, 'b').x + rectOf(res, 'b').width);
+});
+
+test('scroll v0.757: G=0 two-window default is untouched — 933/933, no lanes', () => {
+    // No ghost sides predicted => the reservation is zero and the two visible
+    // columns fill the work area exactly as before.
+    const res = computeScrollLayout({
+        winKeys: ['a', 'b'], focusIndex: 0, columns: 2, mode: 'overflow',
+        workArea: ghostBudgetWA, innerGap: 18, minWidth: 120,
+        monitor: ghostBudgetMon, monitors: ghostBudgetMons, minimizeOffscreen: true,
+    });
+    assert.deepStrictEqual(res.offscreenKeys, []);
+    assert.strictEqual(Object.keys(res.ghostLaneByKey).length, 0);
+    assert.strictEqual(rectOf(res, 'a').width, 933);
+    assert.strictEqual(rectOf(res, 'b').width, 933);
+    assert.strictEqual(rectOf(res, 'a').x, 1938);
+    // Full innerGap seam between the two.
+    assert.strictEqual(rectOf(res, 'b').x - (rectOf(res, 'a').x + rectOf(res, 'a').width), 18);
+});
+
+test('scroll v0.757: G=1 three-window strip — the lane fits with a full innerGap seam', () => {
+    // 3 windows, focus 1: one side predicts a ghost; the budget reserves 27px.
+    // The edge-touch asymmetry (flush-left survivor saves its pad) makes the
+    // frames 919/910 — the SEAMS are what must stay exact.
+    const res = computeScrollLayout({
+        winKeys: ['a', 'b', 'c'], focusIndex: 1, columns: 2, mode: 'overflow',
+        workArea: ghostBudgetWA, innerGap: 18, minWidth: 120,
+        monitor: ghostBudgetMon, monitors: ghostBudgetMons, minimizeOffscreen: true,
+    });
+    assert.deepStrictEqual(res.collapsedKeys, ['c']);
+    const lane = res.ghostLaneByKey['c'];
+    assert.ok(lane, `lane emitted: ${JSON.stringify(res.ghostLaneByKey)}`);
+    assert.strictEqual(lane.width, 18);
+    // FULL innerGap from b's frame to the lane.
+    assert.strictEqual(lane.x - (rectOf(res, 'b').x + rectOf(res, 'b').width), 18);
+    assert.ok(lane.x >= 1920 && lane.x + lane.width <= 3840);
+});
+
+test('reposition v0.757: the budget shrinks the unfilled cells, the pin stays EXACT', () => {
+    // OC pinned at 2879/942 (remembered width wins), two unfilled windows
+    // absorb the reservation, the overhung parked window's lane clamps
+    // toward the monitor edge instead of overlapping the pin.
+    const res = computeRepositionLayout({
+        winKeys: ['5', '4', '7', '6'],
+        workArea: ghostBudgetWA, innerGap: 18, minWidth: 120,
+        pinsByKey: { '7': { x: 2879, y: 58, width: 942, height: 988 } },
+        dropWinnerKey: '7', focusKey: '7',
+        monitor: ghostBudgetMon, monitors: ghostBudgetMons,
+    });
+    assert.ok(res);
+    assert.strictEqual(res.ghostBudgetApplied, true, 'the budget retry fired');
+    // The pin renders at its remembered frame EXACTLY.
+    assert.deepStrictEqual(res.rectByKey['7'], { x: 2879, y: 58, width: 942, height: 988 });
+    // The unfilled windows absorbed the shrink (both got the same share).
+    assert.strictEqual(res.rectByKey['5'].width, res.rectByKey['4'].width);
+    // The parked window's lane: clamped into the monitor band, never over
+    // the pin (the pin's frame ends at 3821; the lane starts past it).
+    const lane = res.ghostLaneByKey['6'];
+    assert.ok(lane, `lane emitted: ${JSON.stringify(res.ghostLaneByKey)}`);
+    assert.ok(lane.width >= 8, `the clamped lane stays clickable: ${lane.width}`);
+    assert.ok(lane.x >= 1920 && lane.x + lane.width <= 3840);
+    assert.ok(lane.x >= res.rectByKey['7'].x + res.rectByKey['7'].width,
+        'the lane never overlaps the pin');
+});
+
+test('reposition v0.757: hard widths alone leave no room — the lane still never overlaps', () => {
+    // Same topology but the pin is even wider: the unfilled cells hit the
+    // minW floor and the reservation cannot fully clear the lane. The lane
+    // clamps toward the edge; the pin keeps its memory.
+    const res = computeRepositionLayout({
+        winKeys: ['5', '4', '7', '6'],
+        workArea: ghostBudgetWA, innerGap: 18, minWidth: 400,
+        pinsByKey: { '7': { x: 2879, y: 58, width: 942, height: 988 } },
+        dropWinnerKey: '7', focusKey: '7',
+        monitor: ghostBudgetMon, monitors: ghostBudgetMons,
+    });
+    assert.ok(res);
+    assert.deepStrictEqual(res.rectByKey['7'], { x: 2879, y: 58, width: 942, height: 988 });
+    const lane = res.ghostLaneByKey['6'];
+    if (lane) {
+        assert.ok(lane.x >= 1920 && lane.x + lane.width <= 3840);
+        assert.ok(lane.x >= res.rectByKey['7'].x + res.rectByKey['7'].width,
+            'the lane never overlaps the pin');
+    }
 });
