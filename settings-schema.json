@@ -12,12 +12,12 @@
   "favPositionsEnabled": {
     "type": "checkbox",
     "default": false,
-    "description": "Fav positions: remember where manually dragged or resized windows are placed and return them there when activated. OFF: drags never record positions and the strip is always re-derived evenly (recommended until this feature is polished)"
+    "description": "Memory mode: remember where manually dragged windows are placed and return them there when activated. OFF: drags never record positions and the strip is always re-derived evenly"
   },
   "scrollingVisibleColumns": {
     "type": "spinbutton",
     "description": "Scrolling mode: visible columns",
-    "tooltip": "How many strip windows fit on screen at once in scrolling mode. The strip pans so the focused window sits in the leftmost visible slot.",
+    "tooltip": "How many strip windows fit on screen at once in scrolling mode.",
     "default": 2,
     "min": 1,
     "max": 8,
@@ -26,7 +26,7 @@
   "revealEdgeMaxShrinkPx": {
     "type": "spinbutton",
     "description": "Scrolling strip: reveal-edge shrink limit (px)",
-    "tooltip": "The reveal-edge action fills the work area as the windows are, then shrinks the visible windows by the smallest amount that leaves the off-view window's mandatory on-screen band free at the edge (Muffin keeps clamp(width/4, 10, 75) px of every window on screen). A change larger than this limit is reported, not applied. Never a grow. Shrinks are recorded as width overrides, like an interactive drag.",
+    "tooltip": "The reveal-edge action shrinks the visible windows by the smallest amount that exposes the off-view window's edge band. A change larger than this limit is reported, not applied. Never a grow.",
     "default": 90,
     "min": 10,
     "max": 240,
@@ -35,7 +35,7 @@
   "snapPeekPx": {
     "type": "spinbutton",
     "description": "Activation sliver (px)",
-    "tooltip": "When a cropped window is activated, the strip moves inland by this many pixels instead of snapping it flush to the work-area edge, so the neighbour on the cropped side keeps a clickable ghost sliver at the edge (the focus stays fully visible). Falls back to the flush snap when there is no neighbour on the cropped side or the focus is too wide to have room. 0 restores the old flush behavior.",
+    "tooltip": "When a cropped window is activated, the strip moves inland by this many pixels instead of snapping it flush, so the neighbour on the cropped side keeps a clickable ghost sliver at the edge (the focus stays fully visible). Falls back to the flush snap when there is no neighbour on that side or the focus is too wide. 0 restores the flush behavior.",
     "default": 72,
     "min": 0,
     "max": 120,
@@ -44,7 +44,7 @@
   "ghostSliverPx": {
     "type": "spinbutton",
     "description": "Parked-window ghost sliver (px)",
-    "tooltip": "Width of the ghost sliver a parked or seam-touching minimized window keeps at the monitor edge (a thin clickable marker, never a full-size clone). The sliver shows the window's edge nearest the viewport. 0 or a bad value falls back to 72.",
+    "tooltip": "Width of the ghost sliver a parked minimized window keeps at the monitor edge (a thin clickable marker, never a full-size clone). 0 or a bad value falls back to 72.",
     "default": 72,
     "min": 8,
     "max": 240,
@@ -80,7 +80,7 @@
   "minTileSizePx": {
     "type": "spinbutton",
     "description": "Minimum tile size (px)",
-    "tooltip": "Best-effort safety clamp: keyboard resize steps and reveal-edge shrinks never push a strip window below this. Off-view slots may relax to the minimum because Muffin's on-screen band (clamp(width/4, 10, 75)) keeps their sliver visible.",
+    "tooltip": "Best-effort safety clamp: keyboard resize steps and reveal-edge shrinks never push a strip window below this.",
     "default": 120,
     "min": 40,
     "max": 800,
