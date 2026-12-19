@@ -1658,6 +1658,12 @@ function computeRepositionLayout(opts) {
         offscreenKeys: [], crossingKeys: [], pinParks: [], pinSlides: [],
         // v0.745: PARK COLLAPSE outputs (see packCollapseParked).
         ghostLaneByKey: Object.create(null), collapsedKeys: [],
+        // v0.756: emit the park side (scroll planner does; reposition was
+        // missing it). The engine places a parked window's ghost as a thin
+        // edge sliver from this; without it a parked window whose copied
+        // rect sat fully in-view fell through to a FULL-SIZE ghost painted
+        // on top of a surviving window (the Nemo-activation overlap).
+        parkSideByKey: Object.create(null),
     };
 
     // v0.745: PINS ARE ORDER + WIDTH + PAN HINTS — NEVER ABSOLUTE PLACEMENT.
@@ -1955,6 +1961,9 @@ function computeRepositionLayout(opts) {
                 ? (pins[k].x + pins[k].width / 2 < (viewL + viewR) / 2)
                 : (keyStr.indexOf(k) < surv0Idx))
                 ? 'left' : 'right';
+            // v0.756: mirror the park side into the returned plan so the
+            // engine's ghost-sliver fallback has a side to place at.
+            out.parkSideByKey[k] = sideOf[k];
         }
         // v0.746 ANCHOR RE-SOLVE: packedOff was solved over the PACK-LOOP
         // park set, but the placement loop may have parked MORE windows via

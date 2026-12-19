@@ -1937,6 +1937,26 @@ test('reposition: a window landing fully off-view parks, copies its neighbour', 
     assert.deepStrictEqual(rectOf(res2, 'w3'), { x: 1300, y: 0, width: 300, height: 1040 });
 });
 
+test('reposition v0.756: parked windows emit parkSideByKey (no full-ghost overlap)', () => {
+    // The scroll planner emits parkSideByKey; reposition must too. Without it
+    // the engine, when minimizing a parked window whose copied rect sits fully
+    // in-view, resolves neither a lane nor a sliver side and falls through to a
+    // FULL-SIZE ghost painted on top of a surviving window (the live Nemo-
+    // activation overlap with a 4-window mon1 strip). w0 (index 0) sits before
+    // the first survivor (w1, index 1) and has no pin, so it must park LEFT.
+    const res = reposition({
+        winKeys: ['w0', 'w1', 'w2', 'w3'],
+        pinnedKey: 'w2',
+        pinnedRect: { x: 900, y: 100, width: 400, height: 800 },
+        realizedByKey: { w1: { x: 0, width: 1000 }, w0: { x: 0, width: 100 }, w3: { x: 0, width: 300 } },
+    });
+    assert.deepStrictEqual(res.offscreenKeys, ['w0']);
+    assert.ok(res.parkSideByKey && typeof res.parkSideByKey === 'object',
+        'reposition must emit parkSideByKey');
+    assert.strictEqual(res.parkSideByKey['w0'], 'left',
+        'w0 (before the first survivor, no pin) must park left');
+});
+
 test('reposition: pin at an edge puts every window on the other side', () => {
     const leftPinned = reposition({
         winKeys: ['w0', 'w1', 'w2'],

@@ -39,8 +39,8 @@
 // animating, refocus is a plain click + reveal) instead of minimize+ghost;
 // parked slots and majority-elsewhere cells keep the ghost behavior.
 // Resize memory (v0.727): width overrides record the realized frame PLUS the
-// inner gap (cell-consistent — a drag to W comes back at W), and a resize
-// refreshes the window's manual coord instead of evicting it.
+// inner gap (cell-consistent — a drag to W comes back at W). v0.755: a resize
+// no longer refreshes the window's manual coord — memory mode is drag-only.
 //
 // Hotkeys are optional (enableHotkeys setting, default on): hotkeys.js
 // dispatches presses straight into the same
@@ -431,12 +431,11 @@ class Engine {
                 const mon = this.#monIndex(w);
                 if (ws === null || mon === null || !this.#isTilingEnabled(ws) || !this.#isScrolling(ws, mon)) return;
                 this.#recordWidthOverride(ws, mon, k, w);
-                // v0.727: resizing REFRESHES the window's manual coord to the
-                // new rect instead of evicting it (supersedes v0.723's
-                // clear-pin-on-resize). The push retile below re-places the
-                // strip with the window as anchor; a later activation returns
-                // it to the resized rect.
-                this.#pinWindow(ws, mon, k, w);
+                // v0.755: memory mode is drag-only — resize no longer records
+                // a manual coord (the v0.727 resize-pin is removed). The push
+                // retile below still re-places the strip with the window as
+                // anchor, but a later activation re-derives the position evenly
+                // instead of returning to the resized rect.
                 // Settle with the PUSH anchor: the resized window keeps the
                 // position the grab left it at; neighbours follow in order.
                 this.#retileWorkspaceNow(ws, { forceRecompute: true, pushKey: k });
@@ -1946,7 +1945,16 @@ class Engine {
                         : this.#touchSide(rect, clip);
                     if (lane) this.#ghostSliverFor(k, w, rect, clip, side, lane);
                     else if (side) this.#ghostSliverFor(k, w, rect, clip, side);
-                    else this.#refreshGhostForRect(k, w, rect, clip);
+                    else {
+                        // v0.756: a minimized window reached the FULL-CLONE ghost
+                        // fallback with no lane and no side. Parked/crossing slots
+                        // must always sliver, so this should never fire — log a
+                        // warning so the path is auditable if it ever does.
+                        this.#logEv(`WARN ghost-fullclone-fallback key=${k} ` +
+                            `isOffscreen=${isOffscreen} rect=${Math.round(rect.x)},${Math.round(rect.y)} ` +
+                            `${Math.round(rect.width)}x${Math.round(rect.height)}`);
+                        this.#refreshGhostForRect(k, w, rect, clip);
+                    }
                 } else this.#ghosts.destroy(k);
                 continue;
             }
@@ -2124,7 +2132,14 @@ class Engine {
             return;
         }
         const sliver = computeGhostSliver(clip, rect, side, this.#sdNum('ghostSliverPx', 72));
-        if (!sliver) { this.#refreshGhostForRect(key, w, rect, clip); return; }
+        if (!sliver) {
+            // v0.756: sliver computation returned null despite a side — falling
+            // back to a full-clone ghost. Log so this path is auditable.
+            this.#logEv(`WARN ghost-fullclone-nosliver key=${key} side=${side || '-'}` +
+                ` rect=${Math.round(rect.x)},${Math.round(rect.y)} ${Math.round(rect.width)}x${Math.round(rect.height)}`);
+            this.#refreshGhostForRect(key, w, rect, clip);
+            return;
+        }
         this.#ghosts.ensure(key, w, sliver.slice, sliver.target);
     }
 
@@ -2179,7 +2194,14 @@ class Engine {
         // v0.743: parked / seam-touching slots get the thin edge sliver.
         if (withGhost) {
             if (lane || sliverSide) this.#ghostSliverFor(key, w, rect, clip || wa, sliverSide, lane);
-            else this.#refreshGhostForRect(key, w, rect, clip || wa);
+            else {
+                // v0.756: full-clone ghost fallback with no lane/side — should
+                // never fire for a parked/crossing slot. Log so the path is
+                // auditable if it ever does.
+                this.#logEv(`WARN ghost-fullclone-fallback key=${key} ` +
+                    `rect=${Math.round(rect.x)},${Math.round(rect.y)} ${Math.round(rect.width)}x${Math.round(rect.height)}`);
+                this.#refreshGhostForRect(key, w, rect, clip || wa);
+            }
         } else this.#ghosts.destroy(key);
         this.#engineMinimizedKeys.add(key);
         try {
