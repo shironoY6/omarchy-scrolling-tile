@@ -44,11 +44,11 @@
   "ghostSliverPx": {
     "type": "spinbutton",
     "description": "Parked-window ghost sliver (px)",
-    "tooltip": "Width of the ghost sliver a parked minimized window keeps at the monitor edge (a thin clickable marker, never a full-size clone). 0 or a bad value falls back to 72.",
-    "default": 72,
+    "tooltip": "Width of the ghost sliver a parked minimized window keeps at the strip end (a thin clickable marker, never a full-size clone). The computed default column widths reserve room for it, so the default strip (two visible columns plus a ghost at each end) tiles the work area exactly with full inner-gap seams. A remembered or user width that leaves no room drops the ghost (the user's choice). 0 or a bad value falls back to 18.",
+    "default": 18,
     "min": 8,
     "max": 240,
-    "step": 4
+    "step": 2
   },
   "outerGap": {
     "type": "spinbutton",
@@ -102,7 +102,7 @@
     "type": "checkbox",
     "default": true,
     "description": "Minimize strip windows that hang off the work area (hyprland-like)",
-    "tooltip": "A non-focused scrolling-strip window whose tile is not fully inside the work area (protruding onto the next monitor, or off-view) is minimized, and a static ghost (clipped screenshot with decorations) marks its spot as a click target to bring it back. Parked and seam-touching slots ghost on a marker lane flush at the strip end (width ghostSliverPx), falling back to an edge sliver when no lane fits on the monitor; only a slot fully outside the monitor gets no ghost. Turn off to keep the old lower/park behavior."
+    "tooltip": "A non-focused scrolling-strip window whose tile is not fully inside the work area (protruding onto the next monitor, or off-view) is minimized, and a static ghost (clipped screenshot with decorations) marks its spot as a click target to bring it back. Parked and seam-touching slots ghost on a marker lane at the strip end (width ghostSliverPx, a full inner-gap seam to the neighbouring window); the computed default column widths reserve room for the lane, so the default strip tiles the work area exactly. A remembered or user width that leaves no room drops the ghost (the user's choice); without a lane the ghost falls back to an edge sliver, and only a slot fully outside the monitor gets no ghost. Turn off to keep the old lower/park behavior."
   },
   "debugRetileLog": {
     "type": "checkbox",
