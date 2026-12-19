@@ -57,11 +57,11 @@ const Mainloop = imports.mainloop;
 const GLib = imports.gi.GLib;
 const Settings = imports.ui.settings;
 
-const { computeScrollLayout, realizedStripOverlaps, computeRevealEdgeShrink, compareWindowsByPosition, clampPinRect, clampRectExact, computeRepositionLayout, rectFullyInWorkArea, keyAtPoint, monitorAtPoint, rectTouchesOtherMonitor, computeGhostSliver } = require('./scrolling-layout');
-const wu = require('./window-utils');
-const { TilingStateIO } = require('./tiling-state-io');
-const { connectWindowGrabs } = require('./window-grabs');
-const { compileForcedFloatRules } = require('./forced-float-rules');
+const { computeScrollLayout, realizedStripOverlaps, computeRevealEdgeShrink, compareWindowsByPosition, clampPinRect, clampRectExact, computeRepositionLayout, rectFullyInWorkArea, keyAtPoint, monitorAtPoint, rectTouchesOtherMonitor, computeGhostSliver } = require('./hyprmon/scrolling-layout');
+const wu = require('./hyprmon/window-utils');
+const { TilingStateIO } = require('./hyprmon/tiling-state-io');
+const { connectWindowGrabs } = require('./hyprmon/window-grabs');
+const { compileForcedFloatRules } = require('./hyprmon/forced-float-rules');
 const { ExternalHooks } = require('./external-hooks');
 const { Hotkeys } = require('./hotkeys');
 const { GhostPreview, intersectRect } = require('./ghost-preview');

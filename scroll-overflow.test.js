@@ -34,7 +34,7 @@ global.imports = { gi: { Meta: {} }, ui: { main: {} }, mainloop: {} };
 
 const test = require('node:test');
 const assert = require('node:assert');
-const { computeScrollLayout, computeRevealEdgeShrink, minOnscreenBandPx, compareWindowsByPosition, clampPinRect, clampRectExact, computeRepositionLayout, rectFullyInWorkArea, keyAtPoint, monitorAtPoint, rectTouchesOtherMonitor, computeGhostSliver } = require('./scrolling-layout');
+const { computeScrollLayout, computeRevealEdgeShrink, minOnscreenBandPx, compareWindowsByPosition, clampPinRect, clampRectExact, computeRepositionLayout, rectFullyInWorkArea, keyAtPoint, monitorAtPoint, rectTouchesOtherMonitor, computeGhostSliver } = require('./hyprmon/scrolling-layout');
 
 const WA = { x: 0, y: 0, width: 1920, height: 1040 };
 
@@ -1091,7 +1091,7 @@ test('snap sliver: a focus too wide to move inland falls back to flush', () => {
 // snapToRect no-op gate (v0.701) — window-utils helper
 // ---------------------------------------------------------------------------
 
-const { isAtRect } = require('./window-utils');
+const { isAtRect } = require('./hyprmon/window-utils');
 
 test('perf: a realized rect within tolerance is a no-op (grid windows stop re-moving each retile)', () => {
     const target = { x: 969, y: 58, width: 933, height: 1004 };
@@ -1107,7 +1107,7 @@ test('perf: a realized rect within tolerance is a no-op (grid windows stop re-mo
 });
 
 test('perf: the A/B switch reproduces the pre-v0.701 decision on a grid-constrained window', () => {
-    const { setPerfAB, resetPerfStats, getPerfStats, isAtRectExact } = require('./window-utils');
+    const { setPerfAB, resetPerfStats, getPerfStats, isAtRectExact } = require('./hyprmon/window-utils');
     const target = { x: 969, y: 58, width: 933, height: 1004 };
 
     // Within tolerance but not exactly equal: this is the case the two tests disagree on,
@@ -1178,7 +1178,7 @@ test('snap: neighbours come from the strip ORDER, not physical positions', () =>
 // resize-left arrangement
 // ---------------------------------------------------------------------------
 
-const { realizedStripOverlaps } = require('./scrolling-layout');
+const { realizedStripOverlaps } = require('./hyprmon/scrolling-layout');
 
 const VIEW = { viewLeft: 18, viewRight: 1902, tol: 8 };
 

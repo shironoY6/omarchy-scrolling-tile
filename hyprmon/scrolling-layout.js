@@ -139,7 +139,18 @@
  *     overflow edge instead of being re-covered by the re-panned columns.
  */
 
-const { applyInnerGapsToRect } = require('./window-utils');
+// Cinnamon's module loader resolves EVERY relative require against the
+// extension root (the parent's dir propagates through requireModule), while
+// Node resolves them file-relative. From this subfolder the two spellings
+// differ, so try the file-relative one first (tests) and fall back to the
+// root-relative one (the live extension).
+let _wu;
+try {
+    _wu = require('./window-utils');
+} catch (e) {
+    _wu = require('./hyprmon/window-utils');
+}
+const { applyInnerGapsToRect } = _wu;
 
 function _clamp(v, lo, hi) {
     return Math.max(lo, Math.min(hi, v));
@@ -274,8 +285,13 @@ function packCollapseParked(o) {
         if (x1 - x0 >= lane.width) return lane; // nothing dangles
         return { x: x0, y: lane.y, width: Math.max(0, x1 - x0), height: lane.height };
     };
-    const laneAt = (cellStart) => clampLane(applyInnerGapsToRect(
-        { x: wa.x + (cellStart - off), y: wa.y, width: laneW, height: wa.height }, wa, innerGap));
+    // v0.750: lanes are NOT gap-inset — the engine's contract says the lane
+    // rect is monitor-contained and GAP-FREE by planner construction, and the
+    // fold (72 -> 54/63 with innerGap 18) silently broke the ghostSliverPx
+    // promise. The survivor cells are already inset, so a raw lane starts one
+    // half-gap away from the neighbour's frame on its own.
+    const laneAt = (cellStart) => clampLane(
+        { x: wa.x + (cellStart - off), y: wa.y, width: laneW, height: wa.height });
     const laneOK = (lane) => {
         if (!lane || !(lane.width >= 8)) return false;
         if (mon) {
@@ -948,6 +964,44 @@ function computeScrollLayout(opts) {
                 r.y + r.height > wa.y + wa.height + EPS) {
                 out.crossingKeys.push(k);
             }
+        }
+
+        // v0.753: STRAND GUARD. A slot can end up FULLY outside this monitor's
+        // work area (observed: a mon1 strip window planned at x5746 while the
+        // work area ends ~3822). If such a slot is left in-view or crossing, the
+        // engine snaps it raw to that off-screen position: the WM does not
+        // reliably clamp a snapToRect that is entirely off every monitor, the
+        // window lands with no frame on this screen, its frame-majority monitor
+        // flips, and it drops out of the strip for good (survives even
+        // reset-layout). That is the seed of the whole Alt+Tab re-tiling mess:
+        // one far-off slot strands a window and cascades a membership rewrite.
+        //
+        // The fix is RECLASSIFY-ONLY. An off-view slot that is ALREADY in
+        // offscreenKeys is legitimate: overflow- and push-mode windows are kept
+        // at their true virtual position on purpose (see the Pass 3 off-view
+        // block), and the caller parks them — with the v0.752 park-snap clamp it
+        // already applies — so their far virtual x never becomes a raw snap.
+        // Those rects must be left untouched. We only intervene for a slot that
+        // ended fully out but was NOT classified off-view: pull it out of the
+        // snap path by marking it off-view so the caller parks it, and give it a
+        // park side so its ghost sliver lands on-screen. We never move the rect.
+        for (let j = 0; j < n; j++) {
+            const k = String(keys[j]);
+            if (k === focusKey) continue; // never strand/reclassify the focus
+            const r = out.rectByKey[k];
+            if (!r || !Number.isFinite(r.x) || !Number.isFinite(r.width)) continue;
+            const fullyOutRight = r.x >= wa.x + wa.width + EPS;
+            const fullyOutLeft = r.x + r.width <= wa.x - EPS;
+            if (!fullyOutRight && !fullyOutLeft) continue;
+            // Already off-view: legitimate overflow/push virtual position — the
+            // caller parks and clamps it; leave the rect exactly as emitted.
+            if (out.offscreenKeys.indexOf(k) >= 0) continue;
+            // In-view or crossing but fully off the work area: reclassify so the
+            // caller parks it instead of snapping it off-screen.
+            out.offscreenKeys.push(k);
+            const ci = out.crossingKeys.indexOf(k);
+            if (ci >= 0) out.crossingKeys.splice(ci, 1);
+            if (!out.parkSideByKey[k]) out.parkSideByKey[k] = fullyOutRight ? 'right' : 'left';
         }
 
         // Pass 5: v0.745 PARK COLLAPSE (see packCollapseParked) — the park
