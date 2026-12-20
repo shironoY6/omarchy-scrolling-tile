@@ -685,6 +685,77 @@ test('overflow: fully off-view focus is not held (panned into view)', () => {
 });
 
 // ---------------------------------------------------------------------------
+// v0.760: UNTRUSTED PREV OFFSET — the reset-layout sliver fix.
+//   The engine DELETES the pan memory on reset-layout (and the first startup
+//   plan starts from an empty #scrollOffsets), so the planner receives a
+//   prevOffset of 0 that is a MEANINGLESS placeholder — NOT "the focus was
+//   realized there". The focus-hold pass (above) would still fire off that
+//   ghost offset and pin the strip, stranding the focused window as a
+//   right-edge sliver. `untrustedPrevOffset` stands the hold down on those
+//   re-derived strips; the anchor pan + peek slack produce the sane layout.
+//   Live repro: 2026-12-19 21:15:30 reset on mon0 — strip [1,6,7,5], focus 7
+//   realized at 55..677 from the OLD pan; the hold pinned offset 0 and the
+//   focus's virtual slot (1752..2680) clamped to a ~141px sliver.
+// ---------------------------------------------------------------------------
+
+// Exact inputs of the live reset plan (Node replay `/tmp/opencode/replay-dbg.js`).
+const RESET_LIVE = {
+    winKeys: ['1', '6', '7', '5'],
+    workArea: { x: 18, y: 58, width: 1884, height: 1004 },
+    columns: 2,
+    focusIndex: 2,
+    prevOffset: 0, // cleared by reset — a ghost, not a real pan
+    innerGap: 18,
+    widthOverrides: {},
+    softWidthKeys: null,
+    minWidth: 120,
+    mode: 'overflow',
+    snapSide: null,
+    pushKey: null,
+    holdAnchor: false,
+    realizedByKey: Object.create(null), // reset rebuilds: nothing realized trusted
+    parkLeft: false,
+    parkRight: false,
+    screen: { left: 0, right: 1920 },
+    monitor: { x: 0, y: 0, width: 1920, height: 1080, right: 1920, bottom: 1080 },
+    // the focus's live frame sits at the OLD pan (fully on-screen): the v0.695
+    // gate "approves" it even though it corresponds to offset 0 NOWHERE.
+    focusRealized: { x: 55, width: 622 },
+    peekPx: 150,
+    minSlicePx: 150,
+    snapPeekPx: 72,
+    minimizeOffscreen: true,
+    ghostSliverPx: 18,
+    monitors: [{ x: 0, y: 0, width: 1920, height: 1080 }],
+};
+
+test('overflow: stale prevOffset control — WITHOUT the flag the hold pins the sliver', () => {
+    // Regression capture of the bug: with no `untrustedPrevOffset` the hold
+    // fires off the cleared prevOff=0 and the focus (virtual slot 1752..2680)
+    // is clamped to a right-edge sliver. Asserting the buggy baseline proves
+    // the flag is exactly what changes the outcome.
+    const res = layout(RESET_LIVE);
+    assert.strictEqual(res.offset, 0); // held at the ghost offset
+    const r7 = rectOf(res, '7');
+    assert.strictEqual(r7.x, 1761); // clamped sliver at the right edge
+    assert.ok(r7.x + r7.width > 1902, 'focus slot protrudes past the work area (sliver)');
+});
+
+test('overflow: untrustedPrevOffset stands the hold down — anchor pan is sane', () => {
+    // Same inputs + the flag: the hold declines, the anchor pan (778) plus the
+    // peek slack stand => offset 910, the focus FULLY visible, off-view windows
+    // parked. This is the reset layout v0.760 produces.
+    const res = layout(Object.assign({}, RESET_LIVE, { untrustedPrevOffset: true }));
+    assert.strictEqual(res.offset, 910);
+    const r7 = rectOf(res, '7');
+    assert.strictEqual(r7.x, 851);
+    assert.strictEqual(r7.x + r7.width, 1761); // fully inside 18..1902
+    assert.ok(r7.x >= 18 && r7.x + r7.width <= 1902, 'focus fully visible, no sliver');
+    assert.ok(res.offscreenKeys.includes('1') && res.offscreenKeys.includes('5'),
+        'off-view windows parked');
+});
+
+// ---------------------------------------------------------------------------
 // v0.695: realized-rect gate on the focus hold
 // ---------------------------------------------------------------------------
 

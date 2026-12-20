@@ -400,6 +400,19 @@ function computeScrollLayout(opts) {
     // guarantees the band region is free.
     const holdAnchor = !!o.holdAnchor;
 
+    // v0.760: UNTRUSTED PREV OFFSET. The caller re-derived the whole strip
+    // (reset-layout, the first startup plan) and deleted the remembered pan,
+    // so prevOffset is a meaningless 0 — NOT "the focus was realized there".
+    // The focus-hold pass would still pin the pan to that ghost offset and
+    // strand the focused window as an edge sliver (observed after reset-layout:
+    // the hold fired off prevOff=0 while the focus's live frame sat at the OLD
+    // pan, fully on-screen, so realizedOnScreen "approved" the wrong offset).
+    // Stand the hold down: the anchor pass already clamps prevOff into the
+    // focus's feasible range and the peek slack builds on it — the sane reset
+    // layout. Normal activations never set the flag; the zero-motion hold is
+    // untouched everywhere else.
+    const untrustedPrev = !!o.untrustedPrevOffset;
+
     const overrides = (o.widthOverrides && typeof o.widthOverrides === 'object') ? o.widthOverrides : null;
     const overrideWidth = (j) => {
         const ow = Math.floor(Number(overrides ? overrides[String(keys[j])] : 0));
@@ -774,7 +787,9 @@ function computeScrollLayout(opts) {
     const holdX = (monHold && Number.isFinite(monHold.x)) ? monHold.x : wa.x;
     const holdR = (monHold && Number.isFinite(monHold.right)) ? monHold.right : (wa.x + wa.width);
     let held = false;
-    if (focusFits && !snapMode && !holdAnchor && !pushMode) {
+    // v0.760: `!untrustedPrev` — a re-derived strip (reset/startup) has no
+    // trustworthy pan to hold; see the flag block above.
+    if (focusFits && !snapMode && !holdAnchor && !pushMode && !untrustedPrev) {
         const altOff = _clamp(prevOff, 0, maxOffset);
         const pw = widths[fi];
         const waR0 = wa.x + wa.width;

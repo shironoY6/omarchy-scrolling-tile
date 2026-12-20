@@ -1340,9 +1340,11 @@ class Engine {
         this.#perfStats.retiles++;
         if (!this.#isTilingEnabled(ws)) return;
         // v0.750: consume the one-shot startup rebuild flag.
+        // v0.760: a rebuilt startup plan also has no trustworthy pan (#scrollOffsets
+        // starts empty) — same stand-down signal as reset-layout.
         if (this.#rebuildWidthsNext) {
             this.#rebuildWidthsNext = false;
-            opts = Object.assign({}, opts || {}, { forceRecompute: true, rebuildWidths: true });
+            opts = Object.assign({}, opts || {}, { forceRecompute: true, rebuildWidths: true, untrustedPrevOffset: true });
         }
 
         const nMon = global.display.get_n_monitors();
@@ -1755,6 +1757,10 @@ class Engine {
                 snapSide,
                 pushKey: pushKey || null,
                 holdAnchor: !!opts.holdAnchor,
+                // v0.760: re-derived strips (reset-layout, startup rebuild) get
+                // a meaningless prevOffset — the planner's focus-hold pass must
+                // stand down there (see scrolling-layout.js untrustedPrev).
+                untrustedPrevOffset: !!(opts && opts.untrustedPrevOffset),
                 realizedByKey: membershipChanged ? Object.create(null) : plannerRealized,
                 parkLeft: sides.parkLeft,
                 parkRight: sides.parkRight,
@@ -3516,7 +3522,10 @@ class Engine {
         delete this.#lastLayout[String(ws)];
         delete this.#scrollOffsets[String(ws)];
         this.#save('workspace-reset');
-        this.#retileWorkspaceNow(ws, { forceRecompute: true, rebuildWidths: true });
+        // v0.760: the pan memory just went with #scrollOffsets — tell the
+        // planner its prevOffset is a ghost so the focus-hold pass stands down
+        // (it would otherwise pin the strip to offset 0 and strand the focus).
+        this.#retileWorkspaceNow(ws, { forceRecompute: true, rebuildWidths: true, untrustedPrevOffset: true });
         return true;
     }
 
