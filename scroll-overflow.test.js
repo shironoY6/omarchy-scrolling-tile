@@ -3192,3 +3192,196 @@ test('slotKeepsGhost v0.758: defensive — a missing clip or rect declines for a
     // A non-offscreen slot keeps its ghost regardless of missing geometry.
     assert.strictEqual(slotKeepsGhost(false, null, null), true);
 });
+
+// ---------------------------------------------------------------------------
+// v0.759: SOFT WIDTH PROVENANCE — an engine-stamped width (park stamp, reveal
+// yield; the engine's `autoWidths` table) is SOFT budget input: in plain
+// overflow / snap the planner treats it as unfixed and re-shares it, so the
+// budget leftover is absorbed by soft windows instead of landing as edge gaps
+// between the strip and the work-area edge (observed: every visible window
+// carrying a stamp left a 45px left + 10px right edge gap on mon0). User pins
+// (override without soft membership) and realized-no-override frames stay
+// FIXED. Push mode and hold-anchor re-tiles stand down entirely.
+// ---------------------------------------------------------------------------
+
+const softWA = ghostBudgetWA;
+const softMon = ghostBudgetMon;
+const softMons = ghostBudgetMons;
+const softBase = {
+    workArea: softWA, innerGap: 18, minWidth: 120,
+    monitor: softMon, monitors: softMons, minimizeOffscreen: true,
+};
+
+test('scroll v0.759: soft stamps cannot freeze the arrangement — they equal the no-width default', () => {
+    // Same 4-window strip as the v0.757 default fixture. With NO widths the
+    // budget computes slotW = floor((1884 - 2*27) / 2) = 915 cells. With the
+    // SAME cells remembered as stamps but listed in softWidthKeys, the result
+    // must be IDENTICAL — the stamp cannot freeze the strip.
+    const plain = computeScrollLayout(Object.assign({
+        winKeys: ['a', 'b', 'c', 'd'], focusIndex: 1, columns: 2, mode: 'overflow',
+    }, softBase));
+    const soft = computeScrollLayout(Object.assign({
+        winKeys: ['a', 'b', 'c', 'd'], focusIndex: 1, columns: 2, mode: 'overflow',
+        widthOverrides: { b: 919, c: 919 }, softWidthKeys: ['b', 'c'],
+    }, softBase));
+    assert.strictEqual(soft.offset, plain.offset);
+    for (const k of plain.keysInOrder) {
+        assert.deepStrictEqual(soft.rectByKey[k], plain.rectByKey[k],
+            `rect ${k}: soft stamp diverged from the default plan`);
+    }
+    assert.deepStrictEqual(Object.keys(soft.ghostLaneByKey).sort(), Object.keys(plain.ghostLaneByKey).sort());
+});
+
+test('scroll v0.759: the SAME stamps without soft membership freeze — the edge-gap bug', () => {
+    // Contrast case: the identical stamps WITHOUT softWidthKeys count as
+    // fixed, unf0 collapses to 0, the fallback share applies to nobody, and
+    // the leftover lands as edge gaps — the outer lane even clamps short of
+    // its full width at the monitor edge. This is what v0.759 fixes.
+    const res = computeScrollLayout(Object.assign({
+        winKeys: ['a', 'b', 'c', 'd'], focusIndex: 1, columns: 2, mode: 'overflow',
+        widthOverrides: { b: 919, c: 919 },
+    }, softBase));
+    const plain = computeScrollLayout(Object.assign({
+        winKeys: ['a', 'b', 'c', 'd'], focusIndex: 1, columns: 2, mode: 'overflow',
+    }, softBase));
+    // The frozen plan differs from the default plan (the bug it documents).
+    assert.notStrictEqual(res.rectByKey['a'].width, plain.rectByKey['a'].width);
+    // The leftover shows up as slack at the strip end, and the clamped lane
+    // stays monitor-contained (laneOK/clamp behavior is untouched).
+    const laneD = res.ghostLaneByKey['d'];
+    assert.ok(laneD, `lane emitted: ${JSON.stringify(res.ghostLaneByKey)}`);
+    assert.ok(laneD.x + laneD.width <= softMon.right, 'the clamped lane stays on the monitor');
+    assert.ok(laneD.width < 18 || laneD.x + laneD.width < softWA.x + softWA.width,
+        'the frozen plan leaves the end slack the soft plan absorbs');
+});
+
+test('scroll v0.759: a user pin stays EXACT while the soft neighbour absorbs the leftover — exact fit', () => {
+    // G=0 topology (2 windows, no ghosts). The pin a=876 is a USER width
+    // (override, not soft): it is honored exactly. b's stamp 919 is soft: it
+    // takes the computed share 1884 - 876 = 1008 cells. The assembly tiles
+    // the work area EXACTLY: 867 + 18 + 999 = 1884 (the flush-right neighbour
+    // saves its outer pad).
+    const res = computeScrollLayout(Object.assign({
+        winKeys: ['a', 'b'], focusIndex: 0, columns: 2, mode: 'overflow',
+        widthOverrides: { a: 876, b: 919 }, softWidthKeys: ['b'],
+    }, softBase));
+    assert.deepStrictEqual(res.offscreenKeys, []);
+    // a: flush-left saves the left pad -> 876 - 9 = 867, at the wa edge.
+    assert.strictEqual(rectOf(res, 'a').x, softWA.x);
+    assert.strictEqual(rectOf(res, 'a').width, 867);
+    // b: flush-right saves the right pad -> 1008 - 9 = 999, ends AT the wa edge.
+    assert.strictEqual(rectOf(res, 'b').width, 999);
+    assert.strictEqual(rectOf(res, 'b').x + rectOf(res, 'b').width, softWA.x + softWA.width);
+    // Full innerGap seam, zero edge gaps.
+    assert.strictEqual(rectOf(res, 'b').x - (rectOf(res, 'a').x + rectOf(res, 'a').width), 18);
+
+    // Contrast: without soft membership b's stamp freezes at 919 and the
+    // leftover (98px) becomes a right edge gap.
+    const frozen = computeScrollLayout(Object.assign({
+        winKeys: ['a', 'b'], focusIndex: 0, columns: 2, mode: 'overflow',
+        widthOverrides: { a: 876, b: 919 },
+    }, softBase));
+    assert.strictEqual(rectOf(frozen, 'b').width, 901);
+    assert.ok(softWA.x + softWA.width - (rectOf(frozen, 'b').x + rectOf(frozen, 'b').width) >= 90,
+        'the frozen plan leaves the edge gap');
+});
+
+test('scroll v0.759: realized-no-override widths stay FIXED; soft membership overrides them', () => {
+    // The zero-motion promise: a realized frame with no override is a manual
+    // arrangement and stays FIXED (b keeps its 950 frame, slack and all).
+    const real = {
+        a: { x: 1938, y: 60, width: 867, height: 1002 },
+        b: { x: 2823, y: 60, width: 950, height: 1002 }, // not flush right
+    };
+    const fixed = computeScrollLayout(Object.assign({
+        winKeys: ['a', 'b'], focusIndex: 0, columns: 2, mode: 'overflow', realizedByKey: real,
+    }, softBase));
+    assert.strictEqual(rectOf(fixed, 'b').width, 950);
+    assert.strictEqual(rectOf(fixed, 'b').x, 2823);
+
+    // Once b is soft (engine-stamped), the realized width is bypassed too and
+    // b takes the share 1884 - 876 = 1008 cells -> 999 frame, exact fit.
+    const soft = computeScrollLayout(Object.assign({
+        winKeys: ['a', 'b'], focusIndex: 0, columns: 2, mode: 'overflow',
+        realizedByKey: real, softWidthKeys: ['b'],
+    }, softBase));
+    assert.strictEqual(rectOf(soft, 'a').width, 867, 'the realized a stays fixed');
+    assert.strictEqual(rectOf(soft, 'b').width, 999);
+    assert.strictEqual(rectOf(soft, 'b').x + rectOf(soft, 'b').width, softWA.x + softWA.width);
+});
+
+test('scroll v0.759: push mode stands down — soft membership changes nothing', () => {
+    // The drag zero-motion promise outranks the exact fit: every width is its
+    // own (realized or learned) and the soft bypass must not fire.
+    const withSoft = computeScrollLayout(Object.assign({
+        winKeys: ['a', 'b', 'c'], focusIndex: 1, columns: 2, mode: 'overflow', pushKey: 'b',
+        widthOverrides: { a: 900, b: 800, c: 700 }, softWidthKeys: ['a', 'c'],
+    }, softBase));
+    const plain = computeScrollLayout(Object.assign({
+        winKeys: ['a', 'b', 'c'], focusIndex: 1, columns: 2, mode: 'overflow', pushKey: 'b',
+        widthOverrides: { a: 900, b: 800, c: 700 },
+    }, softBase));
+    assert.strictEqual(withSoft.offset, plain.offset);
+    for (const k of plain.keysInOrder) {
+        assert.deepStrictEqual(withSoft.rectByKey[k], plain.rectByKey[k], `rect ${k} moved under push`);
+    }
+});
+
+test('scroll v0.759: hold-anchor re-tiles stand down — the reveal promise outranks the exact fit', () => {
+    // "Fill as it is, shrink only": the reveal retile must not re-rescale
+    // anything, soft stamps included.
+    const withSoft = computeScrollLayout(Object.assign({
+        winKeys: ['a', 'b'], focusIndex: 0, columns: 2, mode: 'overflow', holdAnchor: true,
+        widthOverrides: { a: 876, b: 919 }, softWidthKeys: ['b'],
+    }, softBase));
+    const plain = computeScrollLayout(Object.assign({
+        winKeys: ['a', 'b'], focusIndex: 0, columns: 2, mode: 'overflow', holdAnchor: true,
+        widthOverrides: { a: 876, b: 919 },
+    }, softBase));
+    assert.strictEqual(withSoft.offset, plain.offset);
+    for (const k of plain.keysInOrder) {
+        assert.deepStrictEqual(withSoft.rectByKey[k], plain.rectByKey[k], `rect ${k} moved under holdAnchor`);
+    }
+    // And the stamps really were honored (b frozen at 919 -> 901 frame).
+    assert.strictEqual(rectOf(withSoft, 'b').width, 901);
+});
+
+test('scroll v0.759: park mode is untouched — soft membership is inert there', () => {
+    // Park mode scales the visible overrides to fill the area by design; the
+    // soft bypass belongs to the overflow/snap budget only.
+    const withSoft = computeScrollLayout({
+        winKeys: ['a', 'b', 'c'], focusIndex: 1, columns: 2, mode: 'park',
+        workArea: softWA, innerGap: 18, minWidth: 40,
+        widthOverrides: { a: 900, b: 700, c: 600 }, softWidthKeys: ['a', 'b'],
+    });
+    const plain = computeScrollLayout({
+        winKeys: ['a', 'b', 'c'], focusIndex: 1, columns: 2, mode: 'park',
+        workArea: softWA, innerGap: 18, minWidth: 40,
+        widthOverrides: { a: 900, b: 700, c: 600 },
+    });
+    assert.strictEqual(withSoft.offset, plain.offset);
+    for (const k of plain.keysInOrder) {
+        assert.deepStrictEqual(withSoft.rectByKey[k], plain.rectByKey[k], `rect ${k} moved in park mode`);
+    }
+});
+
+test('scroll v0.759: steady state is idempotent — realized + soft stamps re-share without drift', () => {
+    // Run 1: the default plan. Run 2: the plan's own frames come back as
+    // realized rects AND as stamps with soft membership (what the engine's
+    // truth pass produces after a park/reveal cycle). Soft keys bypass both,
+    // re-derive the same share, and the plan is IDENTICAL — no shrink loop.
+    const run1 = computeScrollLayout(Object.assign({
+        winKeys: ['a', 'b', 'c', 'd'], focusIndex: 1, columns: 2, mode: 'overflow',
+    }, softBase));
+    const real = {};
+    for (const k of ['a', 'b']) real[k] = run1.rectByKey[k]; // visible frames only (parked lies excluded)
+    const run2 = computeScrollLayout(Object.assign({
+        winKeys: ['a', 'b', 'c', 'd'], focusIndex: 1, columns: 2, mode: 'overflow',
+        widthOverrides: { a: 915, b: 915 }, softWidthKeys: ['a', 'b'], realizedByKey: real,
+    }, softBase));
+    assert.strictEqual(run2.offset, run1.offset);
+    for (const k of run1.keysInOrder) {
+        assert.deepStrictEqual(run2.rectByKey[k], run1.rectByKey[k], `rect ${k} drifted on re-tile`);
+    }
+    assert.deepStrictEqual(Object.keys(run2.ghostLaneByKey).sort(), Object.keys(run1.ghostLaneByKey).sort());
+});

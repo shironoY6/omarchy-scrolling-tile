@@ -1287,6 +1287,13 @@ class Engine {
             monitor: this.#monitorBounds(mon),
             stripKeys, winKeys, realizedByKey, focusIndex,
             widthOverrides: (monSt && monSt.widths) || null,
+            // v0.759: provenance split — the engine-stamped (auto) widths are
+            // SOFT planner input: in plain overflow / snap the planner treats
+            // them as unfixed and lets them absorb the budget leftover instead
+            // of freezing edge gaps into the strip. User pins (widths without
+            // auto membership) and realized frames stay FIXED.
+            softWidthKeys: (monSt && Array.isArray(monSt.autoWidths) && monSt.autoWidths.length > 0)
+                ? monSt.autoWidths : null,
             prevOffset: ((this.#scrollOffsets[String(ws)] && this.#scrollOffsets[String(ws)][String(mon)]) || 0),
         };
     }
@@ -1739,6 +1746,10 @@ class Engine {
                 prevOffset: snap.prevOffset,
                 innerGap: snap.innerGap,
                 widthOverrides: snap.widthOverrides,
+                // v0.759: engine-stamped widths are SOFT budget input — the
+                // planner re-shares them instead of freezing the leftover as
+                // edge gaps. User pins and realized frames stay fixed.
+                softWidthKeys: snap.softWidthKeys,
                 minWidth: this.#getMinTileSizePx(),
                 mode: snapSide ? 'snap' : 'overflow',
                 snapSide,

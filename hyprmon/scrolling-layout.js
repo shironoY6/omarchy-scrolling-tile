@@ -412,6 +412,26 @@ function computeScrollLayout(opts) {
             : Math.max(minW, Math.min(wa.width, ow));
     };
 
+    // v0.759: SOFT WIDTH PROVENANCE. `softWidthKeys` names the keys whose
+    // remembered width is an ENGINE stamp (park stamp, reveal yield) instead
+    // of a user choice. In plain overflow and snap modes a soft key counts as
+    // UNFIXED in the width budget and receives the computed slotW: the stamp
+    // cannot freeze the arrangement, so the budget leftover is absorbed by
+    // soft windows instead of landing as edge gaps between the strip and the
+    // work-area edge (the unf0=0 fallback redistributes NOTHING — observed:
+    // every visible window carrying a stamp left a 45px left + 10px right
+    // edge gap on mon0). User pins (override without soft membership) and
+    // realized-no-override frames stay FIXED. Push mode and hold-anchor
+    // re-tiles stand down entirely: the drag zero-motion promise and the
+    // reveal "fill as it is" rule outrank the exact fit.
+    const softWidthSet = new Set();
+    if (Array.isArray(o.softWidthKeys)) {
+        for (const k of o.softWidthKeys) {
+            if (k !== null && k !== undefined && k !== '') softWidthSet.add(String(k));
+        }
+    }
+    const isSoftWidth = (j) => !pushMode && !holdAnchor && softWidthSet.has(String(keys[j]));
+
     const rawFi = o.focusIndex;
     const fi = (rawFi === null || rawFi === undefined || rawFi === '')
         ? NaN
@@ -558,20 +578,21 @@ function computeScrollLayout(opts) {
 
     let fixed0 = 0;
     let unf0 = 0;
+    const end0 = Math.min(n, off0 + visible);
     if (snapMode || pushMode) {
         // Snap distributes over the WHOLE strip: its offset is width-based,
         // so the index-based visible window set would be the wrong basis.
         // Push does too: the anchor's position comes from the resized window,
         // and every other window's width is its own (realized or learned), so
-        // nothing here may be re-rescaled.
+        // nothing here may be re-rescaled. (isSoftWidth stands down in push
+        // mode, so the soft check only bites in snap.)
         for (let j = 0; j < n; j++) {
-            const w = overrideWidth(j) || realizedWidth(j);
+            const w = isSoftWidth(j) ? 0 : (overrideWidth(j) || realizedWidth(j));
             if (w) fixed0 += w; else unf0++;
         }
     } else {
-        const end0 = Math.min(n, off0 + visible);
         for (let j = off0; j < end0; j++) {
-            const w = overrideWidth(j) || realizedWidth(j);
+            const w = isSoftWidth(j) ? 0 : (overrideWidth(j) || realizedWidth(j));
             if (w) fixed0 += w; else unf0++;
         }
     }
@@ -582,24 +603,36 @@ function computeScrollLayout(opts) {
     // default strip (2 visible columns + a ghost at each end) tiles the work
     // area EXACTLY: 18 + 18 + 897 + 18 + 897 + 18 + 18 = 1884. The sides are
     // PREDICTED from the index-based visible set (the windows outside it are
-    // the park/ghost candidates). Pinned / override / realized widths are
-    // NEVER shrunk: when a remembered width leaves no room, the lane clamps
-    // toward the edge or laneOK drops it (the user's choice — a wider window
-    // is the user's arrangement, and the ghost is allowed to go away).
-    // Push mode stands down (parking stands down too — nothing to ghost).
+    // the park/ghost candidates). User-pinned / realized widths are NEVER
+    // shrunk: when a remembered width leaves no room, the lane clamps toward
+    // the edge or laneOK drops it (the user's choice — a wider window is the
+    // user's arrangement, and the ghost is allowed to go away). Engine-stamped
+    // (soft) widths take no part in that protection: they are unfixed budget
+    // input (v0.759). Push mode stands down (parking stands down too —
+    // nothing to ghost).
     const ghostSides = (!pushMode && n > visible)
         ? ((off0 > 0 ? 1 : 0) + (off0 + visible < n ? 1 : 0))
         : 0;
     const ghostReserve = ghostSideReservePx(ghostSides, ghostSliverPx, gapHalfA);
     // Unfixed windows share what is left of the work area. NO proportional
     // rescaling of overrides here: an oversized window keeps its width and
-    // protrudes (that is the whole point of overflow mode).
+    // protrudes (that is the whole point of overflow mode). v0.759: soft
+    // (engine-stamped) keys are unfixed budget input too — the visible ones
+    // take the computed share below instead of leaving the leftover as edge
+    // gaps at the strip ends.
     const slotW = (unf0 > 0)
         ? Math.max(minW, Math.floor((wa.width - fixed0 - ghostReserve) / unf0))
         : Math.max(minW, Math.floor(wa.width / visible));
 
     const widths = new Array(n);
-    for (let j = 0; j < n; j++) widths[j] = overrideWidth(j) || realizedWidth(j) || slotW;
+    for (let j = 0; j < n; j++) {
+        // v0.759: a soft (engine-stamped) key receives the computed share —
+        // the stamp cannot freeze the arrangement (that is what left the edge
+        // gaps when every visible window carried one). Uniform for parked
+        // soft keys too: their cell width only feeds the virtual-position
+        // math, and slotW is the planner's own share like any other.
+        widths[j] = isSoftWidth(j) ? slotW : (overrideWidth(j) || realizedWidth(j) || slotW);
+    }
 
     let cum = new Array(n + 1);
     cum[0] = 0;
