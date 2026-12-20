@@ -143,9 +143,10 @@ visible columns, 90 px reveal-edge shrink limit, 72 px activation sliver,
 tile, `gnome-terminal`, force-floating rules empty, off-screen minimize +
 ghosts on, debug re-tile log off. The computed default window widths reserve
 room for the ghost lanes, so a ghost fits with a full 18 px seam to its
-neighbour; a remembered or user width that leaves no room drops the ghost.
-Per-monitor scrolling and per-workspace tiling/gaps toggles persist in
-`tiling-state.json`.
+neighbour. Engine-stamped widths re-share the leftover instead of freezing
+it; a user-set width is never shrunk, and when it leaves no room the ghost
+drops. Per-monitor scrolling and per-workspace tiling/gaps toggles persist
+in `tiling-state.json`.
 
 ## Development
 
