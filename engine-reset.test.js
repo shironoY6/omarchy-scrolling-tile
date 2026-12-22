@@ -33,9 +33,17 @@ class FakeWindow {
     get_workspace() { return { index: () => this.ws }; }
     get_monitor() { return this.mon; }
     get_frame_rect() { return Object.assign({}, this.rect); }
-    get_client_pid() { return 1000 + Number(this.key); }
-    get_wm_class() { return `fake-${this.key}`; }
-    connect() { return 1; }
+    get_client_pid() { return this.pid || 1000 + Number(this.key); }
+    get_wm_class() { return this.wmClass || `fake-${this.key}`; }
+    connect(name, cb) {
+        if (!this._handlers) this._handlers = {};
+        this._handlers[name] = cb;
+        return 1;
+    }
+    fire(name, ...args) {
+        const cb = this._handlers && this._handlers[name];
+        if (cb) cb(...args);
+    }
     disconnect() {}
     minimize() { this.minimized = true; }
     unminimize() { this.unminimizeCalls++; this.minimized = false; }
@@ -96,11 +104,20 @@ function makeHarness(options = {}) {
     };
 
     const display = {
-        connect() { return 1; },
+        _handlers: {},
+        connect(name, cb) {
+            if (!this._handlers[name]) this._handlers[name] = [];
+            this._handlers[name].push(cb);
+            return 1;
+        },
         disconnect() {},
         get_n_monitors() { return monitors.length; },
         get_monitor_geometry(mon) { return monitors[mon] ? Object.assign({}, monitors[mon]) : null; },
         get_focus_window() { return harness.focusWindow; },
+    };
+    // Fire a MetaDisplay signal the way Muffin does (instance first).
+    harness.fireDisplay = (name, ...args) => {
+        for (const cb of (display._handlers[name] || []).slice()) cb(display, ...args);
     };
     const workspaceManager = {
         connect() { return 1; },
@@ -1243,4 +1260,89 @@ test('activate-window with an unknown key is a no-op', t => {
     const h = makeHarness({ counts: [2] });
     t.after(() => h.restore());
     assert.strictEqual(h.hooks.activateWindow(0, null, '99999'), false);
+});
+
+// v0.765: identity carryover on window recreation. An app restart destroys
+// the window and spawns a new one under a fresh stable sequence AND a fresh
+// pid — without carryover it merged into the strip TAIL by x-rank with
+// default widths (observed: a restarted Telegram "swapped the order and
+// went 1:1"). The departure is parked on 'unmanaged'; the newborn reclaims
+// the slot's rank and explicit width on 'window-created'.
+function seedRestartArrangement(h) {
+    let guard = 0;
+    while (h.runNextTimer() && guard++ < 100) {} // consume startup retile + rebuild
+    const st = monitorsState(h, 0);
+    st.widths = { 1: 585 };
+    st.autoWidths = [];
+    st.order = null;
+    st.settledOrder = ['1', '2'];
+    st.orderIdent = ['1001:fake-1', '1002:fake-2'];
+    return st;
+}
+
+test('recreated window (app restart) reclaims its slot rank and explicit width', t => {
+    const h = makeHarness({ counts: [2, 0] });
+    t.after(() => h.restore());
+    const st = seedRestartArrangement(h);
+
+    // The app restarts: old window destroyed, then a same-class window
+    // appears with a fresh stable sequence AND a fresh pid.
+    const old = h.windows.find(w => w.key === '1');
+    h.windows.splice(h.windows.indexOf(old), 1);
+    old.fire('unmanaged');
+    assert.strictEqual(st.widths['1'], undefined, 'unmanaged cleanup drops the departed width');
+
+    // Intermediate retile while only the survivor remains — in production
+    // unmanage and create are seconds apart and the retile lands between
+    // them, rewriting settledOrder/orderIdent WITHOUT the departed key.
+    let guard = 0;
+    while (h.runNextTimer() && guard++ < 100) {}
+    assert.deepStrictEqual(clone(st.settledOrder), ['2'],
+        'the intermediate retile settles the survivor-only strip');
+
+    const reborn = new FakeWindow('20', 0, 0, { x: 0, y: 30, width: 900, height: 970 });
+    reborn.wmClass = 'fake-1'; // fresh pid (1020), SAME class as the departed window
+    h.windows.push(reborn);
+    h.fireDisplay('window-created', reborn);
+    guard = 0;
+    while (h.runNextTimer() && guard++ < 100) {}
+
+    assert.strictEqual(st.widths['20'], 585, 'explicit width carried to the reborn key');
+    assert.strictEqual(st.widths['1'], undefined, 'departed width entry stays gone');
+    const other = h.windows.find(w => w.key === '2');
+    assert.ok(reborn.rect.x < other.rect.x,
+        `reborn reclaims the departed slot (reborn x=${reborn.rect.x}, other x=${other.rect.x})`);
+    // Stored widths are CELL widths (frame + innerGap); the planner renders
+    // cell - padding on non-touching edges. Leftmost cell: only the right
+    // seam pads (gapHalf = 9), so the carried 585 cell realizes as 576.
+    assert.strictEqual(reborn.rect.width, 585 - 9, 'the carried width is honored by the planner');
+});
+
+test('recreated window carries width when unmanage ran detached (ws=null)', t => {
+    const h = makeHarness({ counts: [2, 0] });
+    t.after(() => h.restore());
+    const st = seedRestartArrangement(h);
+
+    const old = h.windows.find(w => w.key === '1');
+    h.windows.splice(h.windows.indexOf(old), 1);
+    old.ws = null; // Muffin detached the window before the unmanaged signal
+    old.fire('unmanaged');
+    // Cleanup skipped: the width entry survives under the departed key —
+    // the observed widths/6=585 survivor of the Telegram incident.
+    assert.strictEqual(st.widths['1'], 585, 'detached unmanage skips the width cleanup');
+    let guard = 0;
+    while (h.runNextTimer() && guard++ < 100) {}
+
+    const reborn = new FakeWindow('20', 0, 0, { x: 0, y: 30, width: 900, height: 970 });
+    reborn.wmClass = 'fake-1';
+    h.windows.push(reborn);
+    h.fireDisplay('window-created', reborn);
+    guard = 0;
+    while (h.runNextTimer() && guard++ < 100) {}
+
+    assert.strictEqual(st.widths['20'], 585, 'width carried even though the entry was never cleaned');
+    assert.strictEqual(st.widths['1'], undefined, 'departed width entry moved, not duplicated');
+    const other = h.windows.find(w => w.key === '2');
+    assert.ok(reborn.rect.x < other.rect.x, 'reborn reclaims the departed slot');
+    assert.strictEqual(reborn.rect.width, 585 - 9, 'the carried width is honored by the planner');
 });

@@ -131,6 +131,11 @@ class Engine {
     // windows drop out of the strip entirely and get no ghost.
     #ghosts = null;
     #engineMinimizedKeys = new Set();
+    // v0.765: departed-window identities (slot key -> {cls, ident, width,
+    // settledIndex, orderIndex, ts}), parked briefly so a recreated window
+    // (app restart: fresh stable sequence + fresh pid) can reclaim its
+    // slot's rank and explicit width.
+    #departedWindows = new Map();
     // v0.743: keys whose current frame is a known LIE (reset-layout restored
     // them from a park spot; Muffin reasserts the minimized frame). The
     // planner-facing realized table and the park-width stamp skip these until
@@ -284,6 +289,7 @@ class Engine {
         // Muffin's MetaDisplay emits 'window-created' (not Shell's 'window-added').
         this.#connect(display, 'window-created', (d, window) => {
             this.#connectWindowSignals(window);
+            this.#inheritDepartedIdentity(window);
             const ws = this.#wsIndex(window);
             if (ws !== null) this.#scheduleRetile(ws, 'window-created');
         });
@@ -859,6 +865,167 @@ class Engine {
         } catch (e) { return null; }
     }
 
+    // v0.765: identity carryover on window recreation (app restart or an
+    // X11 window recreated under a new MetaWindow/stable sequence). The new
+    // window's pid and slot key are both fresh, so without this it merged
+    // into the strip TAIL by x-rank with default widths — a restarted
+    // Telegram "swapped the order and went 1:1" while the arrangement was
+    // intact. Two halves:
+    //  - #rememberDepartedIdentity (unmanaged handler) parks the departing
+    //    identity together with its width and its slot indices;
+    //  - #inheritDepartedIdentity (window-created handler) moves the width
+    //    onto the newborn and reclaims the slot in the persisted orders.
+    // The ORDER rank additionally gets a derivation-level safety net: the
+    // class alias in #stripSnapshot. Note the unmanaged cleanup is SKIPPED
+    // when Muffin has already detached the window (ws=null — the app-
+    // restart case; that is how widths/6 survived the observed incident),
+    // so both sides scan the state tables as a fallback.
+    #rememberDepartedIdentity(w, key) {
+        try {
+            const cls = (w.get_wm_class && w.get_wm_class()) || '';
+            if (!cls) return;
+            const ws = this.#wsIndex(w);
+            const mon = ws === null ? null : this.#monIndex(w);
+            let width = null;
+            let autoWidth = false;
+            let settledIndex = -1;
+            let orderIndex = -1;
+            const targets = [];
+            if (ws !== null && mon !== null) {
+                const st = this.#monState(ws, mon, false);
+                if (st) targets.push(st);
+            } else {
+                // Detached window: find its arrangement wherever it lives.
+                for (const wsKey of Object.keys(this.#state.workspaces || {})) {
+                    const wsSt = this.#state.workspaces[wsKey];
+                    const side = wsSt && wsSt.sides && wsSt.sides['0'];
+                    const monitors = side && side.monitors;
+                    if (!monitors) continue;
+                    for (const mk of Object.keys(monitors)) targets.push(monitors[mk]);
+                }
+            }
+            for (const st of targets) {
+                if (!st) continue;
+                if (width === null && st.widths && typeof st.widths[key] === 'number')
+                    width = st.widths[key];
+                if (!autoWidth && Array.isArray(st.autoWidths) && st.autoWidths.indexOf(key) >= 0)
+                    autoWidth = true;
+                if (settledIndex < 0 && Array.isArray(st.settledOrder))
+                    settledIndex = st.settledOrder.indexOf(key);
+                if (orderIndex < 0 && Array.isArray(st.order))
+                    orderIndex = st.order.indexOf(key);
+            }
+            this.#departedWindows.set(key, {
+                key, cls, ident: this.#windowIdent(w),
+                width, autoWidth, settledIndex, orderIndex, ts: Date.now(),
+            });
+            // Bound the registry: keep the most recent departures only.
+            while (this.#departedWindows.size > 32) {
+                let oldest = null;
+                for (const d of this.#departedWindows.values()) {
+                    if (!oldest || d.ts < oldest.ts) oldest = d;
+                }
+                if (!oldest) break;
+                this.#departedWindows.delete(oldest.key);
+            }
+        } catch (e) {}
+    }
+
+    #inheritDepartedIdentity(window) {
+        if (!this.#departedWindows.size) return;
+        try {
+            const now = Date.now();
+            for (const [k, d] of this.#departedWindows) {
+                if (!d || now - d.ts > 15000) this.#departedWindows.delete(k);
+            }
+            if (!this.#departedWindows.size) return;
+            const cls = (window.get_wm_class && window.get_wm_class()) || '';
+            if (!cls) return;
+            const pid = (window.get_client_pid && window.get_client_pid()) || 0;
+            const ident = pid ? pid + ':' + cls : null;
+            const ws = this.#wsIndex(window);
+            if (ws === null) return;
+            const mon = this.#monIndex(window);
+            // Donor: exact identity first (pid reuse), else the ONLY
+            // departure of the same class (single-instance app restart).
+            let donor = null;
+            if (ident) {
+                for (const d of this.#departedWindows.values()) {
+                    if (d.ident === ident) { donor = d; break; }
+                }
+            }
+            if (!donor) {
+                const cands = [];
+                for (const d of this.#departedWindows.values()) {
+                    if (d.cls === cls) cands.push(d);
+                }
+                if (cands.length === 1) donor = cands[0];
+            }
+            if (!donor) return;
+            const st = this.#monState(ws, mon, true);
+            const newKey = String(this.#windowKey(window));
+            // 1) Explicit width: the parked value, else the entry still
+            //    sitting under the departed key (ws=null unmanage skipped
+            //    the cleanup). MOVE it — the old key can never come back,
+            //    and a leftover entry would shadow nothing but still churn
+            //    the state file.
+            let srcSt = null;
+            let scanned = null;
+            for (const wsKey of Object.keys(this.#state.workspaces || {})) {
+                const wsSt = this.#state.workspaces[wsKey];
+                const side = wsSt && wsSt.sides && wsSt.sides['0'];
+                const monitors = side && side.monitors;
+                if (!monitors) continue;
+                for (const mk of Object.keys(monitors)) {
+                    const other = monitors[mk];
+                    if (other && other.widths && typeof other.widths[donor.key] === 'number') {
+                        scanned = other.widths[donor.key];
+                        srcSt = other;
+                    }
+                }
+            }
+            const width = typeof donor.width === 'number' ? donor.width : scanned;
+            if (typeof width === 'number' && width > 0 && st && st.widths
+                && st.widths[newKey] === undefined) {
+                st.widths[newKey] = width;
+            }
+            if (srcSt) delete srcSt.widths[donor.key];
+            // Provenance: an ENGINE (auto) stamp stays soft — #reconcile-
+            // AutoWidths may re-truth it from the newborn's own frame — a
+            // USER resize stays authoritative. Only the same-state case is
+            // migrated (the cross-monitor rarity keeps the explicit class).
+            if (donor.autoWidth && st && Array.isArray(st.autoWidths) && srcSt === st) {
+                const di = st.autoWidths.indexOf(donor.key);
+                if (di >= 0) st.autoWidths[di] = newKey;
+                else if (st.autoWidths.indexOf(newKey) < 0) st.autoWidths.push(newKey);
+            }
+            // 2) Rank: the newborn reclaims the departed slot in the
+            //    persisted orders. The departed key may still BE there
+            //    (created processed before any retile) or may already have
+            //    been rewritten by an intermediate retile that ran while
+            //    only the survivors remained (the observed restart
+            //    sequence: unmanage -> retile -> create) — insert at the
+            //    parked index. An explicit user order (st.order) is only
+            //    edited when the departed key is literally still in it.
+            if (st) {
+                if (Array.isArray(st.settledOrder)) {
+                    const at = st.settledOrder.indexOf(donor.key);
+                    if (at >= 0) st.settledOrder[at] = newKey;
+                    else if (st.settledOrder.indexOf(newKey) < 0) {
+                        const pos = Math.max(0, Math.min(donor.settledIndex, st.settledOrder.length));
+                        st.settledOrder.splice(pos, 0, newKey);
+                    }
+                }
+                if (Array.isArray(st.order) && st.order.indexOf(donor.key) >= 0) {
+                    st.order[st.order.indexOf(donor.key)] = newKey;
+                }
+                this.#save('identity-carryover');
+            }
+            this.#departedWindows.delete(donor.key);
+            this.#logEv(`identity-carryover key=${newKey} donor=${donor.key} cls=${cls}`);
+        } catch (e) {}
+    }
+
     #wsIndex(w) {
         try {
             const ws = w.get_workspace();
@@ -1211,6 +1378,36 @@ class Engine {
         });
         const winKeys = wins.map(w => String(this.#windowKey(w)));
 
+        // v0.765: identity carryover safety net (derivation level). A
+        // recreated window's ident carries a fresh pid, so it matches
+        // nothing in the persisted orderIdent — without an alias it merged
+        // in at the strip TAIL by x-rank. When the persisted identities
+        // name exactly ONE window of the newcomer's class, alias onto it
+        // so the newcomer is ranked at the departed slot. (The primary
+        // carryover is #inheritDepartedIdentity at window-created time;
+        // this net covers the orderIdent tier after a reset clears
+        // settledOrder.) Ambiguous classes (two instances persisted) fall
+        // back to the x-rank merge — safer than guessing a slot.
+        const identAlias = Object.create(null);
+        if (monSt && Array.isArray(monSt.orderIdent) && monSt.orderIdent.length) {
+            const classIdents = Object.create(null);
+            for (const idt of monSt.orderIdent) {
+                const c = idt.indexOf(':');
+                if (c <= 0) continue;
+                const cls = idt.slice(c + 1);
+                if (!classIdents[cls]) classIdents[cls] = [];
+                classIdents[cls].push(idt);
+            }
+            for (const w of wins) {
+                const idt = this.#windowIdent(w);
+                if (!idt || monSt.orderIdent.indexOf(idt) >= 0) continue;
+                const c = idt.indexOf(':');
+                if (c <= 0) continue;
+                const list = classIdents[idt.slice(c + 1)];
+                if (list && list.length === 1) identAlias[idt] = list[0];
+            }
+        }
+
         // v0.712/0.713: a returning window (one that briefly left the strip
         // and came back — a ghost-click restore unmaps it for a moment, an X
         // orphan restores a beat late) must NOT be appended at the END of the
@@ -1226,8 +1423,9 @@ class Engine {
                 const idt = this.#windowIdent(w);
                 const k = String(this.#windowKey(w));
                 if (!idt) continue;
-                if (!queues[idt]) queues[idt] = [];
-                queues[idt].push(k);
+                const qid = identAlias[idt] || idt;
+                if (!queues[qid]) queues[qid] = [];
+                queues[qid].push(k);
             }
             let rk = 0;
             for (const idt of monSt.orderIdent) {
@@ -1296,8 +1494,9 @@ class Engine {
                 const idt = this.#windowIdent(w);
                 if (!idt) continue;
                 const k = String(this.#windowKey(w));
-                if (!queues[idt]) queues[idt] = [];
-                queues[idt].push(k);
+                const qid = identAlias[idt] || idt;
+                if (!queues[qid]) queues[qid] = [];
+                queues[qid].push(k);
             }
             const ordered = [];
             for (const idt of monSt.orderIdent) {
@@ -3145,6 +3344,10 @@ class Engine {
         if (!w || w.window_type !== Meta.WindowType.NORMAL) return;
         const key = String(this.#windowKey(w));
         this.#connect(w, 'unmanaged', () => {
+            // v0.765: park the departing identity BEFORE the cleanup below
+            // so a recreation (app restart) can carry its slot's rank and
+            // explicit width over (see #inheritDepartedIdentity).
+            this.#rememberDepartedIdentity(w, key);
             const ws = this.#wsIndex(w);
             const mon = this.#monIndex(w);
             if (ws !== null && mon !== null) {
