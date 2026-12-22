@@ -3496,16 +3496,16 @@ test('band: left strip end has only the opposite right sliver', () => {
     assert.deepStrictEqual(r.bandGhostSides, ['right']);
     assert.deepStrictEqual(Object.keys(r.ghostLaneByKey), ['c']);
     const lane = r.ghostLaneByKey.c;
-    // v0.768: the single strip-end sliver absorbs both reserved lanes
-    // (2xghostW = 36px); its footprint equals the two-side reservation, so
-    // the window widths never depend on which strip end the pan sits at.
-    assert.deepStrictEqual(lane, { x: WA.x + WA.width - 36, y: WA.y, width: 36, height: WA.height });
+    // v0.771 SEAM-EXACT END LANE: the strip-end lane ends exactly one
+    // innerGap before the first full frame on that side (b ends at 1857,
+    // the lane starts at 1875). The marker's end straddle (54px) minus one
+    // gap half gives the 45px lane. The old v0.768 2xghostW cap clipped it
+    // to 36px and left a 27px wallpaper void at the strip end.
+    assert.deepStrictEqual(lane, { x: WA.x + WA.width - 45, y: WA.y, width: 45, height: WA.height });
     assert.ok(r.crossingKeys.includes('c'));
     assert.ok(!r.offscreenKeys.includes('c'));
     assertBandSeam(rectOf(r, 'a'), rectOf(r, 'b'), 18);
-    // The widened lane leaves a 27px wallpaper gap to the neighbour frame:
-    // the remainder of the 54px end straddle after the 36px lane.
-    assert.strictEqual(rectOf(r, 'b').x + rectOf(r, 'b').width + 27, lane.x);
+    assert.strictEqual(rectOf(r, 'b').x + rectOf(r, 'b').width + 18, lane.x);
 });
 
 test('band: fresh left-end pan keeps the opposite right sliver', () => {
@@ -3518,21 +3518,25 @@ test('band: fresh left-end pan keeps the opposite right sliver', () => {
     assert.ok(!r.ghostLaneByKey.d);
 });
 
-test('band: middle pan has two exact slivers and fully offscreen slots have none', () => {
+test('band: middle pan has two straddle-covering slivers and fully offscreen slots have none', () => {
     const r = bandLayout({ winKeys: ['a', 'b', 'c', 'd'], focusIndex: 1, prevOffset: 500 });
     assert.strictEqual(r.offset, 500);
     assert.deepStrictEqual(r.bandGhostSides, ['left', 'right']);
     assert.deepStrictEqual(Object.keys(r.ghostLaneByKey).sort(), ['a', 'c']);
-    assert.strictEqual(r.ghostLaneByKey.a.x, WA.x);
-    assert.strictEqual(r.ghostLaneByKey.a.width, 18);
-    assert.strictEqual(r.ghostLaneByKey.c.x, WA.x + WA.width - 18);
-    assert.strictEqual(r.ghostLaneByKey.c.width, 18);
+    // v0.772 MIDDLE-PAN STRADDLE COVERAGE: the bare 18px sliver left wallpaper
+    // between the last visible frame and a deep straddle (the void the user
+    // reported as "gap to the right sliver", engine.log 12-22 21:09 mon1
+    // fi=1 off=774). Lanes now cover the straddle seam-exactly on EVERY side:
+    // flush at the monitor edge and ending exactly one innerGap before the
+    // neighbour frame — pixel-identical to a clipped real window, and no
+    // request to snap the pan (the pan offset is untouched by the lane width).
+    assert.deepStrictEqual(r.ghostLaneByKey.a, { x: WA.x, y: WA.y, width: 424, height: WA.height });
+    assertBandSeam(r.ghostLaneByKey.a, rectOf(r, 'b'), 18);
+    assert.deepStrictEqual(r.ghostLaneByKey.c, { x: WA.x + WA.width - 545, y: WA.y, width: 545, height: WA.height });
+    assertBandSeam(rectOf(r, 'b'), r.ghostLaneByKey.c, 18);
     assert.ok(r.offscreenKeys.includes('d'));
     assert.ok(!r.ghostLaneByKey.d);
     assert.ok(!r.ghostSideByKey.d);
-    // The cells are contiguous in virtual strip order. At an arbitrary pan
-    // the edge lanes need not touch the neighbouring frames: those lanes are
-    // final-pan markers, not a request to snap the pan to an aligned page.
     assertBandSeam(rectOf(r, 'a'), rectOf(r, 'b'), 18);
     assertBandSeam(rectOf(r, 'b'), rectOf(r, 'c'), 18);
 });
@@ -3559,11 +3563,78 @@ test('band: right strip end has only the opposite left sliver', () => {
     assert.deepStrictEqual(r.bandGhostSides, ['left']);
     assert.deepStrictEqual(Object.keys(r.ghostLaneByKey), ['a']);
     assert.strictEqual(r.ghostLaneByKey.a.x, WA.x);
-    // v0.768: the single strip-end sliver absorbs both reserved lanes
-    // (2xghostW = 36px) and leaves a 27px wallpaper gap to the neighbour.
-    assert.strictEqual(r.ghostLaneByKey.a.width, 36);
-    assert.strictEqual(rectOf(r, 'b').x - (WA.x + r.ghostLaneByKey.a.width), 27);
+    // v0.771 SEAM-EXACT END LANE: the marker's left straddle (54px) minus
+    // one gap half gives the 45px lane, so the lane ends exactly one
+    // innerGap (18px) before the first full frame — no wallpaper void.
+    // The old v0.768 2xghostW cap clipped the lane to 36px and left a
+    // 27px gap at the strip end.
+    assert.strictEqual(r.ghostLaneByKey.a.width, 45);
+    assert.strictEqual(rectOf(r, 'b').x - (WA.x + r.ghostLaneByKey.a.width), 18);
     assert.strictEqual(rectOf(r, 'c').x + rectOf(r, 'c').width, WA.x + WA.width);
+});
+
+test('band: odd innerGap strip ends are seam-exact on BOTH sides (v0.771)', () => {
+    // Live innerGap is ODD (9): applyInnerGapsToRect insets a frame's LEFT
+    // edge by floor(9/2)=4 and its RIGHT edge by ceil(9/2)=5, so the two band
+    // sides need different gap halves. The old straddle-gapHalfA formula was
+    // correct on the right side (gapHalfB-innerGap === -gapHalfA for every
+    // parity) but 1px wide on the left: lane→frame seam 8 instead of 9, with
+    // the lane eating one pixel of the gap. straddle + frameInset - innerGap
+    // is exact for both parities. The seam-exact lane also covers the marker
+    // frame's visible straddle EXACTLY (same width) — the ghost neither
+    // leaves wallpaper beside the strip end nor masks a neighbour.
+    const odd = (opts) => bandLayout(Object.assign({ innerGap: 9 }, opts));
+    // Left strip end: only the opposite right sliver.
+    const L = odd({ winKeys: ['a', 'b', 'c'], focusIndex: 0, prevOffset: 0 });
+    assert.strictEqual(L.offset, 0);
+    assert.deepStrictEqual(L.bandGhostSides, ['right']);
+    assert.deepStrictEqual(Object.keys(L.ghostLaneByKey), ['c']);
+    const laneL = L.ghostLaneByKey.c;
+    // The lane covers the marker frame's visible straddle exactly...
+    assert.strictEqual(laneL.width, WA.x + WA.width - rectOf(L, 'c').x);
+    // ...and ends exactly one innerGap before the first full frame.
+    assert.strictEqual(rectOf(L, 'b').x + rectOf(L, 'b').width + 9, laneL.x);
+    assertBandSeam(rectOf(L, 'a'), rectOf(L, 'b'), 9);
+    // Right strip end: only the opposite left sliver.
+    const R = odd({ winKeys: ['a', 'b', 'c'], focusIndex: 2, prevOffset: 0 });
+    assert.strictEqual(R.offset, R.bandWidths.reduce((s, w) => s + w, 0) - WA.width);
+    assert.deepStrictEqual(R.bandGhostSides, ['left']);
+    assert.deepStrictEqual(Object.keys(R.ghostLaneByKey), ['a']);
+    const laneR = R.ghostLaneByKey.a;
+    assert.strictEqual(rectOf(R, 'a').x + rectOf(R, 'a').width, laneR.width);
+    assert.strictEqual(rectOf(R, 'b').x - (laneR.x + laneR.width), 9);
+    assertBandSeam(rectOf(R, 'b'), rectOf(R, 'c'), 9);
+});
+
+test('band: v0.772 middle pan with a deep one-side straddle is seam-exact (live fi=1 case)', () => {
+    // Live mon1 at 12-22 21:09 (engine.log): learned widths (Disks 796, Nemo
+    // 700 cell widths) made the middle pan off=774 reachable with a 114px OC
+    // straddle at the right edge and a 22px Disks straddle at the left. v0.771
+    // widened lanes only when exactly ONE side carried a marker, so this
+    // both-marker pan kept the bare 18px slivers and left ~96px of wallpaper
+    // between Nemo's frame and the right sliver — the reported "gap to the
+    // right sliver". Both lanes must now cover their straddle: deep side
+    // seam-exact and flush, shallow side floored at ghostW.
+    const r = bandLayout({
+        winKeys: ['1', '2', '9', '10'],
+        workArea: { x: 1920, y: 49, width: 1920, height: 1022 },
+        innerGap: 9,
+        minSlicePx: 153,
+        widthOverrides: { '1': 796, '2': 1080, '9': 700, '10': 1080 },
+        focusIndex: 1,
+        prevOffset: 774,
+    });
+    assert.strictEqual(r.offset, 774);
+    assert.deepStrictEqual(r.bandGhostSides, ['left', 'right']);
+    assert.deepStrictEqual(Object.keys(r.ghostLaneByKey).sort(), ['1', '10']);
+    // Left: shallow straddle floors at ghostW (clickability over seam-exact).
+    assert.strictEqual(r.ghostLaneByKey['1'].width, 18);
+    assert.strictEqual(r.ghostLaneByKey['1'].x, 1920);
+    // Right: straddle-covering 114px lane, flush at the right monitor edge...
+    assert.deepStrictEqual(r.ghostLaneByKey['10'], { x: 1920 + 1920 - 114, y: 49, width: 114, height: 1022 });
+    // ...and ending exactly one innerGap before Nemo's frame edge.
+    assert.strictEqual(r.ghostLaneByKey['10'].x - (rectOf(r, '9').x + rectOf(r, '9').width), 9);
+    assertBandSeam(rectOf(r, '2'), rectOf(r, '9'), 9);
 });
 
 test('band: stable budget — focus reveal from a strip end lands on the two-sliver middle (v0.768)', () => {
@@ -3663,8 +3734,11 @@ test('band: slivers stay inside a nonzero-origin monitor work area', () => {
     for (const k of Object.keys(r.ghostLaneByKey)) {
         const lane = r.ghostLaneByKey[k];
         assert.ok(lane.x >= shifted.x && lane.x + lane.width <= shifted.x + shifted.width);
-        assert.strictEqual(lane.width, 18);
+        // v0.772: straddle-covering lanes, still band-contained.
+        assert.ok(lane.width >= 18 && lane.width <= shifted.width);
     }
+    assert.strictEqual(r.ghostLaneByKey.a.width, 406);
+    assert.strictEqual(r.ghostLaneByKey.c.x + r.ghostLaneByKey.c.width, shifted.x + shifted.width);
     assert.deepStrictEqual(r.bandGhostSides, ['left', 'right']);
 });
 

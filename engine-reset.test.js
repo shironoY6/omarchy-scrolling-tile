@@ -656,9 +656,12 @@ test('engine canonical applyRects emits only final-pan ghost lanes', t => {
     const ghosts = h.ghostInstances[0];
     assert.ok(ghosts.entries.size > 0, 'crossing slots should have ghosts');
     for (const [key, entry] of ghosts.entries) {
-        // v0.768: this fresh left-end pan realizes a single crossing side,
-        // whose lane absorbs both reserved lanes — 2xghostW = 36px wide.
-        assert.strictEqual(entry.slice.width, 36);
+        // v0.771/772 SEAM-EXACT END LANE: this fresh left-end pan realizes a
+        // single crossing side whose lane covers the marker straddle minus one
+        // gap half (straddle 54 + gapHalfB 9 - innerGap 18 = 45), ending
+        // exactly one innerGap before the first full frame. The old v0.768
+        // 2xghostW cap clipped it to 36px and left a 9px wallpaper void.
+        assert.strictEqual(entry.slice.width, 45);
         const w = h.windows.find(candidate => candidate.key === key);
         assert.ok(w, `ghost for unknown window ${key}`);
         assert.ok(!w.minimized || w.rect.width > 0);

@@ -380,6 +380,7 @@ function computeBandContractLayout(o) {
     const minW = Math.max(40, Math.floor(Number(o.minWidth) || 40));
     const innerGap = Math.max(0, Math.floor(Number(o.innerGap) || 0));
     const gapHalfA = Math.floor(innerGap / 2);
+    const gapHalfB = Math.ceil(innerGap / 2);
     const ghostW = Math.max(8, Math.min(Math.floor(wa.width), Math.floor(Number(o.ghostSliverPx) || 18)));
     const waR = wa.x + wa.width;
     const overrides = (o.widthOverrides && typeof o.widthOverrides === 'object') ? o.widthOverrides : null;
@@ -582,19 +583,52 @@ function computeBandContractLayout(o) {
         if (rightMarker) ghostSide[rightMarker.key] = 'right';
         // v0.768 STABLE BUDGET lane width: when exactly one band edge carries
         // a sliver (a strip end under the two-side budget) that lane absorbs
-        // both reserved lanes — 2xghostW wide, clamped to stay inside the
-        // crossing cell's visible slice (minus one gap half) and never below
-        // ghostW. A middle pan keeps two ghostW lanes. The single lane's
-        // footprint equals the two-side reservation, so window widths never
-        // depend on which strip end the pan sits at.
+        // both reserved lanes. A middle pan keeps two ghostW lanes.
+        // v0.771 SEAM-EXACT END LANE: the strip-end lane ends exactly one
+        // innerGap before the first full frame on that side. The frames and
+        // the lane share the marker's cell edge: applyInnerGapsToRect insets
+        // a frame's LEFT edge by floor(gap/2) and its RIGHT edge by ceil(gap/
+        // 2), so the first full frame's facing edge sits gapHalfA past the
+        // shared cell edge on the left band and gapHalfB short of it on the
+        // right. Backing the frame inset out of the straddle puts the lane
+        // edge exactly innerGap away — the same seam every window pair gets,
+        // for odd AND even gaps (live innerGap 9: the old 2xghostW cap left
+        // a 12px void, engine.log 12-22 20:29 mon1 fi=3). The v0.770 budget
+        // reserves a FIXED ghostW per side and never consumes the emitted
+        // lane width, so widening the drawn lane cannot make window widths
+        // pan-dependent. The ghost is CLIPPED to the lane (engine
+        // #ghostSliverFor), so anything across the marker's straddle that the
+        // lane does not cover is wallpaper — the "void" the v0.771 fix removes.
+        // A seam-exact lane is always NARROWER than the straddle (frameInset <
+        // innerGap), so it can never spill past the marker into the neighbour;
+        // the band width is therefore a pure safety bound (it only guards
+        // pathological inputs), never a truncation of a valid deep cut. The
+        // floor keeps the sliver clickable on razor-thin straddles.
         const laneWidthBySide = { left: ghostW, right: ghostW };
-        if (Boolean(leftMarker) !== Boolean(rightMarker)) {
-            const side = leftMarker ? 'left' : 'right';
-            const marker = leftMarker || rightMarker;
+        // v0.772: seam-exact straddle coverage on EVERY side that carries a
+        // marker, including both-marker middle pans. v0.771 widened only the
+        // exactly-one-marker (strip-end) case; a middle pan whose straddle
+        // exceeds ghostSliverPx fell back to the bare sliver and left wallpaper
+        // between the last visible frame and the edge sliver. Reachable in
+        // practice once learned widths widen the strip (engine.log 12-22 21:09
+        // mon1 fi=1 off=774: OC straddle 114px vs an 18px lane -> ~96px void;
+        // the user reads the void as "gap to the right sliver" and expects the
+        // edge window to look like a real clipped window). A straddle-covering
+        // lane paints the marker's edge content from the lane origin, which is
+        // pixel-identical to a clipped real window. Contiguous cells keep
+        // leftStraddle + rightStraddle < wa.width, so widened lanes on both
+        // sides cannot collide; the band width stays a pure safety bound and
+        // the ghostW floor keeps razor-thin straddles clickable. The lane end
+        // still lands exactly one innerGap before the neighbour frame on each
+        // side (cell.x - gapHalfB + innerGap vs frame right cell.x - gapHalfB).
+        for (const side of ['left', 'right']) {
+            const marker = side === 'left' ? leftMarker : rightMarker;
+            if (!marker) continue;
             const straddle = side === 'left'
                 ? (marker.cell.x + marker.cell.width) - wa.x
                 : waR - marker.cell.x;
-            laneWidthBySide[side] = Math.max(ghostW, Math.min(ghostW * 2, straddle - gapHalfA));
+            const frameInset = side === 'left' ? gapHalfA : gapHalfB;
+            laneWidthBySide[side] = _clamp(straddle + frameInset - innerGap, ghostW, wa.width);
         }
         for (const k of Object.keys(ghostSide)) {
             const side = ghostSide[k];
