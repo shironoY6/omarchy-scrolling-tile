@@ -17,6 +17,9 @@
 //     consumed incrementally per poll). Raw button events from the X server
 //     are the engine's only complete view of real clicks (see engine.js
 //     #onClickActivate); they drive click-activation via ctx.onXClick.
+//   - v0.764 (Phase 2): hooks/tile-order.json — the content-gated strip-order
+//     mirror the strip-window-list applet watches, plus the activate-window
+//     action (restore-if-parked + focus + pan-in by strip key).
 
 const Gio = imports.gi.Gio;
 const GLib = imports.gi.GLib;
@@ -36,6 +39,9 @@ class ExternalHooks {
     #statusPath;
     #commandPath;
     #edgeStatePath;
+    #tileOrderPath;          // v0.764: content-gated strip-order mirror (applet)
+    #tileOrderDirty = false;
+    #lastTileOrderMonitors = '';
     #xClicksPath;        // v0.744: NDJSON click relay from hyprmon-edge (XI2)
     #xClicksConsumed = 0; // bytes of x-clicks already processed
     #lastBadCommandText = '';
@@ -50,6 +56,7 @@ class ExternalHooks {
         this.#statusPath = `${this.#baseDir}/status.json`;
         this.#commandPath = `${this.#baseDir}/command.json`;
         this.#edgeStatePath = `${this.#baseDir}/edge-state`;
+        this.#tileOrderPath = `${this.#baseDir}/tile-order.json`;
         this.#xClicksPath = `${this.#baseDir}/x-clicks`;
 
         this.#ensureDir();
@@ -67,14 +74,24 @@ class ExternalHooks {
             this.#pollId = 0;
         }
         try { this.#writeStatusNow(); } catch (e) {}
+        try { this.#writeTileOrderNow(); } catch (e) {}
     }
 
     getPaths() {
-        return { baseDir: this.#baseDir, statusPath: this.#statusPath, commandPath: this.#commandPath };
+        return {
+            baseDir: this.#baseDir,
+            statusPath: this.#statusPath,
+            commandPath: this.#commandPath,
+            tileOrderPath: this.#tileOrderPath,
+        };
     }
 
     requestStatusRefresh(reason = '') {
         this.#statusDirty = true;
+        // v0.764: a retile commit is the tile-order mirror's update point.
+        // The content gate inside #writeTileOrderNow keeps an unchanged
+        // strip order from rewriting the file (no wake-ups for the applet).
+        if (reason === 'retile') this.#tileOrderDirty = true;
     }
 
     #ensureDir() {
@@ -95,6 +112,7 @@ class ExternalHooks {
         if (this.#statusDirty || (now - this.#lastStatusWriteAt) >= 1000) {
             this.#writeStatusNow();
         }
+        this.#writeTileOrderNow();
     }
 
     #writeStatusNow() {
@@ -121,6 +139,41 @@ class ExternalHooks {
             ef.replace_contents(`enabled=${enabled ? 1 : 0}\ngap=${gap}\n`,
                 null, false, Gio.FileCreateFlags.REPLACE_DESTINATION, null);
         } catch (e) {}
+    }
+
+    // v0.764 (Phase 2): the content-gated tile-order mirror the strip-window-list
+    // applet watches. The engine marks it dirty on every retile commit
+    // (requestStatusRefresh('retile')); we rewrite the file ONLY when the strip
+    // CONTENT actually changed, so the applet's FileMonitor is never woken for an
+    // identical order. `ts` rides along for consumers but never participates in
+    // the gate. Schema: { ts, workspace, monitors:[{ monitor, windows:
+    // [{ key, xid, title, wmClass, parked }] }] } — windows in strip order.
+    #writeTileOrderNow() {
+        if (!this.#tileOrderDirty) return;
+        if (typeof this.#ctx.getTileOrderSnapshot !== 'function') {
+            this.#tileOrderDirty = false;
+            return;
+        }
+        let snap = null;
+        try { snap = this.#ctx.getTileOrderSnapshot(); } catch (e) { snap = null; }
+        this.#tileOrderDirty = false;
+        if (!snap || !Array.isArray(snap.monitors)) return;
+
+        // Content gate: compare the monitors payload (without ts) so an unchanged
+        // strip order is a no-op. The gate only advances AFTER a successful
+        // write — a transient IO failure retries on the next retile.
+        const monitors = snap.monitors;
+        const payload = JSON.stringify(monitors);
+        if (payload === this.#lastTileOrderMonitors) return;
+
+        const data = JSON.stringify(Object.assign({ ts: Date.now() }, snap), null, 2);
+        try {
+            const file = Gio.File.new_for_path(this.#tileOrderPath);
+            file.replace_contents(data, null, false, Gio.FileCreateFlags.REPLACE_DESTINATION, null);
+            this.#lastTileOrderMonitors = payload;
+        } catch (e) {
+            global.logError(`omarchy-scrolling-tile: external-hooks write tile-order failed: ${e}`);
+        }
     }
 
     #consumeCommandFile() {
@@ -293,6 +346,15 @@ class ExternalHooks {
             }
             if (action === 'focus-neighbor-pointer') {
                 if (this.#ctx.focusNeighborPointer) this.#ctx.focusNeighborPointer(wsIndex, monitor, dir || 'next');
+                return;
+            }
+            if (action === 'activate-window' || action === 'activate-strip-window') {
+                // v0.764 (Phase 2): the strip-window-list applet activates a window
+                // by its strip key (from tile-order.json). The engine restores it
+                // if parked, focuses it, and pans the strip in. `key` is required.
+                const key = (cmd.key === null || cmd.key === undefined) ? '' : String(cmd.key);
+                if (!key) return;
+                if (this.#ctx.activateWindow) this.#ctx.activateWindow(wsIndex, monitor, key);
                 return;
             }
             if (action === 'focus-edge') {

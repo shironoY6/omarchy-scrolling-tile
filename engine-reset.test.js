@@ -1118,3 +1118,129 @@ test('engine pending minimize hop never re-stamps soft widths (D4+D2)', t => {
         assert.strictEqual(w.minimized, false, 'the fake compositor hop is still pending');
     }
 });
+
+// ---------------------------------------------------------------- v0.764 Phase 2: strip-window-list IPC
+
+test('tile-order mirror snapshot reflects strip order and parked flags', t => {
+    const h = makeHarness({
+        monitors: [
+            { x: 0, y: 0, width: 1000, height: 1000 },
+            { x: 1000, y: 0, width: 800, height: 900 },
+        ],
+        counts: [4, 1], outerGap: 0,
+    });
+    t.after(() => h.restore());
+    const startup = h.pendingTimerIds().find(id => h.pendingTimerDelay(id) === 150);
+    assert.ok(startup);
+    h.runTimer(startup);
+    h.focusWindow = h.windows[1];
+    h.hooks.resetLayout(0);
+
+    const snap = h.hooks.getTileOrderSnapshot();
+    assert.ok(snap, 'the snapshot builder returned a value');
+    assert.strictEqual(snap.workspace, 1);
+    assert.strictEqual(snap.monitors.length, 2, 'both monitors appear');
+
+    const mon0 = snap.monitors.find(e => e.monitor === 0);
+    const mon1 = snap.monitors.find(e => e.monitor === 1);
+    assert.strictEqual(mon0.windows.length, 4);
+    assert.strictEqual(mon1.windows.length, 1);
+
+    // Strip order == the order the planner committed: the band planner packs
+    // in strip order, so the persisted settledOrder IS the strip order.
+    assert.deepStrictEqual(mon0.windows.map(w => w.key), monitorsState(h, 0).settledOrder);
+    assert.deepStrictEqual(mon1.windows.map(w => w.key), ['5']);
+
+    // parked mirrors the engine's own truth (status.json engineMinimized),
+    // and the reset actually parked something to prove the flag.
+    const parkedSet = new Set(h.hooks.getStatusSnapshot().engineMinimized);
+    const all = mon0.windows.concat(mon1.windows);
+    assert.ok(all.some(w => parkedSet.has(w.key)), 'the reset parked at least one slot');
+    for (const entry of all) {
+        assert.strictEqual(entry.parked, parkedSet.has(entry.key),
+            `key=${entry.key}: parked must match engineMinimized membership`);
+        assert.strictEqual(entry.wmClass, `fake-${entry.key}`);
+        assert.strictEqual(entry.title, '', 'FakeWindow carries no title');
+        assert.strictEqual(entry.xid, null, 'Muffin 6.6 exposes no X window id');
+    }
+});
+
+test('activate-window restores a parked slot and pans it into view', t => {
+    const h = makeHarness({
+        monitors: [{ x: 0, y: 0, width: 1000, height: 1000 }],
+        counts: [4], outerGap: 0,
+    });
+    t.after(() => h.restore());
+    const startup = h.pendingTimerIds().find(id => h.pendingTimerDelay(id) === 150);
+    assert.ok(startup);
+    h.runTimer(startup);
+    h.focusWindow = h.windows[1];
+    h.hooks.resetLayout(0);
+    const parkedWin = h.windows.find(w => w.mon === 0 && w.minimized);
+    assert.ok(parkedWin, 'the reset parked a slot');
+    const parkedKey = parkedWin.key;
+    // The reset's own sweep may have restored-and-re-parked this slot, so the
+    // absolute unminimize count is not 0/1 — assert the DELTA the activation adds.
+    const unminBefore = parkedWin.unminimizeCalls;
+
+    assert.strictEqual(h.hooks.activateWindow(0, null, parkedKey), true);
+    assert.strictEqual(parkedWin.unminimizeCalls, unminBefore + 1,
+        'the activation requested exactly one restore');
+    assert.strictEqual(parkedWin.minimized, false, 'the fake unminimize is synchronous');
+
+    // The delayed activation: focus + forced retile (pan-in). The activation
+    // timer is the newest 150 ms timer.
+    const ids = h.pendingTimerIds().filter(id => h.pendingTimerDelay(id) === 150);
+    assert.ok(ids.length >= 1, 'the delayed activation was scheduled');
+    h.runTimer(ids[ids.length - 1]);
+    assert.ok(parkedWin.activateCalls >= 1 || parkedWin.focusCalls >= 1,
+        'the window was activated');
+
+    // The focus-snap rule revealed the target: fully inside the usable band.
+    const u = h.usable[0];
+    assert.ok(parkedWin.rect.x >= u.x, 'the window was panned into the band');
+    assert.ok(parkedWin.rect.x + parkedWin.rect.width <= u.x + u.width,
+        'the window is fully revealed — no off-view remainder');
+
+    // The retile-end reconcile completed the async restore: the slot left
+    // engineMinimized and the mirror agrees.
+    const parkedSet = new Set(h.hooks.getStatusSnapshot().engineMinimized);
+    assert.ok(!parkedSet.has(parkedKey), 'the restored slot left engineMinimized');
+    const snap = h.hooks.getTileOrderSnapshot();
+    const entry = snap.monitors[0].windows.find(e => e.key === parkedKey);
+    assert.ok(entry, 'the window is still in the strip');
+    assert.strictEqual(entry.parked, false);
+});
+
+test('activate-window on a live window focuses and pans without a restore', t => {
+    const h = makeHarness({
+        monitors: [{ x: 0, y: 0, width: 1000, height: 1000 }],
+        counts: [4], outerGap: 0,
+    });
+    t.after(() => h.restore());
+    const startup = h.pendingTimerIds().find(id => h.pendingTimerDelay(id) === 150);
+    assert.ok(startup);
+    h.runTimer(startup);
+    h.focusWindow = h.windows[1];
+    h.hooks.resetLayout(0);
+    const liveWin = h.windows.find(w => w.mon === 0 && !w.minimized && w !== h.focusWindow);
+    assert.ok(liveWin, 'a live non-focused window exists');
+
+    assert.strictEqual(h.hooks.activateWindow(0, null, liveWin.key), true);
+    assert.strictEqual(liveWin.unminimizeCalls, 0, 'a live window is not restored');
+
+    const ids = h.pendingTimerIds().filter(id => h.pendingTimerDelay(id) === 150);
+    assert.ok(ids.length >= 1);
+    h.runTimer(ids[ids.length - 1]);
+    assert.ok(liveWin.activateCalls >= 1 || liveWin.focusCalls >= 1, 'the window was activated');
+
+    const u = h.usable[0];
+    assert.ok(liveWin.rect.x >= u.x && liveWin.rect.x + liveWin.rect.width <= u.x + u.width,
+        'the focus-snap rule revealed the live window');
+});
+
+test('activate-window with an unknown key is a no-op', t => {
+    const h = makeHarness({ counts: [2] });
+    t.after(() => h.restore());
+    assert.strictEqual(h.hooks.activateWindow(0, null, '99999'), false);
+});

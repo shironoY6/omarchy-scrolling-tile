@@ -583,6 +583,10 @@ class Engine {
             toggleFloatFocused: () => this.#toggleFloatFocused(),
             defloatAllWindows: () => this.#defloatAllWindows(),
             resetLayout: (ws) => this.#resetLayout(ws),
+            // v0.764 (Phase 2): strip-window-list applet — content-gated
+            // tile-order mirror + activation by strip key.
+            getTileOrderSnapshot: () => this.#buildTileOrderSnapshot(),
+            activateWindow: (ws, mon, key) => this.#activateWindowByKey(ws, mon, key),
             // v0.738 DEBUG: record the focused window's CURRENT rect as its
             // manual coords + pin mirror — lets scripted/live tests exercise
             // the pin (reposition) path without a real title-bar drag.
@@ -2957,6 +2961,77 @@ class Engine {
         reassert(1200);
     }
 
+    // v0.764 (Phase 2): activate a strip window by KEY — the IPC target of the
+    // strip-window-list applet's click (action: activate-window). Same contract
+    // as a ghost click (#onGhostActivate): restore-if-parked, focus, and force a
+    // re-tile so the focus rule pans the strip to fully reveal the window. The
+    // window may be LIVE but off-view (no restore needed) or engine-minimized
+    // (restore first). Resolution prefers the command's workspace, then the
+    // active workspace, then a full sweep — a click can lag a workspace switch.
+    #activateWindowByKey(ws, mon, key) {
+        const k = String(key);
+        let w = null;
+        const tried = [];
+        for (const cand of [ws, this.#activeWsIndex()]) {
+            if (cand === null || cand === undefined || tried.indexOf(cand) >= 0) continue;
+            tried.push(cand);
+            w = this.#windowByKey(cand, k);
+            if (w) break;
+        }
+        if (!w) {
+            for (const cand of (wu.listAllMetaWindows() || [])) {
+                if (String(this.#windowKey(cand)) === k) { w = cand; break; }
+            }
+        }
+        if (!w) {
+            this.#logEv(`activate-window key=${k} ws=${ws} mon=${mon} NOT-FOUND`);
+            return false;
+        }
+        const kws = this.#wsIndex(w);
+        const kmon = this.#monIndex(w);
+        const parked = this.#engineMinimizedKeys.has(k);
+        this.#logEv(`activate-window key=${k} ws=${kws} mon=${kmon} parked=${parked}`);
+        this.#markEngineActivation(k); // v0.728: protect the restore through the async window
+        if (parked) {
+            this.#restoreEngineMinimized(k, w);
+            // v0.736: an applet activation of a parked window is drop-equivalent
+            // (same claim as the ghost click / tab-switch recovery).
+            this.#claimDropWinner(kws, kmon, k);
+        }
+        const context = this.#activationContext(kws);
+        // Muffin processes unminimize asynchronously (parked case), so a bare
+        // focus in this turn would land on a still-minimized window and stall.
+        // Short delay, activate, force the pan, then re-assert while focus is
+        // null and the target is still live (same pattern as #onGhostActivate).
+        this.#later(150, () => {
+            if (!this.#activationContextCurrent(context, kws)) return;
+            this.#markEngineActivation(k, false);
+            try {
+                const now = global.get_current_time ? global.get_current_time() : 0;
+                if (typeof w.activate === 'function') w.activate(now);
+                else w.focus(now);
+            } catch (e) {}
+            if (kws !== null && kmon !== null && this.#isTilingEnabled(kws) && this.#isScrolling(kws, kmon)) {
+                this.#retileWorkspaceNow(kws, { forceRecompute: true });
+                if (context.retile + 1 === this.#retileRevision(kws)) context.retile++;
+            }
+        }, 'activation');
+        const reassert = (delay) => this.#later(delay, () => {
+            if (!this.#activationContextCurrent(context, kws)) return;
+            try {
+                if (!this.#focusWindow() && w && !wu.isMinimized(w)) {
+                    this.#markEngineActivation(k, false);
+                    const now = global.get_current_time ? global.get_current_time() : 0;
+                    if (typeof w.activate === 'function') w.activate(now);
+                    else w.focus(now);
+                }
+            } catch (e) {}
+        }, 'activation');
+        reassert(600);
+        reassert(1200);
+        return true;
+    }
+
     // v0.728: a user restore (taskbar / Alt+Tab) of an engine-minimized window
     // lands AFTER the retile that re-asserted the hide (Muffin's unminimize is
     // async, and no focus event follows the late unminimize — without this the
@@ -4259,6 +4334,46 @@ class Engine {
             active: this.#workspaceStatusSummary(ws),
             workspaces: byWs,
         };
+    }
+
+    // v0.764 (Phase 2): strip-order mirror for the strip-window-list applet.
+    // One entry per monitor, windows in STRIP order — the same canonical
+    // membership #stripSnapshot drives the planner with (order / settledOrder /
+    // orderIdent / live-x tiers included). `parked` marks engine-minimized
+    // slots (the applet dims them in place); user-minimized windows are absent
+    // — they are out of the strip until restored. The ExternalHooks writer
+    // content-gates this snapshot, so identical orders never rewrite the file.
+    #buildTileOrderSnapshot() {
+        const ws = this.#activeWsIndex();
+        if (ws === null || ws === undefined) return null;
+        const nMon = global.display.get_n_monitors ? global.display.get_n_monitors() : 0;
+        const monitors = [];
+        for (let m = 0; m < nMon; m++) {
+            const snap = this.#stripSnapshot(ws, m);
+            if (!snap) continue;
+            const windows = [];
+            for (const k of snap.stripKeys) {
+                const w = snap.winByKey[k];
+                if (!w) continue;
+                let title = '';
+                let wmClass = '';
+                let xid = null;
+                try { title = String((w.get_title && w.get_title()) || ''); } catch (e) {}
+                try { wmClass = String((w.get_wm_class && w.get_wm_class()) || ''); } catch (e) {}
+                // Muffin 6.6 exposes no X window id (see #windowIdent) — the
+                // field stays null; the strip `key` is the activation handle.
+                try { if (typeof w.get_xwindow === 'function') xid = w.get_xwindow(); } catch (e) {}
+                windows.push({
+                    key: String(k),
+                    xid,
+                    title,
+                    wmClass,
+                    parked: this.#engineMinimizedKeys.has(String(k)),
+                });
+            }
+            monitors.push({ monitor: m, windows });
+        }
+        return { workspace: ws + 1, monitors };
     }
 
     #dumpGeometryDebug() {
