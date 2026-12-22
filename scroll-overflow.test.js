@@ -3456,3 +3456,223 @@ test('scroll v0.759: steady state is idempotent — realized + soft stamps re-sh
     }
     assert.deepStrictEqual(Object.keys(run2.ghostLaneByKey).sort(), Object.keys(run1.ghostLaneByKey).sort());
 });
+
+// ---------------------------------------------------------------------------
+// Canonical band contract (opt-in; legacy cases above remain unchanged)
+// ---------------------------------------------------------------------------
+
+function bandLayout(opts) {
+    return computeScrollLayout(Object.assign({
+        workArea: WA,
+        columns: 2,
+        minWidth: 120,
+        innerGap: 18,
+        ghostSliverPx: 18,
+        minSlicePx: 192,
+        mode: 'overflow',
+        bandContract: true,
+    }, opts));
+}
+
+function assertBandSeam(a, b, gap) {
+    assert.strictEqual(b.x - (a.x + a.width), gap, `band seam ${JSON.stringify(a)} -> ${JSON.stringify(b)}`);
+}
+
+test('band: one window and two odd-width windows fill the uninset band', () => {
+    const oddWA = { x: 0, y: 0, width: 1885, height: 1040 };
+    const one = bandLayout({ winKeys: ['a'], workArea: oddWA, focusIndex: 0 });
+    assert.deepStrictEqual(rectOf(one, 'a'), { x: 0, y: 0, width: 1885, height: 1040 });
+    const two = bandLayout({ winKeys: ['a', 'b'], workArea: oddWA, focusIndex: 0 });
+    const a = rectOf(two, 'a'), b = rectOf(two, 'b');
+    assert.strictEqual(a.x, oddWA.x);
+    assert.strictEqual(b.x + b.width, oddWA.x + oddWA.width);
+    assertBandSeam(a, b, 18);
+    assert.strictEqual(a.width + b.width + 18, oddWA.width);
+});
+
+test('band: left strip end has only the opposite right sliver', () => {
+    const r = bandLayout({ winKeys: ['a', 'b', 'c'], focusIndex: 0, prevOffset: 0 });
+    assert.strictEqual(r.offset, 0);
+    assert.deepStrictEqual(r.bandGhostSides, ['right']);
+    assert.deepStrictEqual(Object.keys(r.ghostLaneByKey), ['c']);
+    const lane = r.ghostLaneByKey.c;
+    assert.deepStrictEqual(lane, { x: WA.x + WA.width - 18, y: WA.y, width: 18, height: WA.height });
+    assert.ok(r.crossingKeys.includes('c'));
+    assert.ok(!r.offscreenKeys.includes('c'));
+    assertBandSeam(rectOf(r, 'a'), rectOf(r, 'b'), 18);
+    assert.strictEqual(rectOf(r, 'b').x + rectOf(r, 'b').width + 18, lane.x);
+});
+
+test('band: fresh left-end pan keeps the opposite right sliver', () => {
+    const r = bandLayout({ winKeys: ['a', 'b', 'c', 'd'], focusIndex: 1, prevOffset: 0 });
+    assert.strictEqual(r.offset, 0);
+    assert.deepStrictEqual(r.bandGhostSides, ['right']);
+    assert.deepStrictEqual(Object.keys(r.ghostLaneByKey), ['c']);
+    assert.ok(r.crossingKeys.includes('c'));
+    assert.ok(r.offscreenKeys.includes('d'));
+    assert.ok(!r.ghostLaneByKey.d);
+});
+
+test('band: middle pan has two exact slivers and fully offscreen slots have none', () => {
+    const r = bandLayout({ winKeys: ['a', 'b', 'c', 'd'], focusIndex: 1, prevOffset: 500 });
+    assert.strictEqual(r.offset, 500);
+    assert.deepStrictEqual(r.bandGhostSides, ['left', 'right']);
+    assert.deepStrictEqual(Object.keys(r.ghostLaneByKey).sort(), ['a', 'c']);
+    assert.strictEqual(r.ghostLaneByKey.a.x, WA.x);
+    assert.strictEqual(r.ghostLaneByKey.a.width, 18);
+    assert.strictEqual(r.ghostLaneByKey.c.x, WA.x + WA.width - 18);
+    assert.strictEqual(r.ghostLaneByKey.c.width, 18);
+    assert.ok(r.offscreenKeys.includes('d'));
+    assert.ok(!r.ghostLaneByKey.d);
+    assert.ok(!r.ghostSideByKey.d);
+    // The cells are contiguous in virtual strip order. At an arbitrary pan
+    // the edge lanes need not touch the neighbouring frames: those lanes are
+    // final-pan markers, not a request to snap the pan to an aligned page.
+    assertBandSeam(rectOf(r, 'a'), rectOf(r, 'b'), 18);
+    assertBandSeam(rectOf(r, 'b'), rectOf(r, 'c'), 18);
+});
+
+test('band: aligned middle pan has exact edge seams without snapping the pan', () => {
+    const r = bandLayout({ winKeys: ['a', 'b', 'c', 'd'], focusIndex: 1, prevOffset: 906 });
+    assert.strictEqual(r.offset, 906);
+    assert.deepStrictEqual(r.bandGhostSides, ['left', 'right']);
+    assert.deepStrictEqual(Object.keys(r.ghostLaneByKey).sort(), ['a', 'd']);
+    assert.deepStrictEqual(r.offscreenKeys, []);
+    assert.strictEqual(rectOf(r, 'b').x - (r.ghostLaneByKey.a.x + 18), 18);
+    assert.strictEqual(r.ghostLaneByKey.d.x - (rectOf(r, 'c').x + rectOf(r, 'c').width), 18);
+    assertBandSeam(rectOf(r, 'b'), rectOf(r, 'c'), 18);
+});
+
+test('band: right strip end has only the opposite left sliver', () => {
+    const r = bandLayout({ winKeys: ['a', 'b', 'c'], focusIndex: 2, prevOffset: 0 });
+    // offset is a virtual strip pan; bandCellRectByKey is already in absolute
+    // screen coordinates after that pan has been applied.
+    assert.strictEqual(r.offset, Math.max(0,
+        r.bandWidths.reduce((sum, width) => sum + width, 0) - WA.width));
+    assert.strictEqual(r.bandCellRectByKey.c.x + r.bandCellRectByKey.c.width,
+        WA.x + WA.width);
+    assert.deepStrictEqual(r.bandGhostSides, ['left']);
+    assert.deepStrictEqual(Object.keys(r.ghostLaneByKey), ['a']);
+    assert.strictEqual(r.ghostLaneByKey.a.x, WA.x);
+    assert.strictEqual(r.ghostLaneByKey.a.width, 18);
+    assert.strictEqual(rectOf(r, 'b').x - 18, WA.x + 18);
+    assert.strictEqual(rectOf(r, 'c').x + rectOf(r, 'c').width, WA.x + WA.width);
+});
+
+test('band: default, reset, and soft widths use the same budget', () => {
+    const base = { winKeys: ['a', 'b', 'c', 'd'], focusIndex: 1, prevOffset: 500 };
+    const fresh = bandLayout(base);
+    const soft = bandLayout(Object.assign({}, base, {
+        widthOverrides: { a: 1, b: 2, c: 3, d: 4 },
+        softWidthKeys: ['a', 'b', 'c', 'd'],
+        realizedByKey: { a: { x: 0, width: 1700 }, b: { x: 1800, width: 1700 } },
+        minSlicePx: 1,
+    }));
+    assert.strictEqual(soft.offset, fresh.offset);
+    assert.deepStrictEqual(soft.bandWidths, fresh.bandWidths);
+    for (const k of fresh.keysInOrder) assert.deepStrictEqual(soft.rectByKey[k], fresh.rectByKey[k]);
+    assert.deepStrictEqual(soft.ghostLaneByKey, fresh.ghostLaneByKey);
+});
+
+test('band: minSlice and ghost settings do not shrink a full-window share twice', () => {
+    const base = { winKeys: ['a', 'b', 'c', 'd'], focusIndex: 1, prevOffset: 500 };
+    const normal = bandLayout(base);
+    const sliced = bandLayout(Object.assign({}, base, { minSlicePx: 1, ghostSliverPx: 18 }));
+    assert.deepStrictEqual(sliced.bandWidths, normal.bandWidths);
+    assert.deepStrictEqual(sliced.rectByKey, normal.rectByKey);
+    assert.deepStrictEqual(sliced.ghostLaneByKey, normal.ghostLaneByKey);
+});
+
+test('band: explicit pinned widths remain exact and may overflow', () => {
+    const r = bandLayout({
+        winKeys: ['a', 'b', 'c'], focusIndex: 0, prevOffset: 0,
+        widthOverrides: { a: 2200 }, minSlicePx: 192,
+    });
+    assert.strictEqual(r.bandWidths[0], 2200);
+    assert.strictEqual(r.bandCellRectByKey.a.width, 2200);
+    assert.ok(r.bandCellRectByKey.a.width > WA.width);
+    assert.ok(r.bandWidths.reduce((a, b) => a + b, 0) > WA.width);
+});
+
+test('band: explicit pins below the automatic floor clamp to 120, while large pins still overflow', () => {
+    const r = bandLayout({
+        winKeys: ['a', 'b', 'c'], focusIndex: 0, prevOffset: 0,
+        widthOverrides: { a: 1, b: 119, c: 2200 }, minSlicePx: 192,
+    });
+    assert.deepStrictEqual(r.bandWidths, [120, 120, 2200]);
+    assert.strictEqual(r.bandCellRectByKey.a.width, 120);
+    assert.strictEqual(r.bandCellRectByKey.b.width, 120);
+    assert.strictEqual(r.bandCellRectByKey.c.width, 2200);
+    assert.ok(r.bandWidths.reduce((sum, width) => sum + width, 0) > WA.width);
+});
+
+test('band: repeated fresh resets and soft re-tiles are deterministic', () => {
+    const base = { winKeys: ['a', 'b', 'c', 'd'], focusIndex: 1, prevOffset: 0 };
+    const first = bandLayout(base);
+    const second = bandLayout(base);
+    assert.deepStrictEqual(second, first);
+    const retiled = bandLayout(Object.assign({}, base, {
+        widthOverrides: Object.fromEntries(first.bandWidths.map((w, i) => [String(first.keysInOrder[i]), w])),
+        softWidthKeys: first.keysInOrder,
+    }));
+    assert.deepStrictEqual(retiled, first);
+});
+
+test('band: slivers stay inside a nonzero-origin monitor work area', () => {
+    const shifted = { x: 1920, y: 30, width: 1884, height: 1000 };
+    const r = bandLayout({ winKeys: ['a', 'b', 'c', 'd'], workArea: shifted, focusIndex: 1, prevOffset: 500 });
+    for (const k of Object.keys(r.ghostLaneByKey)) {
+        const lane = r.ghostLaneByKey[k];
+        assert.ok(lane.x >= shifted.x && lane.x + lane.width <= shifted.x + shifted.width);
+        assert.strictEqual(lane.width, 18);
+    }
+    assert.deepStrictEqual(r.bandGhostSides, ['left', 'right']);
+});
+
+test('band: focus reveals from one fixed requested-pan width budget', () => {
+    const base = {
+        winKeys: ['a', 'b', 'c', 'd', 'e', 'f'],
+        workArea: { x: 0, y: 0, width: 290, height: 300 },
+        columns: 3,
+        minWidth: 40,
+        innerGap: 0,
+        ghostSliverPx: 18,
+        prevOffset: 170,
+    };
+    const first = bandLayout(Object.assign({}, base, { focusIndex: 2 }));
+    const second = bandLayout(Object.assign({}, base, { focusIndex: 3 }));
+    assert.deepStrictEqual(second.bandWidths, first.bandWidths,
+        'changing focus must not choose a different rounding or edge-lane budget');
+    // The requested pan and the two focus-reveal pans are different. Their
+    // widths are shared, but the final intersections determine the slivers.
+    assert.deepStrictEqual(first.bandGhostSides, ['right']);
+    assert.deepStrictEqual(second.bandGhostSides, ['left', 'right']);
+
+    assert.strictEqual(first.bandCellRectByKey.c.x >= 0
+        && first.bandCellRectByKey.c.x + first.bandCellRectByKey.c.width <= 290, true,
+    'focus 2 is revealed without changing widths');
+    assert.strictEqual(second.bandCellRectByKey.d.x >= 0
+        && second.bandCellRectByKey.d.x + second.bandCellRectByKey.d.width <= 290, true,
+    'focus 3 is revealed without changing widths');
+});
+
+test('band: pinned overflow also uses one focus-independent width budget', () => {
+    const base = {
+        winKeys: ['a', 'b', 'c', 'd'],
+        workArea: { x: 0, y: 0, width: 941, height: 400 },
+        columns: 2,
+        minWidth: 80,
+        innerGap: 0,
+        ghostSliverPx: 18,
+        prevOffset: 483,
+        widthOverrides: { a: 521 },
+    };
+    const first = bandLayout(Object.assign({}, base, { focusIndex: 1 }));
+    const second = bandLayout(Object.assign({}, base, { focusIndex: 2 }));
+    assert.strictEqual(first.bandWidths[0], 521);
+    assert.deepStrictEqual(second.bandWidths, first.bandWidths);
+    // Focus may reveal a different final pan; sliver topology follows that
+    // pan rather than being required to be identical across the two runs.
+    assert.deepStrictEqual(first.bandGhostSides, ['left', 'right']);
+    assert.deepStrictEqual(second.bandGhostSides, ['left']);
+});

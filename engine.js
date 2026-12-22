@@ -105,6 +105,12 @@ class Engine {
     #winIdByMeta = new WeakMap();
     #nextWinId = 1;
     #schedTimers = Object.create(null);   // wsKey -> Mainloop source id
+    #retileRevisions = Object.create(null); // wsKey -> request order
+    #timers = new Set();                   // every Mainloop timeout owned by this engine
+    #timerGroups = new Map();              // group -> Mainloop source ids
+    #restoringEngineMinimizedKeys = new Set(); // async unminimize; keep strip membership
+    #destroyed = false;
+    #activationSequence = 0;               // invalidates delayed restore intent
     #connected = [];                       // [target, handlerId] pairs to disconnect
     #hooks = null;
     #hotkeys = null;   // optional hotkey front-end (enableHotkeys setting)
@@ -123,10 +129,12 @@ class Engine {
     // the settle retile has re-placed them. Set by #resetLayout, cleared after
     // the delayed retile consumes it.
     #untrustedFrameKeys = null;
-    // v0.750: one-shot flag — the FIRST retile after startup re-derives
-    // widths from the band instead of trusting surviving frames (park
-    // clones and previous-session fat arrangements both survive restarts).
-    #rebuildWidthsNext = false;
+    #untrustedFrameTokens = new Map();
+    // v0.750: per-workspace one-shot flags — the FIRST retile for each
+    // workspace after startup re-derives widths from the band instead of
+    // trusting surviving frames. One workspace must not consume another's
+    // startup rebuild semantics.
+    #rebuildWidthsWorkspaces = new Set();
     #engLog = null; // v0.751: persistent trail (file-log.js), always on
     #lastAppliedByKey = {}; // v0.752: window key -> {x,width} of the last engine snap (echo guard, width-truth pass)
 
@@ -167,6 +175,13 @@ class Engine {
     #lastFocusKey = null;
     // v0.728: pending user-restore rechecks (key -> Mainloop source id).
     #engineMinRecheckTimers = Object.create(null);
+    // v0.761 (D1): pending async-restore follow-up probes (key -> Mainloop
+    // source id). An unminimize() hop can outlive the retile that skipped
+    // the still-minimized key; the hop's geometry signals land inside the
+    // restore suppression window, so nothing else would ever place the
+    // window. Each probe completes the restore and force-retiles once the
+    // window maps (bounded with backoff while it does not).
+    #restoreFollowupTimers = Object.create(null);
     // v0.730: pending click-activation (press -> release). Pressing a strip
     // window that hangs past the work-area edge activates it even though
     // focus-follows-mouse already focused it (no focus notify follows the
@@ -174,7 +189,8 @@ class Engine {
     // v0.744: press/release now come from the hyprmon-edge XI2 click relay
     // (hooks/x-clicks -> ExternalHooks -> ctx.onXClick), NOT from the stage:
     // the Clutter stage never sees presses landing on client windows.
-    #pendingClickActivation = null; // { ws, mon, key, pressX, pressY, at }
+    #pendingClickActivation = null; // { id, ws, mon, key, pressX, pressY, at, clickTime }
+    #nextClickId = 1;
     // v0.744: recent edge-action X server press times ("xt"). One physical
     // strip click can reach the engine twice — the helper's focus-edge
     // command and (on the raw-first race) the XI2 relay line for the same
@@ -599,21 +615,25 @@ class Engine {
         // v0.750: the first startup plan must not trust surviving frames —
         // a previous session's arrangement (possibly park clones or a fat
         // strip) would otherwise be locked in by the realized-width promise.
-        this.#rebuildWidthsNext = true;
+        this.#rebuildWidthsWorkspaces.add(String(this.#activeWsIndex()));
         this.#scheduleRetile(this.#activeWsIndex(), 'startup');
     }
 
     destroy() {
+        this.#destroyed = true;
+        this.#activationSequence++;
         this.#logEv('engine-disable');
         if (this.#engLog) { try { this.#engLog.close(); } catch (e) {} this.#engLog = null; }
         for (const [target, id] of this.#connected) {
             try { target.disconnect(id); } catch (e) {}
         }
         this.#connected = [];
-        for (const key in this.#schedTimers) {
-            try { Mainloop.source_remove(this.#schedTimers[key]); } catch (e) {}
-        }
+        for (const id of Array.from(this.#timers)) this.#cancelTimer(id);
+        this.#timerGroups.clear();
+        this.#restoringEngineMinimizedKeys.clear();
+        this.#restoreFollowupTimers = Object.create(null);
         this.#schedTimers = Object.create(null);
+        this.#retileRevisions = Object.create(null);
         if (this.#ghosts) { this.#ghosts.destroyAll(); this.#ghosts = null; }
         this.#engineMinimizedKeys.clear();
         if (this.#hotkeys) { this.#hotkeys.disable(); this.#hotkeys = null; }
@@ -930,7 +950,21 @@ class Engine {
     // the focus rule (observed: Super+Alt+Right to Brave logged hover-focus and
     // never snapped it to the edge). Stamp the input clock and stand the target
     // in; call this everywhere the engine activates a window.
-    #markEngineActivation(key) {
+    #markEngineActivation(key, newActivation = true) {
+        // Delayed restore callbacks reaffirm the SAME intent; only a new user
+        // activation advances the sequence and invalidates older callbacks.
+        if (newActivation) {
+            this.#activationSequence++;
+            // A new target also supersedes any pointer follow-through queued
+            // for the previous target. The callbacks themselves are owned so
+            // reset/destroy can cancel them even before they fire.
+            this.#cancelTimerGroup('activation');
+            this.#cancelTimerGroup('pointer');
+            // A restore probe belongs to the previous user intent. If it fires
+            // after a newer activation it could retile/reveal the old window
+            // and steal the pan back; reset already cancels these as well.
+            this.#cancelEngineMinRechecks();
+        }
         this.#lastActivateInputAt = Date.now();
         this.#setActivationTarget(key);
     }
@@ -1033,7 +1067,7 @@ class Engine {
         if (this.#isGapsDisabled(ws)) return { innerGap: 0, outerGap: 0 };
         return {
             innerGap: Math.max(0, Math.floor(this.#sdNum('innerGap', 18))),
-            outerGap: Math.max(0, Math.floor(this.#sdNum('outerGap', 18))),
+            outerGap: Math.max(0, Math.floor(this.#sdNum('outerGap', 0))),
         };
     }
 
@@ -1112,7 +1146,11 @@ class Engine {
         const monSt = this.#monState(ws, mon, false);
         const eg = this.#effectiveGaps(ws);
         const workArea = wu.getTilingWorkArea(mon, eg.outerGap);
-        if (!workArea || workArea.width < 50 || workArea.height < 50) return null;
+        // Canonical scrolling bands use the usable work area directly. The
+        // legacy activation/resize/pin planners retain the outer-gap area.
+        const bandWorkArea = wu.getUsableScreenArea(mon) || workArea;
+        if ((!workArea || workArea.width < 50 || workArea.height < 50)
+            && (!bandWorkArea || bandWorkArea.width < 50 || bandWorkArea.height < 50)) return null;
 
         // Membership by the landing rule, not by Muffin's stored assignment
         // (which is stale until done_move runs after the release). Engine-
@@ -1120,7 +1158,9 @@ class Engine {
         // user-minimized windows drop out until restored.
         let wins = (wu.listAllMetaWindows() || []).filter(w => {
             if (!wu.isWindowTileableExcludingMinimized(w)) return false;
-            if (wu.isMinimized(w) && !this.#engineMinimizedKeys.has(String(this.#windowKey(w)))) return false;
+            const key = String(this.#windowKey(w));
+            if (wu.isMinimized(w) && !this.#engineMinimizedKeys.has(key)
+                && !this.#restoringEngineMinimizedKeys.has(key)) return false;
             return this.#wsIndex(w) === ws;
         });
         wins = wins.filter(w => !this.#isUserFloating(w) && !this.#matchesRule(w) && this.#monitorOfWindow(w) === mon);
@@ -1269,13 +1309,13 @@ class Engine {
         // v0.728: transitional focus (the activation's window is not focused
         // YET — unminimize is async): the activation target stands in as the
         // effective focus so an intermediate retile cannot park + re-ghost
-        // the window the user just activated.
-        if (focusIndex === null) {
-            const tgt = this.#activeTargetKey();
-            if (tgt) {
-                const ti = stripKeys.indexOf(tgt);
-                if (ti >= 0) focusIndex = ti;
-            }
+        // the window the user just activated. An explicit target must win over
+        // Muffin's still-stale non-null focus too: a click can mark window B
+        // while the compositor still reports window A as focused.
+        const tgt = this.#activeTargetKey();
+        if (tgt) {
+            const ti = stripKeys.indexOf(tgt);
+            if (ti >= 0) focusIndex = ti;
         }
 
         const winByKey = Object.create(null);
@@ -1283,7 +1323,7 @@ class Engine {
 
         return {
             ws, mon, wins, winByKey,
-            monSt, workArea, innerGap: eg.innerGap,
+            monSt, workArea, bandWorkArea, innerGap: eg.innerGap,
             monitor: this.#monitorBounds(mon),
             stripKeys, winKeys, realizedByKey, focusIndex,
             widthOverrides: (monSt && monSt.widths) || null,
@@ -1311,7 +1351,7 @@ class Engine {
             // v0.743: engine-minimized frames are park lies (a parked window
             // copies its edge window's rect) — identical x values there are
             // not visible corruption, both windows are hidden.
-            if (this.#engineMinimizedKeys.has(k)) continue;
+            if (this.#engineMinimizedKeys.has(k) || this.#restoringEngineMinimizedKeys.has(k)) continue;
             const r = snap.realizedByKey[k];
             if (!r) continue;
             if (xs.some(x => Math.abs(x - r.x) < 2)) return true;
@@ -1322,28 +1362,179 @@ class Engine {
 
     // ---------------------------------------------------------------- retile
 
+    // Every timeout is owned and cancellable. In particular, destroy() must
+    // not leave delayed activations/rechecks running against a dead engine.
+    #later(delay, callback, group = null) {
+        if (this.#destroyed) return 0;
+        let id = 0;
+        id = Mainloop.timeout_add(delay, () => {
+            this.#timers.delete(id);
+            if (group) {
+                const groupTimers = this.#timerGroups.get(group);
+                if (groupTimers) {
+                    groupTimers.delete(id);
+                    if (!groupTimers.size) this.#timerGroups.delete(group);
+                }
+            }
+            if (!this.#destroyed) callback();
+            return false;
+        });
+        this.#timers.add(id);
+        if (group) {
+            if (!this.#timerGroups.has(group)) this.#timerGroups.set(group, new Set());
+            this.#timerGroups.get(group).add(id);
+        }
+        return id;
+    }
+
+    #cancelTimer(id) {
+        if (!id) return;
+        try { Mainloop.source_remove(id); } catch (e) {}
+        this.#timers.delete(id);
+        for (const [group, ids] of this.#timerGroups) {
+            if (!ids.delete(id)) continue;
+            if (!ids.size) this.#timerGroups.delete(group);
+            break;
+        }
+    }
+
+    #cancelTimerGroup(group) {
+        const ids = this.#timerGroups.get(group);
+        if (!ids) return;
+        for (const id of Array.from(ids)) this.#cancelTimer(id);
+        this.#timerGroups.delete(group);
+    }
+
+    #cancelEngineMinRechecks() {
+        for (const id of Object.values(this.#engineMinRecheckTimers)) this.#cancelTimer(id);
+        this.#engineMinRecheckTimers = Object.create(null);
+    }
+
+    #cancelRestoreFollowups() {
+        for (const id of Object.values(this.#restoreFollowupTimers)) this.#cancelTimer(id);
+        this.#restoreFollowupTimers = Object.create(null);
+    }
+
+    // v0.761 (D1): BOUNDED RESTORE FOLLOW-UP. #restoreEngineMinimized issues
+    // an asynchronous unminimize(); the retile that initiated it skips the
+    // still-minimized key, and the hop's geometry signals land inside the
+    // 1050ms suppression window — with no further event, the window would
+    // strand on its park frame forever (observed after Shift+Super+R when
+    // Muffin's hop took longer than the same-turn retile). Poll the pending
+    // key with backoff; once it maps, complete the restore and force one
+    // retile so the fresh plan places it (or legitimately re-parks it if a
+    // later user action moved its slot off-view). A completion elsewhere
+    // (activation timer, reconcile) empties the next probe — the guard is
+    // the restoring-set membership itself, so duplicate probes are inert.
+    #armRestoreFollowup(key) {
+        const k = String(key);
+        if (this.#restoreFollowupTimers[k]) return;
+        const attempt = (delay, tries) => {
+            this.#restoreFollowupTimers[k] = this.#later(delay, () => {
+                delete this.#restoreFollowupTimers[k];
+                if (this.#destroyed || !this.#restoringEngineMinimizedKeys.has(k)) return;
+                let w = null;
+                try {
+                    for (const cand of wu.listAllMetaWindows() || []) {
+                        if (String(this.#windowKey(cand)) === k) { w = cand; break; }
+                    }
+                } catch (e) {}
+                if (!w) {
+                    // The window closed mid-restore: prune the membership now
+                    // instead of waiting for the unmanaged handler.
+                    this.#engineMinimizedKeys.delete(k);
+                    this.#restoringEngineMinimizedKeys.delete(k);
+                    if (this.#ghosts) this.#ghosts.destroy(k);
+                    return;
+                }
+                if (!wu.isMinimized(w)) {
+                    this.#restoreEngineMinimized(k, w); // completes: leaves both sets
+                    const wsR = this.#wsIndex(w);
+                    if (wsR !== null && this.#isTilingEnabled(wsR))
+                        this.#retileWorkspaceNow(wsR, { forceRecompute: true });
+                    return;
+                }
+                if (tries < 8) attempt(Math.min(delay * 2, 1600), tries + 1);
+            }, 'restore');
+        };
+        attempt(400, 1);
+    }
+
+    #retileRevision(ws) {
+        return this.#retileRevisions[String(ws)] || 0;
+    }
+
+    #cancelScheduledRetile(ws) {
+        const key = String(ws);
+        if (this.#schedTimers[key]) this.#cancelTimer(this.#schedTimers[key]);
+        this.#schedTimers[key] = 0;
+    }
+
+    #noteRetileRequest(ws) {
+        const key = String(ws);
+        this.#retileRevisions[key] = this.#retileRevision(ws) + 1;
+        this.#cancelScheduledRetile(ws);
+    }
+
+    #activationContext(ws) {
+        return { activation: this.#activationSequence, retile: this.#retileRevision(ws) };
+    }
+
+    #activationContextCurrent(context, ws) {
+        return !!context && context.activation === this.#activationSequence
+            && context.retile === this.#retileRevision(ws);
+    }
+
+    #clearUntrustedFrames() {
+        this.#untrustedFrameTokens.clear();
+        if (this.#untrustedFrameKeys) this.#untrustedFrameKeys.clear();
+        this.#untrustedFrameKeys = null;
+    }
+
+    #markUntrustedFrame(key, timeoutMs, group = null) {
+        const k = String(key);
+        if (!this.#untrustedFrameKeys) this.#untrustedFrameKeys = new Set();
+        const token = {};
+        this.#untrustedFrameTokens.set(k, token);
+        this.#untrustedFrameKeys.add(k);
+        this.#later(timeoutMs, () => {
+            // An older cleanup must not clear a newer restore of the same key.
+            if (this.#untrustedFrameTokens.get(k) !== token) return;
+            this.#untrustedFrameTokens.delete(k);
+            if (this.#untrustedFrameKeys) this.#untrustedFrameKeys.delete(k);
+            if (this.#untrustedFrameKeys && this.#untrustedFrameKeys.size === 0)
+                this.#untrustedFrameKeys = null;
+        }, group);
+    }
+
     #scheduleRetile(ws, reason) {
         this.#perfStats.retileScheduled++;
         const key = String(ws);
         this.#logEv(`sched ws=${ws} reason=${reason}`);
         if (this.#sdBool('debugRetileLog', false))
             global.log(`tile-DBG schedule ws=${ws} reason=${reason}`);
-        if (this.#schedTimers[key]) return;
-        this.#schedTimers[key] = Mainloop.timeout_add(DEBOUNCE_MS, () => {
+        // A newer request replaces the older ordinary debounce. Immediate
+        // forced retiles also cancel it through #noteRetileRequest.
+        this.#cancelScheduledRetile(ws);
+        const revision = this.#retileRevision(ws) + 1;
+        this.#retileRevisions[key] = revision;
+        this.#schedTimers[key] = this.#later(DEBOUNCE_MS, () => {
+            if (this.#retileRevision(ws) !== revision) return;
             this.#schedTimers[key] = 0;
             this.#retileWorkspaceNow(ws, {});
-            return false;
         });
     }
 
     #retileWorkspaceNow(ws, opts) {
+        this.#noteRetileRequest(ws);
         this.#perfStats.retiles++;
         if (!this.#isTilingEnabled(ws)) return;
-        // v0.750: consume the one-shot startup rebuild flag.
+        // v0.750: consume only THIS workspace's startup rebuild flag.
         // v0.760: a rebuilt startup plan also has no trustworthy pan (#scrollOffsets
         // starts empty) — same stand-down signal as reset-layout.
-        if (this.#rebuildWidthsNext) {
-            this.#rebuildWidthsNext = false;
+        const workspaceKey = String(ws);
+        if (this.#rebuildWidthsWorkspaces.has(workspaceKey)) {
+            this.#rebuildWidthsWorkspaces.delete(workspaceKey);
             opts = Object.assign({}, opts || {}, { forceRecompute: true, rebuildWidths: true, untrustedPrevOffset: true });
         }
 
@@ -1352,6 +1543,11 @@ class Engine {
             if (!this.#isScrolling(ws, mon)) continue;
             const snap = this.#stripSnapshot(ws, mon);
             if (!snap) continue;
+            // Muffin's unminimize completion is observed by #applyRects. Do
+            // not let a no-focus gate or an identical-plan fast path bypass
+            // that pass while a strip key is still restoring.
+            const restorePending = snap.stripKeys.some(k =>
+                this.#restoringEngineMinimizedKeys.has(k) && snap.winByKey[k]);
 
             // v0.742: NO FOCUS, NO MOVEMENT. Every strip move in this design
             // is anchored on an activation; with no focused window (a panel/
@@ -1380,7 +1576,7 @@ class Engine {
             const membershipMoved = !!(prevLayGate && Array.isArray(prevLayGate.keysInOrder)
                 && prevLayGate.keysInOrder.length !== snap.stripKeys.length);
             if (!(opts && opts.forceRecompute) && snap.focusIndex === null && !this.#activeTargetKey()
-                && !this.#pendingClickActivation && !membershipMoved) {
+                && !this.#pendingClickActivation && !membershipMoved && !restorePending) {
                 this.#logEv(`focus-null-skip ws=${ws} mon=${mon}`);
                 if (this.#sdBool('debugRetileLog', false))
                     global.log(`tile-DBG focus-null-skip ws=${ws} mon=${mon} (no reflow)`);
@@ -1431,6 +1627,13 @@ class Engine {
             const wsKey = String(ws);
             const monKey = String(mon);
             const prevLayout = (this.#lastLayout[wsKey] && this.#lastLayout[wsKey][monKey]) || null;
+            // A canonical plan deliberately realizes windows in the usable
+            // band, while the legacy planner realizes them in the outer-gap
+            // inset area. Validate the next retile against the area that the
+            // previous plan actually used; otherwise a canonical y/height
+            // would look cropped and incorrectly force a legacy snap.
+            const visibilityArea = (prevLayout && prevLayout.bandContract)
+                ? (snap.bandWorkArea || snap.workArea) : snap.workArea;
 
             // v0.723: MANUAL REPOSITION. A plain title-bar drag pinned a
             // window on this monitor (no modifier at release). While pins are
@@ -1503,6 +1706,15 @@ class Engine {
             // to whatever pin was newest). By here the mirror already names
             // the winner and the initialization above reads it.
             const pinActive = Object.keys(pinsByKey).length > 0 && !pushKey;
+            // Once a canonical band has been established, an ordinary retile
+            // must keep using that contract. In particular, a cropped frame
+            // left by an async restore is not a reason to silently switch to
+            // the legacy outer-gap snap planner. Explicit activation, resize,
+            // reveal-hold and coordinate-pin paths remain the legacy opt-outs.
+            const activationIntent = !!(this.#activeTargetKey() || this.#pendingClickActivation
+                || (opts && opts.activation));
+            const preserveCanonicalBand = !!(prevLayout && prevLayout.bandContract && !activationIntent
+                && !pushKey && !(opts && opts.holdAnchor) && !pinActive);
             let pinPlan = null;
             let pinYielded = false;
             if (pinActive) {
@@ -1616,6 +1828,10 @@ class Engine {
             // forces the same re-derivation with no membership change.
             let membershipChanged = false;
             if (opts && opts.rebuildWidths) membershipChanged = true;
+            // v0.761: a SCOPED reset (focused monitor only) passes the rebuild
+            // through opts.rebuildMonitors instead, so untouched monitors keep
+            // their engine stamps and layouts instead of being re-derived too.
+            else if (opts && opts.rebuildMonitors && opts.rebuildMonitors.has(mon)) membershipChanged = true;
             if (prevLayout && Array.isArray(prevLayout.keysInOrder))
                 membershipChanged = membershipChanged || !membershipStable
                     || prevLayout.keysInOrder.length !== stripKeys.length;
@@ -1648,14 +1864,14 @@ class Engine {
             const monB = this.#monitorBounds(mon) || snap.workArea;
             const focusFullyVisible = !!(frFocus && Number.isFinite(frFocus.x) && Number.isFinite(frFocus.width)
                 && frFocus.x >= monB.x - EPS && frFocus.x + frFocus.width <= (monB.right || (monB.x + monB.width)) + EPS
-                && frFocus.y >= snap.workArea.y - EPS && frFocus.y + frFocus.height <= snap.workArea.y + snap.workArea.height + EPS);
+                && frFocus.y >= visibilityArea.y - EPS && frFocus.y + frFocus.height <= visibilityArea.y + visibilityArea.height + EPS);
 
             const realizedInOrder = focusFullyVisible && membershipStable
                 && stripKeys.every(k => realizedByKey[k])
                 && stripKeys.every((k, i) => i === 0 || realizedByKey[stripKeys[i - 1]].x <= realizedByKey[k].x);
 
-            const viewLeft = snap.workArea.x;
-            const viewRight = snap.workArea.x + snap.workArea.width;
+            const viewLeft = visibilityArea.x;
+            const viewRight = visibilityArea.x + visibilityArea.width;
             const visibleKeys = stripKeys.filter(k => {
                 const r = realizedByKey[k];
                 return r && r.x + r.width > viewLeft && r.x < viewRight;
@@ -1685,7 +1901,7 @@ class Engine {
             // pass in #applyRects runs. A blanket guard here instead forced a
             // full re-tile on every hover while a ghost was up — which re-scaled
             // unfixed windows and made the strip move under the pointer.
-            const gateEligible = !focusGhosted && focusFullyVisible && membershipStable && realizedInOrder
+            const gateEligible = !preserveCanonicalBand && !restorePending && !focusGhosted && focusFullyVisible && membershipStable && realizedInOrder
                 && stripKeys.every(k => realizedByKey[k]);
             if (gateEligible && !gateAllowed) this.#perfStats.gateForced++;
             else if (gateEligible && realizedStripOverlaps(stripKeys, realizedByKey, { tol: 8, viewLeft, viewRight, parkedKeys: (prevLayout && prevLayout.offscreenKeys) || [] })) {
@@ -1699,8 +1915,8 @@ class Engine {
                 const offscreenKeys = stripKeys.filter(k => !visibleKeys.includes(k));
                 const crossingKeys = stripKeys.filter(k => {
                     const r = realizedByKey[k];
-                    return r && (r.x < snap.workArea.x - EPS || r.x + r.width > snap.workArea.x + snap.workArea.width + EPS
-                        || r.y < snap.workArea.y - EPS || r.y + r.height > snap.workArea.y + snap.workArea.height + EPS);
+                    return r && (r.x < visibilityArea.x - EPS || r.x + r.width > visibilityArea.x + visibilityArea.width + EPS
+                        || r.y < visibilityArea.y - EPS || r.y + r.height > visibilityArea.y + visibilityArea.height + EPS);
                 });
                 this.#lastLayout[wsKey] = this.#lastLayout[wsKey] || Object.create(null);
                 this.#lastLayout[wsKey][monKey] = {
@@ -1739,10 +1955,19 @@ class Engine {
 
             const sides = this.#overflowSides(mon);
             const peekSlicePx = Math.min(192, Math.max(40, Math.floor(snap.workArea.width * 0.08)));
+            // Reset/startup deliberately rebuild from the usable band. Their
+            // old pan and a cropped focus are not trustworthy activation
+            // intent, so a stale park/copy rectangle must not force the legacy
+            // snap planner (and its inset work area) after the state clear.
+            const untrustedPrevOffset = !!(opts && opts.untrustedPrevOffset);
+            if (untrustedPrevOffset || preserveCanonicalBand) snapSide = null;
+            const bandContract = preserveCanonicalBand
+                || (!snapSide && !pushKey && !(opts && opts.holdAnchor) && !pinActive);
+            const plannerWorkArea = bandContract ? (snap.bandWorkArea || snap.workArea) : snap.workArea;
 
             const strip = computeScrollLayout({
                 winKeys: stripKeys,
-                workArea: snap.workArea,
+                workArea: plannerWorkArea,
                 columns: this.#getScrollingColumns(),
                 focusIndex: snap.focusIndex,
                 prevOffset: snap.prevOffset,
@@ -1769,6 +1994,10 @@ class Engine {
                 focusRealized: frFocus ? { x: frFocus.x, width: frFocus.width } : null,
                 peekPx: peekSlicePx,
                 minSlicePx: peekSlicePx,
+                // Canonical band plans use final virtual intersections for
+                // slivers and one width budget. Activation snaps, resize push,
+                // reveal holds and coordinate-pin plans keep the legacy solver.
+                bandContract,
                 // v0.708: cropped-activation sliver — the activation snap moves
                 // inland by this many px so the cropped-side neighbour keeps a
                 // clickable ghost sliver (0 = the old flush snap).
@@ -1793,9 +2022,13 @@ class Engine {
             // gate-bless then an identical full re-layout every 1-2 s).
             // Skip the re-apply; the remembered layout stands. Restore paths
             // (taskbar/Alt+Tab) force a CHANGED plan (the restored window is
-            // mapped, widths/realized shift), so they still run.
-            if (prevLayout && prevLayout.scroll === true && !pushKey && !opts.forceRecompute
-                && membershipStable
+            // mapped, widths/realized shift), so they still run. Canonical
+            // plans also compare their width/ghost signature: equal offsets
+            // with different band budgets are not identical geometry.
+            const bandPlanSame = !strip.bandContract
+                || (prevLayout && prevLayout.bandContract && prevLayout.bandSignature === strip.bandSignature);
+            if (prevLayout && prevLayout.scroll === true && bandPlanSame && !pushKey && !opts.forceRecompute
+                && !restorePending && membershipStable
                 && Array.isArray(prevLayout.keysInOrder)
                 && strip.keysInOrder.length === prevLayout.keysInOrder.length
                 && strip.keysInOrder.every((k, i) => String(prevLayout.keysInOrder[i]) === String(k))
@@ -1866,6 +2099,8 @@ class Engine {
                 offscreenKeys: strip.offscreenKeys.slice(),
                 crossingKeys: strip.crossingKeys.slice(),
                 scroll: true,
+                bandContract: !!strip.bandContract,
+                bandSignature: strip.bandSignature || null,
             };
             this.#persistSettledOrder(ws, mon, strip.keysInOrder);
 
@@ -1877,11 +2112,12 @@ class Engine {
 
     #applyRects(snap, strip, skipApplyKey) {
         const minimizeOn = this.#sdBool('minimizeOffscreenWindows', true);
-        const wa = snap.workArea;
-        // Ghost slices clip to the MONITOR rect, not the tiling work area: an
-        // overhanging window's on-screen portion runs to the screen edge, and
-        // clipping at the work-area edge leaves an outerGap-wide wallpaper band.
-        const clip = snap.monitor || wa;
+        const wa = strip.bandContract ? (snap.bandWorkArea || snap.workArea) : snap.workArea;
+        // Legacy ghost slices clip to the MONITOR rect, not the tiling work
+        // area: an overhanging window's on-screen portion runs to the screen
+        // edge. Canonical band slivers are different: they belong to the band
+        // itself, so outer-gap wallpaper can never become part of a ghost.
+        const clip = strip.bandContract ? wa : (snap.monitor || wa);
         const focusKey = (snap.focusIndex !== null && strip.keysInOrder[snap.focusIndex]) || null;
         // Not-fully-on-screen slots: crossing (in view, rect reaches past the
         // work area) and offscreen (out of the viewport — parked ones copy the
@@ -1914,14 +2150,38 @@ class Engine {
             // usual reveal pan). Crossing slots that overhang onto another
             // monitor, and fully parked (off-view) slots, keep the v0.723
             // minimize + ghost treatment.
-            const crossingHang = isCrossing && !isOffscreen && this.#slotLiveHangable(rect, snap.monitor);
+            const crossingHang = !strip.bandContract && isCrossing && !isOffscreen && this.#slotLiveHangable(rect, snap.monitor);
             const needsMinimize = minimizeOn && !isFocus && (isOffscreen || (isCrossing && !crossingHang));
-            const engineMin = this.#engineMinimizedKeys.has(k);
+            let engineMin = this.#engineMinimizedKeys.has(k);
+            // unminimize() is asynchronous in Muffin. Keep the key in the
+            // strip (and out of all width-truth passes) until the window is
+            // actually mapped again; never re-assert the hide in the meantime.
+            if (this.#restoringEngineMinimizedKeys.has(k)) {
+                if (wu.isMinimized(w)) continue;
+                this.#restoreEngineMinimized(k, w);
+                engineMin = this.#engineMinimizedKeys.has(k);
+            } else if (engineMin && !wu.isMinimized(w)) {
+                // v0.761 (D2): STALE FLAG. The window was restored externally
+                // (taskbar, wmctrl, a panel action) while the membership flag
+                // lingered — the retile-end reconcile never caught it because
+                // no retile ran inside the minimize's suppression window.
+                // Complete it HERE so the placement/minimize below treats the
+                // window as live instead of painting a ghost over a visible
+                // window and skipping its apply. The frame it came back on is
+                // the last park snap — possibly a lie — so mark it untrusted
+                // before either branch can learn from it (mirrors the
+                // reconcile external-restore path).
+                this.#restoreEngineMinimized(k, w);
+                if (!this.#untrustedFrameKeys) this.#untrustedFrameKeys = new Set();
+                this.#untrustedFrameKeys.add(k);
+                engineMin = false;
+            }
 
             // Engine-minimized window whose slot is fully on screen again:
             // restore it (ghost destroyed) and let the apply below place it.
             if (engineMin && !needsMinimize) {
                 this.#restoreEngineMinimized(k, w);
+                if (wu.isMinimized(w)) continue;
             } else if (engineMin && needsMinimize) {
                 // Still hanging: stay minimized. Refresh the ghost for crossing
                 // slots. v0.740: PARKED/off-view slots keep their sliver too
@@ -1958,7 +2218,14 @@ class Engine {
                 // emitted a lane marking where it sat in the strip. Only a slot
                 // that still PAINTS on the monitor (not offscreen, or off-view
                 // yet overlapping the physical monitor) keeps a ghost marker.
-                if (slotKeepsGhost(isOffscreen, rect, clip)) {
+                if (strip.bandContract) {
+                    // Canonical plans carry the final ghost decision explicitly.
+                    // A fully off-view slot has no lane and therefore no ghost;
+                    // never resurrect one from a parked/copied rectangle.
+                    const side = (strip.ghostSideByKey && strip.ghostSideByKey[k]) || null;
+                    if (lane && side) this.#ghostSliverFor(k, w, rect, clip, side, lane);
+                    else this.#ghosts.destroy(k);
+                } else if (slotKeepsGhost(isOffscreen, rect, clip)) {
                     const side = isOffscreen
                         ? ((strip.parkSideByKey && strip.parkSideByKey[k]) || this.#touchSide(rect, clip))
                         : this.#touchSide(rect, clip);
@@ -2002,7 +2269,7 @@ class Engine {
                     // frame is still the user's arrangement. A learned
                     // override (resize) wins over this one; a window already
                     // minimized by the engine has a fake frame and is skipped.
-                    if (!engineMin && !this.#engineMinimizedKeys.has(k)
+                    if (!strip.bandContract && !engineMin && !this.#engineMinimizedKeys.has(k)
                         && !(this.#untrustedFrameKeys && this.#untrustedFrameKeys.has(k))
                         && snap.monSt && snap.monSt.widths && snap.monSt.widths[k] === undefined) {
                         try {
@@ -2023,18 +2290,18 @@ class Engine {
                             `rect=${Math.round(rect.x)},${Math.round(rect.y)} ${rect.width}x${rect.height} ` +
                             `focus=${focusKey} engineMin=${engineMin}`);
                     }
+                    const canonicalLane = (strip.ghostLaneByKey && strip.ghostLaneByKey[k]) || null;
+                    const canonicalSide = (strip.ghostSideByKey && strip.ghostSideByKey[k]) || null;
                     this.#minimizeEngineWindow(k, w, rect, wa,
-                        // v0.758: fully-off-monitor slots get no ghost — the
-                        // lane must not override the README rule.
-                        slotKeepsGhost(isOffscreen, rect, clip), clip,
-                        // v0.743: parked side (planner-reported) or the edge
-                        // the slot reaches past — either way the ghost is a
-                        // thin sliver, not the full copied/straddling rect.
-                        isOffscreen
+                        // Canonical ghosts exist only when the final plan
+                        // explicitly emitted both a lane and a side. Legacy
+                        // plans retain their physical-monitor visibility rule.
+                        strip.bandContract ? !!(canonicalLane && canonicalSide) : slotKeepsGhost(isOffscreen, rect, clip), clip,
+                        strip.bandContract ? canonicalSide : (isOffscreen
                             ? ((strip.parkSideByKey && strip.parkSideByKey[k]) || this.#touchSide(rect, clip))
-                            : this.#touchSide(rect, clip),
+                            : this.#touchSide(rect, clip)),
                         // v0.745: flush-at-strip-end ghost lane (planner).
-                        (strip.ghostLaneByKey && strip.ghostLaneByKey[k]) || null,
+                        canonicalLane,
                         // v0.752: PARK SNAP CLAMP. A park slot may be computed
                         // off-view (x left of the work area — ON the neighbour
                         // monitor — or hanging past this monitor's edge). Snap
@@ -2304,22 +2571,52 @@ class Engine {
     }
 
     #restoreEngineMinimized(key, w) {
-        if (wu.isMinimized(w)) this.#logEv(`restore key=${key}`);
-        if (this.#sdBool('debugRetileLog', false) && wu.isMinimized(w)) {
-            global.log(`tile-DBG restore key=${key}`);
+        key = String(key);
+        if (!w) {
+            this.#engineMinimizedKeys.delete(key);
+            this.#restoringEngineMinimizedKeys.delete(key);
+            if (this.#ghosts) this.#ghosts.destroy(key);
+            return;
         }
-        this.#engineMinimizedKeys.delete(key);
-        if (this.#ghosts) this.#ghosts.destroy(key);
         if (wu.isMinimized(w)) {
-            this.#suppressGeomUntilByKey[key] = Date.now() + SUPPRESS_MS * 3;
-            try { w.unminimize(); } catch (e) {}
-            // v0.752: capture the frame the window ACTUALLY settles at after
-            // the unmap->map hop. A window restored by the WM keeps its own
-            // pre-minimize size regardless of the slot we parked it in (the
-            // torn-Nemo case: parked 933, restored ~1882). Logging the settled
-            // frame makes the divergence visible in engine.log.
-            this.#logSettledFrame(String(key), w, 'restore');
+            // Do not delete the engine-minimized membership here. Muffin's
+            // unmap->map hop is asynchronous; a retile in that interval must
+            // still see the window's strip slot and must not re-derive widths
+            // from a temporary two-window membership.
+            if (!this.#restoringEngineMinimizedKeys.has(key)) {
+                this.#logEv(`restore key=${key}`);
+                if (this.#sdBool('debugRetileLog', false)) global.log(`tile-DBG restore key=${key}`);
+                this.#engineMinimizedKeys.add(key);
+                this.#restoringEngineMinimizedKeys.add(key);
+                if (this.#ghosts) this.#ghosts.destroy(key);
+                this.#suppressGeomUntilByKey[key] = Date.now() + SUPPRESS_MS * 3;
+                try { w.unminimize(); } catch (e) {}
+                // Capture the frame after the actual unmap->map hop. A WM
+                // restore can otherwise bring back a stale park width.
+                this.#logSettledFrame(key, w, 'restore');
+                // v0.761 (D1): the hop is asynchronous and its geometry signals
+                // land inside the suppression window above. If the retile that
+                // initiated this restore already skipped the key — or nothing
+                // else re-tiles at all (reset!) — the window would strand on
+                // its park frame. Arm the bounded follow-up that completes the
+                // restore and re-tiles once the window maps. ONLY while the
+                // window is still minimized: a compositor that maps it
+                // synchronously needs no probe (the next apply/reconcile
+                // completes it), and an inert probe would just be timer noise.
+                // NOTE: unlike the recheck probes this one does NOT mark an
+                // activation target, so a newer activation cannot make it
+                // steal the pan back — it stays armed on purpose, because
+                // canceling it would strand the window when the activation's
+                // retile skips the still-minimized key.
+                if (wu.isMinimized(w)) this.#armRestoreFollowup(key);
+            }
+            return;
         }
+        // The compositor has completed the restore. Only now may the key
+        // leave the engine-minimized/restoring sets.
+        this.#engineMinimizedKeys.delete(key);
+        this.#restoringEngineMinimizedKeys.delete(key);
+        if (this.#ghosts) this.#ghosts.destroy(key);
     }
 
     // v0.754: TARGET-FIRST RECOVERY FOR TAB-SWITCH. A WM-issued window switch
@@ -2361,13 +2658,16 @@ class Engine {
         // v0.736: a tab-switch restore of a memory-having window is
         // drop-equivalent (dormant while fav positions are OFF).
         this.#claimDropWinner(ws, mon, key);
+        const context = this.#activationContext(ws);
 
         // Muffin processes unminimize asynchronously: a focus notify in the same
         // JS turn can land on a still-minimized window and stall. After a short
         // delay, confirm the window is open and active, and force the re-tile so
-        // the focus-snap pan runs on the now-honest frame.
-        Mainloop.timeout_add(150, () => {
-            this.#markEngineActivation(key);
+        // the focus-snap pan runs on the now-honest frame. A newer activation,
+        // ordinary re-tile, or reset makes this delayed intent stale.
+        this.#later(150, () => {
+            if (!this.#activationContextCurrent(context, ws)) return;
+            this.#markEngineActivation(key, false);
             try {
                 const live = this.#windowByKey(ws, key);
                 if (live && !wu.isMinimized(live)) {
@@ -2378,23 +2678,23 @@ class Engine {
             } catch (e) {}
             if (ws !== null && mon !== null && this.#isTilingEnabled(ws) && this.#isScrolling(ws, mon)) {
                 this.#retileWorkspaceNow(ws, { forceRecompute: true });
+                if (context.retile + 1 === this.#retileRevision(ws)) context.retile++;
             }
-            return false;
-        });
+        }, 'activation');
 
         // Re-assert while focus is null and the target is still live (the async
         // un-minimize can drop focus to the stage).
-        const reassert = (delay) => Mainloop.timeout_add(delay, () => {
+        const reassert = (delay) => this.#later(delay, () => {
+            if (!this.#activationContextCurrent(context, ws)) return;
             try {
                 if (!this.#focusWindow() && w && !wu.isMinimized(w)) {
-                    this.#markEngineActivation(key);
+                    this.#markEngineActivation(key, false);
                     const now = global.get_current_time ? global.get_current_time() : 0;
                     if (typeof w.activate === 'function') w.activate(now);
                     else w.focus(now);
                 }
             } catch (e) {}
-            return false;
-        });
+        }, 'activation');
         reassert(600);
         reassert(1200);
         return true;
@@ -2406,7 +2706,7 @@ class Engine {
     #logSettledFrame(key, w, tag) {
         if (!w || !this.#engLog) return;
         try {
-            GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 1, () => {
+            this.#later(1000, () => {
                 let fr = null; try { fr = w.get_frame_rect(); } catch (e) {}
                 if (fr && Number.isFinite(fr.width)) {
                     const want = this.#lastAppliedByKey[key];
@@ -2414,8 +2714,7 @@ class Engine {
                     this.#logEv(`frame-settle ${tag} key=${key} frame=${Math.round(fr.x)},${Math.round(fr.y)} ` +
                         `${Math.round(fr.width)}x${Math.round(fr.height)} want=${want ? want.width : '?'}${dv}`);
                 }
-                return false; // one-shot
-            });
+            }, 'restore');
         } catch (e) {}
     }
 
@@ -2453,16 +2752,16 @@ class Engine {
             const k = String(this.#windowKey(w));
             this.#suppressGeomUntilByKey[k] = Date.now() + SUPPRESS_MS * 3;
             restored.push(k);
-            try { w.unminimize(); } catch (e) {}
+            // Use the same asynchronous-restore membership as ghost clicks.
+            // Until Muffin maps the window again it remains in the strip and
+            // is excluded from width truth; otherwise the first startup plan
+            // can temporarily shrink to the surviving windows.
+            this.#restoreEngineMinimized(k, w);
         }
         if (!restored.length) return;
         if (!this.#untrustedFrameKeys) this.#untrustedFrameKeys = new Set();
         for (const k of restored) this.#untrustedFrameKeys.add(k);
-        const untrusted = this.#untrustedFrameKeys;
-        Mainloop.timeout_add(900, () => {
-            if (this.#untrustedFrameKeys === untrusted) this.#untrustedFrameKeys = null;
-            return false;
-        });
+        for (const k of restored) this.#markUntrustedFrame(k, 900, 'startup');
     }
 
     // Ghost click: hand the key back — unminimize, focus, and force a retile so
@@ -2475,11 +2774,9 @@ class Engine {
         let w = null;
         try { w = this.#ghosts ? this.#ghosts.windowOf(k) : null; } catch (e) {}
         if (this.#ghosts) this.#ghosts.destroy(k);
-        this.#engineMinimizedKeys.delete(k);
         if (!w) return;
         this.#markEngineActivation(k); // v0.728: protect the restore through the async window
-        this.#suppressGeomUntilByKey[k] = Date.now() + SUPPRESS_MS * 3;
-        try { w.unminimize(); } catch (e) { return; }
+        this.#restoreEngineMinimized(k, w);
         const ws = this.#wsIndex(w);
         const mon = this.#monIndex(w);
         // v0.736: ghost-click restore is drop-equivalent (see #claimDropWinner).
@@ -2490,8 +2787,10 @@ class Engine {
         // (observed race: ghost click left focus on the stage). Short delay
         // first, activate, force the pan, then re-assert while focus is
         // null and the target is still live.
-        Mainloop.timeout_add(150, () => {
-            this.#markEngineActivation(k);
+        const context = this.#activationContext(ws);
+        this.#later(150, () => {
+            if (!this.#activationContextCurrent(context, ws)) return;
+            this.#markEngineActivation(k, false);
             try {
                 const now = global.get_current_time ? global.get_current_time() : 0;
                 if (typeof w.activate === 'function') w.activate(now);
@@ -2499,20 +2798,20 @@ class Engine {
             } catch (e) {}
             if (ws !== null && mon !== null && this.#isTilingEnabled(ws) && this.#isScrolling(ws, mon)) {
                 this.#retileWorkspaceNow(ws, { forceRecompute: true });
+                if (context.retile + 1 === this.#retileRevision(ws)) context.retile++;
             }
-            return false;
-        });
-        const reassert = (delay) => Mainloop.timeout_add(delay, () => {
+        }, 'activation');
+        const reassert = (delay) => this.#later(delay, () => {
+            if (!this.#activationContextCurrent(context, ws)) return;
             try {
                 if (!this.#focusWindow() && w && !wu.isMinimized(w)) {
-                    this.#markEngineActivation(k);
+                    this.#markEngineActivation(k, false);
                     const now = global.get_current_time ? global.get_current_time() : 0;
                     if (typeof w.activate === 'function') w.activate(now);
                     else w.focus(now);
                 }
             } catch (e) {}
-            return false;
-        });
+        }, 'activation');
         reassert(600);
         reassert(1200);
     }
@@ -2524,10 +2823,10 @@ class Engine {
     // Re-check the flag twice; if the window is back, reconcile + stand it in
     // as the activation target and re-flow the strip.
     #armEngineMinRecheck(k) {
-        this.#engineMinRecheckTimers = Object.create(null);
-        if (this.#engineMinRecheckTimers[k]) return;
+        k = String(k);
+        if (this.#engineMinRecheckTimers[k] || this.#engineMinRecheckTimers[`${k}:second`]) return;
         const probe = (delay) => {
-            this.#engineMinRecheckTimers[k] = Mainloop.timeout_add(delay, () => {
+            this.#engineMinRecheckTimers[k] = this.#later(delay, () => {
                 delete this.#engineMinRecheckTimers[k];
                 try {
                     const all = wu.listAllMetaWindows() || [];
@@ -2548,18 +2847,15 @@ class Engine {
                         break;
                     }
                 } catch (e) {}
-                return false;
-            });
+            }, 'recheck');
         };
         probe(400);
-        // Second look only if the first probe found nothing yet (the timer was
-        // cleared above, so re-arm from the delayed slot).
-        Mainloop.timeout_add(700, () => {
-            if (!this.#engineMinRecheckTimers[k] && this.#engineMinimizedKeys.has(String(k))) {
-                probe(400);
-            }
-            return false;
-        });
+        // Keep the second probe registered too; resetting the whole map here
+        // used to orphan the first timer and permit duplicate restore retiles.
+        this.#engineMinRecheckTimers[`${k}:second`] = this.#later(700, () => {
+            delete this.#engineMinRecheckTimers[`${k}:second`];
+            if (!this.#engineMinRecheckTimers[k] && this.#engineMinimizedKeys.has(k)) probe(400);
+        }, 'recheck');
     }
 
     // Engine-minimized windows that left their strip (restored elsewhere, moved,
@@ -2571,8 +2867,15 @@ class Engine {
             for (const cand of all) {
                 if (String(this.#windowKey(cand)) === k) { w = cand; break; }
             }
+            if (w && this.#restoringEngineMinimizedKeys.has(k)) {
+                // This is our own asynchronous restore, not an external
+                // restore. Finish it without scheduling a competing retile.
+                if (!wu.isMinimized(w)) this.#restoreEngineMinimized(k, w);
+                continue;
+            }
             if (!w || !wu.isMinimized(w)) {
                 this.#engineMinimizedKeys.delete(k);
+                this.#restoringEngineMinimizedKeys.delete(k);
                 this.#ghosts.destroy(k);
                 // v0.750: EXTERNAL restore (taskbar click, wmctrl, a panel
                 // action that un-minimizes without our focus path): the
@@ -2895,21 +3198,23 @@ class Engine {
             // re-asserts cover the same focus-drop-to-stage race (see
             // #focusNeighborPointer).
             const w = t.w;
-            Mainloop.timeout_add(150, () => {
-                this.#markEngineActivation(t.key);
+            const context = this.#activationContext(ws);
+            this.#later(150, () => {
+                if (!this.#activationContextCurrent(context, ws)) return;
+                this.#markEngineActivation(t.key, false);
                 try { w.focus(global.get_current_time ? global.get_current_time() : Date.now()); } catch (e) {}
                 this.#retileWorkspaceNow(ws, { forceRecompute: true });
-                return false;
-            });
-            const reassert = (delay) => Mainloop.timeout_add(delay, () => {
+                if (context.retile + 1 === this.#retileRevision(ws)) context.retile++;
+            }, 'activation');
+            const reassert = (delay) => this.#later(delay, () => {
+                if (!this.#activationContextCurrent(context, ws)) return;
                 try {
                     if (!this.#focusWindow() && w && !wu.isMinimized(w)) {
-                        this.#markEngineActivation(t.key);
+                        this.#markEngineActivation(t.key, false);
                         w.focus(global.get_current_time ? global.get_current_time() : Date.now());
                     }
                 } catch (e) {}
-                return false;
-            });
+            }, 'activation');
             reassert(600);
             reassert(1200);
             return true;
@@ -3124,7 +3429,7 @@ class Engine {
             // actually moved and this window is still focused.
             const preRect = { x: r.x, y: r.y, width: r.width, height: r.height };
             const key = String(p.key);
-            Mainloop.timeout_add(PTR_TRANSITION_DELAY_MS, () => {
+            this.#later(PTR_TRANSITION_DELAY_MS, () => {
                 try {
                     const fw = this.#focusWindow();
                     if (!fw || String(this.#windowKey(fw)) !== key) return false;
@@ -3148,7 +3453,7 @@ class Engine {
                     }
                 } catch (e) {}
                 return false;
-            });
+            }, 'pointer');
         } catch (e) {}
     }
 
@@ -3181,16 +3486,18 @@ class Engine {
             // first — verified against plain X map+activate timing, which
             // only stops sticking with no gap at all.
             const w = t.w;
-            Mainloop.timeout_add(150, () => {
-                this.#markEngineActivation(t.key);
+            const context = this.#activationContext(ws);
+            this.#later(150, () => {
+                if (!this.#activationContextCurrent(context, ws)) return;
+                this.#markEngineActivation(t.key, false);
                 try {
                     const now = global.get_current_time ? global.get_current_time() : 0;
                     if (typeof w.activate === 'function') w.activate(now);
                     else w.focus(now);
                 } catch (e) {}
                 this.#retileWorkspaceNow(ws, { forceRecompute: true });
-                return false;
-            });
+                if (context.retile + 1 === this.#retileRevision(ws)) context.retile++;
+            }, 'activation');
             // The forced retile re-ghosts (minimizes) off-view strip windows,
             // and Muffin can drop focus to the stage while processing the
             // unminimize + those minimizes together (observed: focus was the
@@ -3199,17 +3506,17 @@ class Engine {
             // Super+Left/Right stalled one step later each time). Re-assert
             // while focus is null and the target is still live: a real user
             // focus (any window focused) is never overridden.
-            const reassert = (delay) => Mainloop.timeout_add(delay, () => {
+            const reassert = (delay) => this.#later(delay, () => {
+                if (!this.#activationContextCurrent(context, ws)) return;
                 try {
                     if (!this.#focusWindow() && w && !wu.isMinimized(w)) {
-                        this.#markEngineActivation(t.key);
+                        this.#markEngineActivation(t.key, false);
                         const now = global.get_current_time ? global.get_current_time() : 0;
                         if (typeof w.activate === 'function') w.activate(now);
                         else w.focus(now);
                     }
                 } catch (e) {}
-                return false;
-            });
+            }, 'activation');
             reassert(600);
             reassert(1200);
         } else {
@@ -3221,7 +3528,7 @@ class Engine {
         }
 
         const key = String(t.key);
-        Mainloop.timeout_add(PTR_TRANSITION_DELAY_MS, () => {
+        this.#later(PTR_TRANSITION_DELAY_MS, () => {
             try {
                 // Transition only while this window is still focused — the
                 // user may have grabbed the mouse or focused something else.
@@ -3247,7 +3554,7 @@ class Engine {
                 }
             } catch (e) {}
             return false;
-        });
+        }, 'pointer');
         return true;
     }
 
@@ -3475,57 +3782,135 @@ class Engine {
 
     #resetLayout(ws) {
         this.#logEv(`reset-layout ws=${ws}`);
+        // Capture the pending activation target BEFORE the invalidation sweep
+        // below clears it: when focus cannot be attributed it is the only
+        // remaining signal for which monitor the reset belongs to.
+        const pendingTarget = this.#activeTargetKey();
+        // Invalidate every delayed intent before changing state. In
+        // particular, an old ghost/neighbor activation must not retile the
+        // freshly reset strip or restore a stale activation target.
+        this.#activationSequence++;
+        this.#clearActivationTarget();
+        this.#lastActivateInputAt = 0;
+        this.#tabSwitchPendingUntil = 0;
+        this.#tabSwitchTargetKey = null;
+        this.#pendingClickActivation = null;
+        this.#cancelEngineMinRechecks();
+        this.#cancelRestoreFollowups();
+        for (const group of ['activation', 'recheck', 'pointer', 'startup', 'reset'])
+            this.#cancelTimerGroup(group);
+        this.#cancelScheduledRetile(ws);
+        this.#clearUntrustedFrames();
+
+        // v0.761: SCOPED RESET. Shift+Super+R clears the arrangement of the
+        // FOCUSED window's monitor only — its widths, pins, coords, settled
+        // slots and pan memory. Other monitors keep their widths/pins/coords
+        // untouched (user decision: reset must not reach across monitors).
+        // order/orderIdent stay preserved everywhere, as before.
+        // Focus attribution chain: (1) the focused window when it lives on
+        // this workspace; (2) the pending activation target, when it resolves
+        // on this workspace (a click can mark a window while Muffin still
+        // reports the previous focus); (3) otherwise fall back to the legacy
+        // all-monitors sweep — when focus cannot be attributed there is no
+        // signal for WHICH monitor the user meant, and over-clearing beats
+        // silently leaving a broken strip.
+        let focusMon = null;
+        const fw = this.#focusWindow();
+        if (fw) {
+            try { if (this.#wsIndex(fw) === ws) focusMon = this.#monIndex(fw); } catch (e) {}
+        }
+        if (focusMon === null && pendingTarget) {
+            for (const w of wu.listAllMetaWindows() || []) {
+                try {
+                    if (String(this.#windowKey(w)) !== pendingTarget) continue;
+                    if (this.#wsIndex(w) === ws) { focusMon = this.#monIndex(w); break; }
+                } catch (e) {}
+            }
+        }
+        const scoped = focusMon !== null;
+
         const nMon = global.display.get_n_monitors();
         const st = this.#wsState(ws, true);
-        if (st && st.sides && st.sides['0'] && st.sides['0'].monitors) {
-            for (const mk in st.sides['0'].monitors) {
-                const mon = st.sides['0'].monitors[mk];
-                if (!mon) continue;
-                mon.order = null;
-                mon.orderIdent = null;
-                mon.settledOrder = null; // v0.753: reset clears the settled order too
+        if (st && st.sides) {
+            const clearArrangement = (mon) => {
+                if (!mon || typeof mon !== 'object') return;
+                // The user's strip order is arrangement memory too, but it is
+                // explicitly preserved across Shift+Super+R. Everything else
+                // that can pin a width, coordinate, settled slot or old pan is
+                // cleared, including entries for monitors no longer connected.
+                mon.settledOrder = null;
                 mon.widths = Object.create(null);
-                mon.autoWidths = []; // v0.750: provenance table goes with the widths
-                mon.pin = null; // v0.723: reset clears the manual-reposition pin
-                mon.coords = Object.create(null); // v0.727: and the coords table
-            }
-        }
-        // v0.743: bring engine-minimized strip windows back. A reset is run
-        // when the arrangement is broken — typically hidden windows plus
-        // ghosts of copied edge rects. Their frames are park LIES (Muffin
-        // restores the frame #minimizeEngineWindow snapped onto), so mark
-        // them untrusted: the planner's width fallback and the park-width
-        // stamp both skip them until a delayed retile has re-placed them
-        // from an even share. Ghosts go with the minimize.
-        if (this.#engineMinimizedKeys.size) {
-            if (!this.#untrustedFrameKeys) this.#untrustedFrameKeys = new Set();
-            for (const w of wu.listAllMetaWindows() || []) {
-                let k = null;
-                try { k = String(this.#windowKey(w)); } catch (e) {}
-                if (!k || !this.#engineMinimizedKeys.has(k)) continue;
-                this.#engineMinimizedKeys.delete(k);
-                this.#untrustedFrameKeys.add(k);
-                if (wu.isMinimized(w)) {
-                    this.#suppressGeomUntilByKey[k] = Date.now() + SUPPRESS_MS * 3;
-                    try { w.unminimize(); } catch (e) {}
+                mon.autoWidths = [];
+                mon.pin = null;
+                mon.coords = Object.create(null);
+                // Per-monitor scrolling preference and order/orderIdent are
+                // deliberately preserved.
+            };
+            const primary = st.sides['0'];
+            if (primary) {
+                const monitors = primary.monitors || (primary.monitors = Object.create(null));
+                if (scoped) {
+                    clearArrangement(this.#monState(ws, focusMon, true));
+                } else {
+                    const monitorKeys = new Set();
+                    for (let i = 0; i < nMon; i++) monitorKeys.add(String(i));
+                    for (const mk of Object.keys(monitors)) {
+                        const i = Number(mk);
+                        if (Number.isInteger(i) && i >= 0) monitorKeys.add(String(i));
+                    }
+                    for (const mk of monitorKeys) clearArrangement(this.#monState(ws, Number(mk), true));
                 }
             }
-            if (this.#ghosts) this.#ghosts.destroyAll();
-            const untrusted = this.#untrustedFrameKeys;
-            Mainloop.timeout_add(600, () => {
-                // The forced retile below has snapToRect'd every window onto
-                // its plan; by now the frames are honest again.
-                if (this.#untrustedFrameKeys === untrusted) this.#untrustedFrameKeys = null;
-                return false;
-            });
+            // Sideviews can retain monitors that are not in side "0". Clear
+            // the focused monitor there too (scoped), or every monitor
+            // (unattributable-focus fallback), not just the runtime side.
+            for (const [sideKey, side] of Object.entries(st.sides)) {
+                if (sideKey === '0' || !side || !side.monitors || typeof side.monitors !== 'object') continue;
+                for (const [mk, mon] of Object.entries(side.monitors)) {
+                    if (scoped && Number(mk) !== focusMon) continue;
+                    clearArrangement(mon);
+                }
+            }
         }
+
+        // Bring engine-minimized strip windows back without dropping their
+        // membership before Muffin finishes the asynchronous unmap->map hop.
+        // Their old frames remain untrusted until the reset plan replaces them.
+        const restored = new Set();
+        for (const w of wu.listAllMetaWindows() || []) {
+            let k = null;
+            try { k = String(this.#windowKey(w)); } catch (e) {}
+            if (!k || (!this.#engineMinimizedKeys.has(k) && !this.#restoringEngineMinimizedKeys.has(k))) continue;
+            restored.add(k);
+            this.#markUntrustedFrame(k, 600, 'reset');
+            this.#restoreEngineMinimized(k, w);
+        }
+        for (const k of Array.from(this.#engineMinimizedKeys)) {
+            if (restored.has(k)) continue;
+            this.#engineMinimizedKeys.delete(k);
+            this.#restoringEngineMinimizedKeys.delete(k);
+        }
+        if (this.#ghosts) this.#ghosts.destroyAll();
+
         delete this.#lastLayout[String(ws)];
-        delete this.#scrollOffsets[String(ws)];
+        if (scoped) {
+            // Pan memory is per-monitor (#scrollOffsets: ws -> mon -> offset):
+            // drop ONLY the reset monitor's entry, keep the others.
+            if (this.#scrollOffsets[String(ws)]) delete this.#scrollOffsets[String(ws)][String(focusMon)];
+        } else {
+            delete this.#scrollOffsets[String(ws)];
+        }
         this.#save('workspace-reset');
         // v0.760: the pan memory just went with #scrollOffsets — tell the
         // planner its prevOffset is a ghost so the focus-hold pass stands down
         // (it would otherwise pin the strip to offset 0 and strand the focus).
-        this.#retileWorkspaceNow(ws, { forceRecompute: true, rebuildWidths: true, untrustedPrevOffset: true });
+        // v0.761: a SCOPED reset rebuilds ONLY the reset monitor's widths;
+        // untouched monitors keep their engine stamps and layouts (they do get
+        // one re-pan from the shared forceRecompute — their pan entries are
+        // rewritten by the retile — but no state is cleared).
+        this.#retileWorkspaceNow(ws, scoped
+            ? { forceRecompute: true, rebuildMonitors: new Set([focusMon]), untrustedPrevOffset: true }
+            : { forceRecompute: true, rebuildWidths: true, untrustedPrevOffset: true });
         return true;
     }
 
@@ -3548,7 +3933,7 @@ class Engine {
         const raw = snap.realizedByKey;
         if (!raw) return out;
         for (const k of snap.stripKeys) {
-            if (this.#engineMinimizedKeys.has(k)) continue;
+            if (this.#engineMinimizedKeys.has(k) || this.#restoringEngineMinimizedKeys.has(k)) continue;
             if (this.#untrustedFrameKeys && this.#untrustedFrameKeys.has(k)) continue;
             const r = raw[k];
             if (r && Number.isFinite(r.width) && r.width > 0) out[k] = r;
@@ -3574,7 +3959,7 @@ class Engine {
             const cur = st.widths[k];
             if (cur === undefined || !Number.isFinite(Number(cur))) continue;
             if (auto.indexOf(k) < 0) continue; // USER stamp — authoritative
-            if (this.#engineMinimizedKeys.has(k)) continue;
+            if (this.#engineMinimizedKeys.has(k) || this.#restoringEngineMinimizedKeys.has(k)) continue;
             if (this.#untrustedFrameKeys && this.#untrustedFrameKeys.has(k)) continue;
             const w = snap.winByKey[k];
             if (!w || wu.isMinimized(w)) continue;
@@ -3701,7 +4086,7 @@ class Engine {
             schema: 'hyprmon.external.status.v1',
             ts: Date.now(),
             activeWorkspace: ws + 1,
-            outerGapPx: Math.max(0, Math.floor(this.#sdNum('outerGap', 18))),
+            outerGapPx: Math.max(0, Math.floor(this.#sdNum('outerGap', 0))),
             ghosts: this.#ghosts ? this.#ghosts.count : 0,
             engineMinimized: Array.from(this.#engineMinimizedKeys),
             active: this.#workspaceStatusSummary(ws),

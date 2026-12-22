@@ -353,6 +353,386 @@ function packCollapseParked(o) {
     return { ok: true, rects, offset: off, lanes, collapsed: Array.from(parkSet) };
 }
 
+// Canonical scrolling-band contract. This is deliberately separate from the
+// legacy overflow solver: the legacy solver reserves ghost space from an
+// index-based prediction, then changes widths again for minSlice/park collapse.
+// The band solver instead solves the budget and the final pan together, and
+// derives slivers from the resulting virtual intersections.
+function computeBandContractLayout(o) {
+    const keys = Array.isArray(o.winKeys) ? o.winKeys : [];
+    const n = keys.length;
+    const wa = o.workArea;
+    const out = {
+        rectByKey: Object.create(null), keysInOrder: [], offset: 0,
+        offscreenKeys: [], crossingKeys: [],
+        parkSideByKey: Object.create(null),
+        ghostLaneByKey: Object.create(null), collapsedKeys: [],
+        ghostSideByKey: Object.create(null),
+    };
+    if (!n || !wa) {
+        out.bandContract = true;
+        return out;
+    }
+
+    const colsRaw = Math.floor(Number(o.columns) || 2);
+    const cols = Math.max(1, Math.min(8, colsRaw));
+    const visible = Math.min(cols, n);
+    const minW = Math.max(40, Math.floor(Number(o.minWidth) || 40));
+    const innerGap = Math.max(0, Math.floor(Number(o.innerGap) || 0));
+    const gapHalfA = Math.floor(innerGap / 2);
+    const ghostW = Math.max(8, Math.min(Math.floor(wa.width), Math.floor(Number(o.ghostSliverPx) || 18)));
+    const waR = wa.x + wa.width;
+    const overrides = (o.widthOverrides && typeof o.widthOverrides === 'object') ? o.widthOverrides : null;
+    const soft = new Set();
+    if (Array.isArray(o.softWidthKeys)) {
+        for (const k of o.softWidthKeys) if (k !== null && k !== undefined && k !== '') soft.add(String(k));
+    }
+    const overrideWidth = (j) => {
+        const w = Math.floor(Number(overrides ? overrides[String(keys[j])] : 0));
+        return Number.isFinite(w) && w > 0 ? Math.max(minW, w) : 0;
+    };
+    const rawFi = o.focusIndex;
+    const fi = (rawFi === null || rawFi === undefined || rawFi === '') ? NaN : Math.floor(Number(rawFi));
+    const focusFits = Number.isFinite(fi) && fi >= 0 && fi < n;
+    const prevOff = Math.floor(Number(o.prevOffset) || 0);
+    const maxOffIdx = Math.max(0, n - visible);
+    const allowGhosts = n > visible;
+
+    // Build complete candidate plans. `reserveSides` is a budget hypothesis,
+    // never a prediction of the visible ghosts: the returned sides always come
+    // from the final virtual intersections, and selection prefers a plan whose
+    // actual intersections consume exactly that budget. There is no second
+    // minSlice shrink pass. Offset modes let a consistent existing pan win;
+    // explicit boundaries are only a fallback for a degenerate pan.
+    const makePlan = (reserveSides, order, roundingMode, offsetMode, startIndex) => {
+        const visEnd = Math.min(n, startIndex + visible);
+        let fixedVisible = 0;
+        let unfixedVisible = 0;
+        for (let j = startIndex; j < visEnd; j++) {
+            const k = String(keys[j]);
+            const pinned = !soft.has(k) && overrideWidth(j);
+            if (pinned) fixedVisible += pinned;
+            else unfixedVisible++;
+        }
+        const reserve = allowGhosts ? ghostSideReservePx(reserveSides, ghostW, gapHalfA) : 0;
+        const available = wa.width - fixedVisible - reserve;
+        const base = unfixedVisible > 0
+            ? Math.max(minW, Math.floor(available / unfixedVisible))
+            : Math.max(minW, Math.floor(wa.width / Math.max(1, visible)));
+        const widths = new Array(n);
+        for (let j = 0; j < n; j++) {
+            const k = String(keys[j]);
+            widths[j] = soft.has(k) ? base : (overrideWidth(j) || base);
+        }
+        // Distribute rounding as part of each candidate. Global modes provide
+        // deterministic defaults; visible modes make the two strip-end budgets
+        // exact even when the spare pixel belongs to a different strip slot.
+        // The final pan, not the focus index, selects among these candidates.
+        if (unfixedVisible > 0 && available >= unfixedVisible * minW) {
+            let remainder = available - base * unfixedVisible;
+            const unfixed = [];
+            const visibleUnfixed = [];
+            for (let j = 0; j < n; j++) {
+                const k = String(keys[j]);
+                if (!soft.has(k) && overrideWidth(j)) continue;
+                unfixed.push(j);
+                if (j >= startIndex && j < visEnd) visibleUnfixed.push(j);
+            }
+            const bumped = new Set();
+            const bump = (j) => {
+                if (j === undefined || bumped.has(j) || remainder <= 0) return;
+                widths[j] = base + 1;
+                bumped.add(j);
+                remainder--;
+            };
+            const distribute = (indices, mode) => {
+                let ordered = indices.slice();
+                if (mode === 'end') ordered.reverse();
+                if (mode === 'middle') {
+                    ordered.sort((a, b) => {
+                        const da = Math.abs(a - (n - 1) / 2);
+                        const db = Math.abs(b - (n - 1) / 2);
+                        return da - db || a - b;
+                    });
+                }
+                for (const j of ordered) bump(j);
+            };
+            const visibleMode = roundingMode.indexOf('visible') === 0;
+            const mode = visibleMode ? roundingMode.slice(7).toLowerCase() : roundingMode;
+            distribute(visibleMode ? visibleUnfixed : unfixed, mode || 'start');
+        }
+
+        const cum = new Array(n + 1).fill(0);
+        for (let j = 0; j < n; j++) cum[j + 1] = cum[j] + widths[j];
+        const total = cum[n];
+        const maxOffset = Math.max(0, total - wa.width);
+        let offset;
+        if (offsetMode === 'left') {
+            offset = 0;
+        } else if (offsetMode === 'right') {
+            offset = maxOffset;
+        } else if (offsetMode === 'requested') {
+            offset = _clamp(prevOff, 0, maxOffset);
+        } else if (focusFits && widths[fi] <= wa.width) {
+            const lo = cum[fi + 1] - wa.width;
+            const hi = cum[fi];
+            offset = _clamp(_clamp(prevOff, lo, hi), 0, maxOffset);
+        } else if (focusFits) {
+            offset = _clamp(cum[fi], 0, maxOffset);
+        } else {
+            offset = _clamp(prevOff, 0, maxOffset);
+        }
+
+        const cells = new Array(n);
+        for (let j = 0; j < n; j++) {
+            cells[j] = {
+                x: wa.x + cum[j] - offset,
+                y: wa.y,
+                width: widths[j],
+                height: wa.height,
+            };
+        }
+        const crossing = [];
+        const offscreen = [];
+        const left = [];
+        const right = [];
+        let firstFullIndex = -1;
+        let firstVisibleIndex = -1;
+        const focusKey = focusFits ? String(keys[fi]) : null;
+        for (let j = 0; j < n; j++) {
+            const k = String(keys[j]);
+            const r = cells[j];
+            const intersects = r.x < waR && r.x + r.width > wa.x
+                && r.y < wa.y + wa.height && r.y + r.height > wa.y;
+            if (!intersects) {
+                offscreen.push(k);
+                continue;
+            }
+            if (firstVisibleIndex < 0) firstVisibleIndex = j;
+            const fullyInside = r.x >= wa.x - 1 && r.x + r.width <= waR + 1
+                && r.y >= wa.y - 1 && r.y + r.height <= wa.y + wa.height + 1;
+            if (fullyInside) {
+                if (firstFullIndex < 0) firstFullIndex = j;
+                continue;
+            }
+            crossing.push(k);
+            const cutLeft = r.x < wa.x;
+            const cutRight = r.x + r.width > waR;
+            if (cutLeft && !cutRight) left.push({ key: k, cell: r });
+            else if (cutRight && !cutLeft) right.push({ key: k, cell: r });
+            else if (cutLeft && cutRight) {
+                // An oversized non-focused pin has two cut edges but can have
+                // only one marker. Keep the side nearest its center.
+                if (r.x + r.width / 2 < wa.x + wa.width / 2) left.push({ key: k, cell: r });
+                else right.push({ key: k, cell: r });
+            }
+        }
+        // At most one clickable sliver per band edge. If unusual pinned widths
+        // make several cells cross the same edge, mark the nearest one.
+        left.sort((a, b) => (b.cell.x + b.cell.width) - (a.cell.x + a.cell.width));
+        right.sort((a, b) => a.cell.x - b.cell.x);
+        const ghostSide = Object.create(null);
+        const ghostLane = Object.create(null);
+        const leftMarker = left.find(item => item.key !== focusKey);
+        const rightMarker = right.find(item => item.key !== focusKey);
+        if (leftMarker) ghostSide[leftMarker.key] = 'left';
+        if (rightMarker) ghostSide[rightMarker.key] = 'right';
+        for (const k of Object.keys(ghostSide)) {
+            const side = ghostSide[k];
+            ghostLane[k] = {
+                x: side === 'left' ? wa.x : waR - ghostW,
+                y: wa.y,
+                width: ghostW,
+                height: wa.height,
+            };
+        }
+        // Budget analysis must not depend on which window has focus.  Keep
+        // the geometric sides even when the focused slot is crossing; final
+        // ghost assignment below still excludes that slot from minimization.
+        const geometryGhostSides = [];
+        if (left.length) geometryGhostSides.push('left');
+        if (right.length) geometryGhostSides.push('right');
+        geometryGhostSides.sort();
+        const actualSides = geometryGhostSides.length;
+        // Score exact lane-to-frame seams without using them to move the pan.
+        // This distinguishes an aligned two-sliver plan from an arbitrary pan
+        // with the same ghost topology, while leaving pinned overflow usable.
+        const frameRects = cells.map(cell => applyInnerGapsToRect(cell, wa, innerGap));
+        const seamScoreBySide = { left: 0, right: 0 };
+        for (const side of ['left', 'right']) {
+            const lane = side === 'left'
+                ? { x: wa.x, width: ghostW }
+                : { x: waR - ghostW, width: ghostW };
+            let seam = null;
+            if (side === 'left') {
+                let nearest = null;
+                for (const r of frameRects) {
+                    if (r.x >= lane.x + lane.width - 1
+                        && (nearest === null || r.x < nearest.x)) nearest = r;
+                }
+                if (nearest) seam = nearest.x - (lane.x + lane.width);
+            } else {
+                let nearest = null;
+                for (const r of frameRects) {
+                    if (r.x + r.width <= lane.x + 1
+                        && (nearest === null || r.x + r.width > nearest.x + nearest.width)) nearest = r;
+                }
+                if (nearest) seam = lane.x - (nearest.x + nearest.width);
+            }
+            if (seam === innerGap) seamScoreBySide[side] = 1;
+        }
+        const focusCell = focusFits ? cells[fi] : null;
+        const focusOK = !focusCell || widths[fi] > wa.width
+            || (focusCell.x >= wa.x - 1 && focusCell.x + focusCell.width <= waR + 1);
+        const visiblePinned = cells.some((r, j) => {
+            const k = String(keys[j]);
+            return !soft.has(k) && overrideWidth(j) && r.x < waR && r.x + r.width > wa.x;
+        });
+        // A budget is for a page of columns, not for whichever window happens
+        // to have focus.  Only accept the hypothesis whose page starts at the
+        // first fully visible slot (or at the first intersecting slot when no
+        // slot is fully visible).  Without this alignment, a later page can
+        // win at offset 0 and make the same final pan depend on focus.
+        const budgetAnchor = firstFullIndex >= 0 ? firstFullIndex : firstVisibleIndex;
+        const expectedStartIndex = _clamp(budgetAnchor < 0 ? 0 : budgetAnchor, 0, maxOffIdx);
+        const candidate = {
+            order, startIndex, expectedStartIndex, reserveSides, widths, offset, maxOffset, actualSides, geometryGhostSides, focusOK, visiblePinned,
+            cells, crossing, offscreen, ghostSide, ghostLane,
+            offsetMode, seamScoreBySide,
+            seamScore: seamScoreBySide.left + seamScoreBySide.right,
+        };
+        return candidate;
+    };
+
+    // Try zero, one, and two actual edge lanes. Rounding and offset are
+    // candidate inputs, not post-pass corrections: a requested pan is kept
+    // whenever its final intersections match the reserved budget. Boundary
+    // candidates are considered only when no such pan plan is consistent.
+    const counts = allowGhosts ? [0, 1, 2] : [0];
+    const roundingModes = allowGhosts
+        ? ['middle', 'start', 'end', 'visibleStart', 'visibleEnd', 'visibleMiddle']
+        : ['start'];
+    const offsetModes = ['anchor', 'requested', 'left', 'right'];
+    const plans = [];
+    for (let startIndex = 0; startIndex <= maxOffIdx; startIndex++) {
+        for (const c of counts) {
+            for (let order = 0; order < roundingModes.length; order++) {
+                for (const offsetMode of offsetModes) {
+                    plans.push(makePlan(c, order, roundingModes[order], offsetMode, startIndex));
+                }
+            }
+        }
+    }
+    const alignedPlans = plans.filter(p => p.startIndex === p.expectedStartIndex);
+    const endOK = (p) => {
+        if (!allowGhosts || p.maxOffset <= 0) return true;
+        if (p.offset === 0) return p.geometryGhostSides.includes('right');
+        if (p.offset === p.maxOffset) return p.geometryGhostSides.includes('left');
+        return true;
+    };
+    const boundarySide = (p) => {
+        if (p.offset === 0) return 'left';
+        if (p.offset === p.maxOffset) return 'right';
+        return null;
+    };
+    const comparePlans = (a, b) => {
+        // At the same strip end, an exact opposite-lane seam outranks a
+        // one-pixel difference in where that end was clamped. Elsewhere the
+        // requested pan wins first; seam scoring only breaks equal-pan ties.
+        const aEnd = boundarySide(a), bEnd = boundarySide(b);
+        if (aEnd && aEnd === bEnd) {
+            const needed = aEnd === 'left' ? 'right' : 'left';
+            const aOK = a.seamScoreBySide[needed] === 1;
+            const bOK = b.seamScoreBySide[needed] === 1;
+            if (aOK !== bOK) return aOK ? -1 : 1;
+        }
+        const ap = Math.abs(a.offset - prevOff);
+        const bp = Math.abs(b.offset - prevOff);
+        if (ap !== bp) return ap - bp;
+        if (a.seamScore !== b.seamScore) return b.seamScore - a.seamScore;
+        if (a.actualSides !== b.actualSides) return b.actualSides - a.actualSides;
+        if (a.order !== b.order) return a.order - b.order;
+        return a.startIndex - b.startIndex;
+    };
+    const budgetConsistent = alignedPlans.filter(p => p.actualSides === p.reserveSides && endOK(p));
+    let referencePool = budgetConsistent.filter(p => p.offsetMode === 'requested');
+    if (!referencePool.length) referencePool = budgetConsistent.filter(p => p.offsetMode === 'left' || p.offsetMode === 'right');
+    if (!referencePool.length) referencePool = budgetConsistent;
+    referencePool.sort(comparePlans);
+    const reference = referencePool[0] || null;
+    let pool = [];
+    if (reference) {
+        // Select the width budget at the requested pan without consulting
+        // focus.  Focus may change the pan afterwards, but must not silently
+        // choose a different set of widths for that same pan.
+        // The reference pan establishes the page and reserve budget.  Rounding
+        // remains a candidate input: at a strip end the exact seam variant can
+        // win without changing the underlying budget or snapping the pan.
+        // Once that budget is fixed, focus panning may move to a different
+        // visible page; requiring the old page alignment again would make
+        // focus reveal impossible.
+        // Freeze the reference's complete width budget, including its
+        // deterministic rounding distribution.  Otherwise a focusOK filter can
+        // select a different rounding mode (and therefore different widths)
+        // even though the requested pan and reserve hypothesis are identical.
+        // Focus is allowed to choose another offset mode for this one budget;
+        // it must not re-solve widths or the geometric edge-lane hypothesis.
+        const budgetPlans = plans.filter(p => p.startIndex === reference.startIndex
+            && p.reserveSides === reference.reserveSides && p.order === reference.order);
+        const focusConsistent = budgetPlans.filter(p => p.focusOK && p.actualSides === p.reserveSides && endOK(p));
+        const focusPan = focusConsistent.filter(p => p.offsetMode === 'anchor' || p.offsetMode === 'requested');
+        pool = focusPan.length ? focusPan : focusConsistent;
+        if (!pool.length) pool = budgetPlans.filter(p => p.focusOK && p.actualSides === p.reserveSides);
+        if (!pool.length) pool = budgetPlans.filter(p => p.focusOK && endOK(p));
+        if (!pool.length) pool = budgetPlans.filter(p => p.focusOK);
+        if (!pool.length) pool = budgetPlans.slice();
+    } else {
+        const consistent = alignedPlans.filter(p => p.focusOK && p.actualSides === p.reserveSides && endOK(p));
+        const panPlans = consistent.filter(p => p.offsetMode === 'anchor' || p.offsetMode === 'requested');
+        pool = panPlans.length ? panPlans : consistent;
+        if (!pool.length) pool = alignedPlans.filter(p => p.focusOK && p.actualSides === p.reserveSides);
+        if (!pool.length) pool = alignedPlans.filter(p => p.focusOK && endOK(p));
+        if (!pool.length) pool = alignedPlans.filter(p => p.focusOK);
+        if (!pool.length) pool = alignedPlans.slice();
+        if (!pool.length) pool = plans.filter(p => p.focusOK);
+        if (!pool.length) pool = plans.slice();
+    }
+    if (allowGhosts) {
+        const withGhosts = pool.filter(p => p.actualSides > 0);
+        if (withGhosts.length) pool = withGhosts;
+    }
+    pool.sort(comparePlans);
+    const chosen = pool[0];
+    out.bandContract = true;
+    out.offset = chosen.offset;
+    out.bandWidths = chosen.widths.slice();
+    out.bandReserveSides = chosen.reserveSides;
+    out.bandGhostSides = [];
+    out.bandCellRectByKey = Object.create(null);
+    for (let j = 0; j < n; j++) {
+        const k = String(keys[j]);
+        out.keysInOrder.push(k);
+        out.bandCellRectByKey[k] = chosen.cells[j];
+        out.rectByKey[k] = applyInnerGapsToRect(chosen.cells[j], wa, innerGap);
+    }
+    out.crossingKeys = chosen.crossing.slice();
+    out.offscreenKeys = chosen.offscreen.slice();
+    for (const k of Object.keys(chosen.ghostSide)) {
+        const side = chosen.ghostSide[k];
+        out.ghostSideByKey[k] = side;
+        out.parkSideByKey[k] = side;
+        out.ghostLaneByKey[k] = chosen.ghostLane[k];
+        out.bandGhostSides.push(side);
+    }
+    out.bandGhostSides.sort();
+    out.bandSignature = JSON.stringify({
+        offset: chosen.offset,
+        widths: chosen.widths,
+        ghosts: Object.keys(chosen.ghostSide).sort().map(k => [k, chosen.ghostSide[k]]),
+    });
+    return out;
+}
+
 function computeScrollLayout(opts) {
     const o = (opts && typeof opts === 'object') ? opts : Object.create(null);
     const keys = Array.isArray(o.winKeys) ? o.winKeys : [];
@@ -367,6 +747,7 @@ function computeScrollLayout(opts) {
         ghostLaneByKey: Object.create(null), collapsedKeys: [],
     };
     if (!n || !wa) return out;
+    if (o.bandContract) return computeBandContractLayout(o);
 
     const colsRaw = Math.floor(Number(o.columns) || 2);
     const cols = Math.max(1, Math.min(8, colsRaw));

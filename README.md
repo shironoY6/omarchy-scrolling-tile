@@ -71,7 +71,7 @@ Key bindings can also be changed in the extension's settings dialog.
 | Open a terminal, tiled into the strip | `Super+Return` |
 | Toggle tiling / gaps (this workspace) | `Super+T` / `Super+G` |
 | Force re-tile | `Shift+Super+T` |
-| Reset strip order and widths | `Shift+Super+R` |
+| Reset the focused monitor's strip (order preserved) | `Shift+Super+R` |
 | Toggle float / defloat all | `Super+V` / `Shift+Super+V` |
 | Show engine status (notification) | `Shift+Super+S` |
 
@@ -139,7 +139,7 @@ Configure dialog (Cinnamon → Preferences → Extensions → Configure):
 
 Shipped defaults: tiling & scrolling on for new workspaces/monitors, 2
 visible columns, 90 px reveal-edge shrink limit, 72 px activation sliver,
-18 px ghost marker, 18 px outer/inner gaps, 8 px resize step, 120 px minimum
+18 px ghost marker, no outer gap, 18 px inner gaps, 8 px resize step, 120 px minimum
 tile, `gnome-terminal`, force-floating rules empty, off-screen minimize +
 ghosts on, debug re-tile log off. The computed default window widths reserve
 room for the ghost lanes, so a ghost fits with a full 18 px seam to its

@@ -53,8 +53,8 @@
   "outerGap": {
     "type": "spinbutton",
     "description": "Outer gap (px) — distance from screen edge",
-    "tooltip": "Applied between the usable work area (panels excluded) and the tiled window region.",
-    "default": 18,
+    "tooltip": "Applied between the usable work area (panels excluded) and the tiled window region. The band contract uses no outer gap by default.",
+    "default": 0,
     "min": 0,
     "max": 80,
     "step": 1

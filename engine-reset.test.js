@@ -1,0 +1,855 @@
+/* engine-reset.test.js — engine-level reset/retile coverage with a small GJS stub. */
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert');
+const Module = require('node:module');
+
+const enginePath = require.resolve('./engine');
+
+function intersectRect(a, b) {
+    if (!a || !b) return null;
+    const x = Math.max(a.x, b.x);
+    const y = Math.max(a.y, b.y);
+    const right = Math.min(a.x + a.width, b.x + b.width);
+    const bottom = Math.min(a.y + a.height, b.y + b.height);
+    if (right <= x || bottom <= y) return null;
+    return { x, y, width: right - x, height: bottom - y };
+}
+
+class FakeWindow {
+    constructor(key, ws, mon, rect) {
+        this.key = String(key);
+        this.ws = ws;
+        this.mon = mon;
+        this.rect = Object.assign({}, rect);
+        this.minimized = false;
+        this.unminimizeCalls = 0;
+        this.activateCalls = 0;
+        this.focusCalls = 0;
+        this.window_type = 0;
+    }
+    get_stable_sequence() { return Number(this.key); }
+    get_workspace() { return { index: () => this.ws }; }
+    get_monitor() { return this.mon; }
+    get_frame_rect() { return Object.assign({}, this.rect); }
+    get_client_pid() { return 1000 + Number(this.key); }
+    get_wm_class() { return `fake-${this.key}`; }
+    connect() { return 1; }
+    disconnect() {}
+    minimize() { this.minimized = true; }
+    unminimize() { this.unminimizeCalls++; this.minimized = false; }
+    lower() {}
+    activate() { this.activateCalls++; }
+    focus() { this.focusCalls++; }
+}
+
+function clone(value) {
+    return JSON.parse(JSON.stringify(value));
+}
+
+function makeHarness(options = {}) {
+    const monitors = options.monitors || [
+        { x: 0, y: 0, width: 1000, height: 1000 },
+        { x: 3000, y: 0, width: 800, height: 900 },
+    ];
+    const usable = monitors.map(g => ({ x: g.x, y: g.y + 30, width: g.width, height: g.height - 30 }));
+    const tiling = usable.map(g => ({ x: g.x + 13, y: g.y + 13, width: g.width - 26, height: g.height - 26 }));
+    const windows = [];
+    const counts = options.counts || [4, 4];
+    let key = 1;
+    monitors.forEach((g, mon) => {
+        const n = counts[mon] || 0;
+        for (let i = 0; i < n; i++) {
+            const width = Math.max(100, Math.floor((g.width - 100) / Math.max(1, n)));
+            windows.push(new FakeWindow(key++, 0, mon, {
+                x: g.x + i * Math.floor(g.width / Math.max(1, n + 1)),
+                y: g.y + 30,
+                width,
+                height: g.height - 30,
+            }));
+        }
+    });
+    const state = {
+        version: 2,
+        workspaces: { 0: { enabled: true, gapsDisabled: false, sides: { 0: { monitors: {} } } } },
+        windowFlags: {},
+    };
+    const settings = {
+        enableHotkeys: false,
+        favPositionsEnabled: false,
+        tilingDefaultEnabled: true,
+        scrollingDefaultEnabled: true,
+        scrollingVisibleColumns: 2,
+        innerGap: 18,
+        outerGap: options.outerGap === undefined ? 13 : options.outerGap,
+        minTileSizePx: 120,
+        minimizeOffscreenWindows: options.minimizeOffscreenWindows !== false,
+        snapPeekPx: 72,
+        ghostSliverPx: 18,
+        debugRetileLog: false,
+    };
+    const harness = {
+        monitors, usable, tiling, windows, state, settings,
+        saves: [], ghostInstances: [], hooks: null, snapCalls: [],
+        focusWindow: windows.find(w => w.mon === 0 && w.key === '2') || windows[0] || null,
+    };
+
+    const display = {
+        connect() { return 1; },
+        disconnect() {},
+        get_n_monitors() { return monitors.length; },
+        get_monitor_geometry(mon) { return monitors[mon] ? Object.assign({}, monitors[mon]) : null; },
+        get_focus_window() { return harness.focusWindow; },
+    };
+    const workspaceManager = {
+        connect() { return 1; },
+        disconnect() {},
+        get_active_workspace_index() { return 0; },
+        get_active_workspace() { return null; },
+    };
+    const stage = { connect() { return 1; }, disconnect() {} };
+    const timers = new Map();
+    let nextTimerId = 1;
+    const mainloop = {
+        timeout_add(delay, callback) {
+            const id = nextTimerId++;
+            timers.set(id, { delay, callback });
+            return id;
+        },
+        source_remove(id) { timers.delete(id); },
+    };
+    harness.pendingTimerIds = () => Array.from(timers.keys());
+    harness.pendingTimerDelays = () => Array.from(timers.values()).map(timer => timer.delay);
+    harness.pendingTimerDelay = id => (timers.get(id) || {}).delay;
+    if (typeof options.setup === 'function') options.setup(harness);
+    harness.runTimer = (id) => {
+        const timer = timers.get(id);
+        if (!timer) return false;
+        timers.delete(id);
+        timer.callback();
+        return true;
+    };
+    harness.runNextTimer = () => {
+        const next = timers.entries().next();
+        if (next.done) return false;
+        const [id, timer] = next.value;
+        timers.delete(id);
+        timer.callback();
+        return true;
+    };
+    const settingsModule = {
+        BindingDirection: { IN: 1 },
+        ExtensionSettings: class {
+            constructor() {
+                this.settingsData = Object.fromEntries(
+                    Object.entries(settings).map(([key, value]) => [key, { value }]));
+            }
+            bindProperty() {}
+        },
+    };
+    const wu = {
+        listAllMetaWindows: () => windows,
+        listTilingCandidates: () => windows,
+        isWindowTileableExcludingMinimized: () => true,
+        isWindowTileable: () => true,
+        isMinimized: w => !!(w && w.minimized),
+        canMinimize: () => true,
+        getUsableScreenArea: mon => usable[mon] ? Object.assign({}, usable[mon]) : null,
+        getTilingWorkArea: mon => tiling[mon] ? Object.assign({}, tiling[mon]) : null,
+        snapToRect(w, rect) {
+            harness.snapCalls.push({ key: String(w.key), rect: Object.assign({}, rect) });
+            w.rect = Object.assign({}, rect);
+        },
+        setPerfAB() {},
+        getPerfStats: () => ({ skippedSame: 0, moves: 0 }),
+        resetPerfStats() {},
+    };
+    class StateIO {
+        loadState() { return state; }
+        saveState(next) { harness.saves.push(clone(next)); }
+    }
+    class Hooks {
+        constructor(uuid, ctx) {
+            harness.hooks = ctx;
+            this.ctx = ctx;
+        }
+        requestStatusRefresh() {}
+        destroy() {}
+    }
+    class Ghosts {
+        constructor() {
+            this.entries = new Map();
+            this.onActivate = null;
+            harness.ghostInstances.push(this);
+        }
+        ensure(key, w, slice, target) { this.entries.set(String(key), { slice, target, window: w }); }
+        destroy(key) { this.entries.delete(String(key)); }
+        destroyAll() { this.entries.clear(); }
+        windowOf(key) {
+            const entry = this.entries.get(String(key));
+            return entry && entry.window;
+        }
+        get count() { return this.entries.size; }
+        debugDump() { return []; }
+    }
+    class Log {
+        line() {}
+        close() {}
+    }
+    class Hotkeys {
+        enable() {}
+        disable() {}
+    }
+
+    const stubs = {
+        './hyprmon/window-utils': wu,
+        './hyprmon/tiling-state-io': { TilingStateIO: StateIO },
+        './hyprmon/window-grabs': { connectWindowGrabs() {} },
+        './hyprmon/forced-float-rules': { compileForcedFloatRules: () => [] },
+        './external-hooks': { ExternalHooks: Hooks },
+        './hotkeys': { Hotkeys },
+        './file-log': { EngineLog: Log },
+        './ghost-preview': { GhostPreview: Ghosts, intersectRect },
+    };
+    const oldLoad = Module._load;
+    const oldImports = global.imports;
+    const oldDisplay = global.display;
+    const oldWorkspaceManager = global.workspace_manager;
+    const oldStage = global.stage;
+    const oldLog = global.log;
+    const oldLogError = global.logError;
+    Module._load = function(request, parent, isMain) {
+        if (parent && parent.filename === enginePath && stubs[request]) return stubs[request];
+        return oldLoad.apply(this, arguments);
+    };
+    global.imports = {
+        gi: {
+            Meta: { WindowType: { NORMAL: 0 } },
+            Clutter: {
+                EventType: { BUTTON_PRESS: 1, BUTTON_RELEASE: 2, KEY_PRESS: 3, KEY_RELEASE: 4 },
+                ModifierType: { MOD1_MASK: 8, CONTROL_MASK: 4, META_1_MASK: 8 },
+            },
+            Cinnamon: {},
+            GLib: { get_user_config_dir: () => '/tmp', PRIORITY_DEFAULT: 0 },
+        },
+        ui: { main: { notify() {} }, settings: settingsModule },
+        mainloop,
+    };
+    global.display = display;
+    global.workspace_manager = workspaceManager;
+    global.stage = stage;
+    global.log = () => {};
+    global.logError = () => {};
+    delete require.cache[enginePath];
+    let Engine;
+    try {
+        Engine = require(enginePath).Engine;
+    } finally {
+        Module._load = oldLoad;
+        global.imports = oldImports;
+        global.log = oldLog;
+        global.logError = oldLogError;
+    }
+    harness.Engine = Engine;
+    harness.engine = new Engine('reset-test');
+    harness.restore = () => {
+        try { harness.engine.destroy(); } catch (e) {}
+        global.display = oldDisplay;
+        global.workspace_manager = oldWorkspaceManager;
+        global.stage = oldStage;
+        if (oldImports === undefined) delete global.imports;
+        else global.imports = oldImports;
+    };
+    return harness;
+}
+
+function monitorsState(harness, mon) {
+    const monitors = harness.state.workspaces[0].sides[0].monitors;
+    const key = String(mon);
+    if (!monitors[key]) {
+        monitors[key] = {
+            scrolling: true,
+            widths: {},
+            autoWidths: [],
+            order: null,
+            orderIdent: null,
+            settledOrder: null,
+            coords: {},
+            pin: null,
+        };
+    }
+    return monitors[key];
+}
+
+function geometry(harness) {
+    return harness.windows.map(w => [w.key, w.rect.x, w.rect.y, w.rect.width, w.rect.height]);
+}
+
+function seedArrangementMemory(harness, mon) {
+    const st = monitorsState(harness, mon);
+    const window = harness.windows.find(w => w.mon === mon);
+    const key = window ? window.key : `saved-${mon}`;
+    const identity = window ? `${key}:fake-${key}` : `saved:${mon}`;
+    const rect = { x: 1, y: 2, width: 300, height: 400 };
+    st.widths = { [key]: 999 };
+    st.autoWidths = [key];
+    st.order = [key];
+    st.orderIdent = [identity];
+    st.settledOrder = [key];
+    st.coords = { [key]: rect };
+    st.pin = { key, rect };
+}
+
+test('engine scoped reset clears only the focused monitor and uses the usable band area', t => {
+    const h = makeHarness();
+    t.after(() => h.restore());
+    for (const mon of [0, 1, 4]) seedArrangementMemory(h, mon);
+    // A removed monitor's preference is layout-level state and must survive.
+    monitorsState(h, 4).scrolling = false;
+    const expectedOrder = { 0: ['1'], 1: ['5'], 4: ['saved-4'] };
+    const expectedIdent = { 0: ['1:fake-1'], 1: ['5:fake-5'], 4: ['saved:4'] };
+    const seededWidths = { 0: { 1: 999 }, 1: { 5: 999 }, 4: { 'saved-4': 999 } };
+    const seededRect = { x: 1, y: 2, width: 300, height: 400 };
+    h.state.workspaces[0].sides[1] = {
+        monitors: { 7: clone(monitorsState(h, 4)) },
+    };
+    h.state.workspaces[0].sides[1].monitors[7].scrolling = false;
+
+    // The harness focus sits on a mon0 window: the reset must clear mon0
+    // ONLY — every other monitor keeps its arrangement (v0.761 scoping).
+    assert.strictEqual(h.hooks.resetLayout(0), true);
+    const resetSave = h.saves.find(s => {
+        const m = s.workspaces[0].sides[0].monitors;
+        return m[0] && m[0].settledOrder === null;
+    });
+    assert.ok(resetSave, 'reset persisted the cleared state before re-tile');
+    const cleared = resetSave.workspaces[0].sides[0].monitors;
+    {
+        const st = cleared['0'];
+        assert.ok(st, 'reset snapshot has the focused monitor');
+        assert.deepStrictEqual(clone(st.widths), {});
+        assert.deepStrictEqual(st.autoWidths, []);
+        assert.deepStrictEqual(st.order, expectedOrder[0]);
+        assert.deepStrictEqual(st.orderIdent, expectedIdent[0]);
+        assert.strictEqual(st.settledOrder, null);
+        assert.deepStrictEqual(clone(st.coords), {});
+        assert.strictEqual(st.pin, null);
+    }
+    for (const mon of [1, 4]) {
+        const st = cleared[String(mon)];
+        assert.ok(st, `reset snapshot has monitor ${mon}`);
+        assert.deepStrictEqual(clone(st.widths), seededWidths[mon],
+            `untouched monitor ${mon} keeps its widths`);
+        assert.deepStrictEqual(st.autoWidths, [mon === 1 ? '5' : 'saved-4']);
+        assert.deepStrictEqual(st.settledOrder, [mon === 1 ? '5' : 'saved-4'],
+            `untouched monitor ${mon} keeps its settled order`);
+        assert.deepStrictEqual(clone(st.coords), { [mon === 1 ? '5' : 'saved-4']: seededRect });
+        assert.deepStrictEqual(clone(st.pin), { key: mon === 1 ? '5' : 'saved-4', rect: seededRect });
+        assert.deepStrictEqual(st.order, expectedOrder[mon]);
+        assert.deepStrictEqual(st.orderIdent, expectedIdent[mon]);
+    }
+    const removed = monitorsState(h, 4);
+    assert.deepStrictEqual(clone(removed.widths), seededWidths[4]);
+    assert.strictEqual(removed.settledOrder !== null, true);
+    assert.strictEqual(removed.scrolling, false, 'reset preserves scrolling preference');
+    // The saved sideview entry for a NON-focused monitor is untouched too.
+    const savedSide = resetSave.workspaces[0].sides[1].monitors[7];
+    assert.deepStrictEqual(savedSide.order, ['saved-4'], 'reset preserves order on every persisted side');
+    assert.deepStrictEqual(savedSide.orderIdent, ['saved:4']);
+    assert.deepStrictEqual(clone(savedSide.widths), seededWidths[4]);
+    assert.deepStrictEqual(savedSide.autoWidths, ['saved-4']);
+    assert.notStrictEqual(savedSide.settledOrder, null);
+    assert.deepStrictEqual(clone(savedSide.coords), { 'saved-4': seededRect });
+    assert.deepStrictEqual(clone(savedSide.pin), { key: 'saved-4', rect: seededRect });
+    assert.strictEqual(savedSide.scrolling, false);
+
+    // Second reset with focus on a mon1 window: mon1 gets cleared now, and
+    // mon0 keeps the fresh engine state its first reset+retile stamped.
+    // NOTE: the first retile rewrites the untouched monitors' orderIdent to
+    // the live pid:wm_class identities, so the preservation assertions below
+    // compare against the state captured right BEFORE the second reset —
+    // "reset preserves order/orderIdent" means exactly that, whatever they
+    // happen to hold at reset time.
+    const mon0StateAfterFirst = clone(monitorsState(h, 0));
+    const mon1BeforeSecond = clone(monitorsState(h, 1));
+    const mon1Window = h.windows.find(w => w.mon === 1);
+    h.focusWindow = mon1Window;
+    const saveStart2 = h.saves.length;
+    assert.strictEqual(h.hooks.resetLayout(0), true);
+    const secondSave = h.saves.slice(saveStart2).find(s => {
+        const m = s.workspaces[0].sides[0].monitors;
+        return m[1] && m[1].settledOrder === null;
+    });
+    assert.ok(secondSave, 'the focused-monitor reset persisted the mon1 clearing');
+    const m2 = secondSave.workspaces[0].sides[0].monitors;
+    assert.deepStrictEqual(clone(m2['1'].widths), {});
+    assert.deepStrictEqual(m2['1'].autoWidths, []);
+    assert.deepStrictEqual(m2['1'].coords, {});
+    assert.strictEqual(m2['1'].pin, null);
+    assert.deepStrictEqual(m2['1'].order, mon1BeforeSecond.order);
+    assert.deepStrictEqual(m2['1'].orderIdent, mon1BeforeSecond.orderIdent);
+    assert.notStrictEqual(m2['0'].settledOrder, null, 'the untouched monitor keeps its settled order');
+    assert.deepStrictEqual(clone(m2['0'].widths), clone(mon0StateAfterFirst.widths),
+        'the untouched monitor keeps its widths');
+
+    // outerGap=13 deliberately makes the legacy area different. Canonical
+    // reset plans must use the usable area, not that inset area.
+    for (const w of h.windows) {
+        const area = h.usable[w.mon];
+        assert.strictEqual(w.rect.y, area.y);
+        assert.strictEqual(w.rect.height, area.height);
+    }
+});
+
+test('engine reset without attributable focus falls back to the all-monitors sweep', t => {
+    const h = makeHarness();
+    t.after(() => h.restore());
+    for (const mon of [0, 1]) seedArrangementMemory(h, mon);
+    h.state.workspaces[0].sides[1] = {
+        monitors: { 7: clone(monitorsState(h, 1)) },
+    };
+    // No focus and no pending activation target: there is no signal for
+    // WHICH monitor the reset belongs to, so the legacy all-monitors sweep
+    // (every connected + persisted monitor, every persisted side) applies.
+    h.focusWindow = null;
+    assert.strictEqual(h.hooks.resetLayout(0), true);
+    const resetSave = h.saves.find(s => {
+        const m = s.workspaces[0].sides[0].monitors;
+        return m[0] && m[0].settledOrder === null && m[1] && m[1].settledOrder === null;
+    });
+    assert.ok(resetSave, 'unattributable focus clears every monitor');
+    const cleared = resetSave.workspaces[0].sides[0].monitors;
+    for (const mon of [0, 1]) {
+        const st = cleared[String(mon)];
+        assert.deepStrictEqual(clone(st.widths), {});
+        assert.deepStrictEqual(st.autoWidths, []);
+        assert.strictEqual(st.settledOrder, null);
+        assert.deepStrictEqual(clone(st.coords), {});
+        assert.strictEqual(st.pin, null);
+    }
+    const savedSide = resetSave.workspaces[0].sides[1].monitors[7];
+    assert.deepStrictEqual(clone(savedSide.widths), {});
+    assert.strictEqual(savedSide.settledOrder, null);
+    assert.strictEqual(savedSide.pin, null);
+});
+
+test('engine reset attributes an unfocused reset to the pending activation target', t => {
+    const h = makeHarness();
+    t.after(() => h.restore());
+    for (const mon of [0, 1]) seedArrangementMemory(h, mon);
+    // A ghost click marks the activation target; focus resolution then fails
+    // (null). The target's monitor must own the reset, not the fallback.
+    const mon1Window = h.windows.find(w => w.mon === 1);
+    const ghosts = h.ghostInstances[0];
+    ghosts.ensure(mon1Window.key, mon1Window, { x: 0, y: 0, width: 18, height: 100 }, null);
+    ghosts.onActivate(mon1Window.key);
+    h.focusWindow = null;
+    assert.strictEqual(h.hooks.resetLayout(0), true);
+    const resetSave = h.saves.find(s => {
+        const m = s.workspaces[0].sides[0].monitors;
+        return m[1] && m[1].settledOrder === null;
+    });
+    assert.ok(resetSave, 'the target monitor got cleared');
+    const cleared = resetSave.workspaces[0].sides[0].monitors;
+    assert.deepStrictEqual(clone(cleared['1'].widths), {});
+    assert.strictEqual(cleared['1'].pin, null);
+    assert.notStrictEqual(cleared['0'].settledOrder, null,
+        'the non-target monitor keeps its arrangement');
+    assert.notDeepStrictEqual(clone(cleared['0'].widths), {});
+});
+
+test('engine startup rebuild uses the canonical band despite a cropped focus', t => {
+    const h = makeHarness({
+        monitors: [{ x: 0, y: 0, width: 1000, height: 1000 }],
+        counts: [4], outerGap: 13, minimizeOffscreenWindows: false,
+    });
+    t.after(() => h.restore());
+
+    const st = monitorsState(h, 0);
+    st.order = h.windows.map(w => w.key);
+    const cropped = h.windows[0];
+    cropped.rect.x = -300;
+    h.focusWindow = cropped;
+
+    assert.strictEqual(h.runNextTimer(), true, 'startup retile timer was scheduled');
+    for (const w of h.windows) {
+        assert.strictEqual(w.rect.y, h.usable[0].y,
+            'a cropped startup focus must not select the legacy outer-gap planner');
+        assert.strictEqual(w.rect.height, h.usable[0].height);
+    }
+});
+
+test('engine startup restore keeps a deferred window in the strip', t => {
+    const h = makeHarness({
+        monitors: [{ x: 0, y: 0, width: 1000, height: 1000 }],
+        counts: [4], outerGap: 0,
+        setup(harness) {
+            const st = monitorsState(harness, 0);
+            st.order = harness.windows.map(w => w.key);
+            st.orderIdent = harness.windows.map(w => `${1000 + Number(w.key)}:fake-${w.key}`);
+            const target = harness.windows[2];
+            target.minimized = true;
+            target.unminimize = function () { this.unminimizeCalls++; };
+        },
+    });
+    t.after(() => h.restore());
+
+    const target = h.windows[2];
+    const st = monitorsState(h, 0);
+    assert.strictEqual(target.unminimizeCalls, 1, 'startup requested the restore');
+    assert.strictEqual(target.minimized, true, 'the fake compositor hop is still pending');
+
+    const startupRetile = h.pendingTimerIds().find(id => h.pendingTimerDelay(id) === 150);
+    assert.ok(startupRetile, 'startup retile timer');
+    assert.strictEqual(h.runTimer(startupRetile), true);
+    assert.ok(st.settledOrder && st.settledOrder.includes(target.key),
+        'the pending startup restore must not temporarily drop the strip slot');
+    assert.strictEqual(target.unminimizeCalls, 1, 'startup must not re-assert unminimize');
+
+    target.minimized = false;
+    h.hooks.retileWorkspace(0, true);
+    assert.ok(st.settledOrder.includes(target.key));
+    const area = h.usable[0];
+    assert.ok(target.rect.x >= area.x && target.rect.x + target.rect.width <= area.x + area.width);
+});
+
+test('engine ordinary retile preserves the canonical band with a cropped async frame', t => {
+    const h = makeHarness({
+        monitors: [{ x: 0, y: 0, width: 1000, height: 1000 }],
+        counts: [4], outerGap: 13, minimizeOffscreenWindows: false,
+    });
+    t.after(() => h.restore());
+
+    h.hooks.resetLayout(0);
+    const cropped = h.windows[0];
+    cropped.rect = { x: -300, y: 43, width: 400, height: 944 };
+    // A different real focus changes the requested pan, so this is an ordinary
+    // re-tile rather than the identical-plan fast path. It must not mistake the
+    // cropped frame for a request to return to the legacy inset planner.
+    h.focusWindow = h.windows[3];
+    h.hooks.retileWorkspace(0, false);
+
+    for (const w of h.windows) {
+        assert.strictEqual(w.rect.y, h.usable[0].y);
+        assert.strictEqual(w.rect.height, h.usable[0].height);
+    }
+});
+
+test('engine repeated reset is deterministic and soft widths stay soft', t => {
+    const h = makeHarness({ minimizeOffscreenWindows: false });
+    t.after(() => h.restore());
+
+    h.hooks.resetLayout(0);
+    const firstGeometry = geometry(h);
+    const firstOrder = [0, 1].map(mon => monitorsState(h, mon).settledOrder.slice());
+    const firstFinalWidths = [0, 1].map(mon => clone(monitorsState(h, mon).widths));
+    const firstFinalAuto = [0, 1].map(mon => monitorsState(h, mon).autoWidths.slice());
+
+    // Model the engine's own width stamps after applyRects. They must remain
+    // soft on a normal re-tile and must not turn into user-pinned widths.
+    for (const mon of [0, 1]) {
+        const st = monitorsState(h, mon);
+        const keys = h.windows.filter(w => w.mon === mon).map(w => w.key);
+        st.autoWidths = keys.slice();
+        for (const w of h.windows.filter(w => w.mon === mon)) {
+            st.widths[w.key] = Math.floor(w.rect.width) + h.settings.innerGap;
+        }
+    }
+    const softWidths = [0, 1].map(mon => clone(monitorsState(h, mon).widths));
+    h.hooks.retileWorkspace(0, true);
+    assert.deepStrictEqual(geometry(h), firstGeometry, 'soft re-tile changed final geometry');
+    for (const mon of [0, 1]) {
+        const st = monitorsState(h, mon);
+        assert.deepStrictEqual(clone(st.widths), softWidths[mon], 'soft width values drifted');
+        assert.deepStrictEqual(st.autoWidths, h.windows.filter(w => w.mon === mon).map(w => w.key));
+    }
+
+    // v0.761: reset is scoped to the focused monitor (default focus = mon0),
+    // so the second reset clears mon0 only and must leave mon1's soft state
+    // completely untouched — widths, provenance, settled order, everything.
+    const saveStart = h.saves.length;
+    const preservedSecondOrder = [0, 1].map(mon => clone(monitorsState(h, mon).order));
+    const preservedSecondIdent = [0, 1].map(mon => clone(monitorsState(h, mon).orderIdent));
+    const untouchedSecondState = [0, 1].map(mon => clone(monitorsState(h, mon)));
+    h.hooks.resetLayout(0);
+    const secondResetSave = h.saves.slice(saveStart).find(s => {
+        const m = s.workspaces[0].sides[0].monitors;
+        return m[0] && m[0].settledOrder === null;
+    });
+    assert.ok(secondResetSave, 'second reset persisted cleared state before re-tile');
+    const secondMonitors = secondResetSave.workspaces[0].sides[0].monitors;
+    {
+        const st = secondMonitors['0'];
+        assert.deepStrictEqual(clone(st.widths), {});
+        assert.deepStrictEqual(st.autoWidths, []);
+        assert.deepStrictEqual(st.order, preservedSecondOrder[0]);
+        assert.deepStrictEqual(st.orderIdent, preservedSecondIdent[0]);
+        assert.deepStrictEqual(clone(st.coords), {});
+        assert.strictEqual(st.pin, null);
+    }
+    {
+        const st = secondMonitors['1'];
+        assert.deepStrictEqual(clone(st.widths), untouchedSecondState[1].widths,
+            'the untouched monitor keeps its soft widths');
+        assert.deepStrictEqual(st.autoWidths, untouchedSecondState[1].autoWidths);
+        assert.deepStrictEqual(st.order, preservedSecondOrder[1]);
+        assert.deepStrictEqual(st.orderIdent, preservedSecondIdent[1]);
+        assert.deepStrictEqual(clone(st.coords), untouchedSecondState[1].coords);
+        assert.deepStrictEqual(clone(st.pin), untouchedSecondState[1].pin);
+        assert.deepStrictEqual(st.settledOrder, untouchedSecondState[1].settledOrder);
+    }
+    assert.deepStrictEqual(geometry(h), firstGeometry, 'second reset changed final geometry');
+    assert.deepStrictEqual([0, 1].map(mon => monitorsState(h, mon).settledOrder.slice()), firstOrder);
+    {
+        // mon0 was cleared and re-derived: it must land on the identical
+        // first-reset result (determinism) with engine-soft provenance.
+        const st = monitorsState(h, 0);
+        assert.deepStrictEqual(clone(st.widths), firstFinalWidths[0], 'reset changed final soft widths');
+        assert.deepStrictEqual(st.autoWidths, firstFinalAuto[0], 'reset changed soft-width provenance');
+        for (const key of Object.keys(st.widths)) {
+            assert.ok(st.autoWidths.includes(key), `reset width ${key} must remain engine-soft`);
+        }
+    }
+    {
+        // mon1 keeps exactly the soft state the re-tile left behind.
+        const st = monitorsState(h, 1);
+        assert.deepStrictEqual(clone(st.widths), softWidths[1], 'untouched monitor soft widths drifted');
+        assert.deepStrictEqual(st.autoWidths, h.windows.filter(w => w.mon === 1).map(w => w.key));
+    }
+});
+
+test('engine canonical applyRects emits only final-pan ghost lanes', t => {
+    const h = makeHarness({ monitors: [{ x: 0, y: 0, width: 1000, height: 1000 }], counts: [4], outerGap: 0 });
+    t.after(() => h.restore());
+    h.focusWindow = h.windows[1];
+    h.hooks.resetLayout(0);
+
+    const ghosts = h.ghostInstances[0];
+    assert.ok(ghosts.entries.size > 0, 'crossing slots should have ghosts');
+    for (const [key, entry] of ghosts.entries) {
+        assert.strictEqual(entry.slice.width, 18);
+        const w = h.windows.find(candidate => candidate.key === key);
+        assert.ok(w, `ghost for unknown window ${key}`);
+        assert.ok(!w.minimized || w.rect.width > 0);
+    }
+    // A fully off-view slot has no final intersection and therefore no lane.
+    // The fake window list is ordered a,b,c,d; at the fresh left end d is
+    // off-view while c is the right crossing slot.
+    assert.ok(!ghosts.entries.has('4'), 'fully offscreen d must not get a ghost');
+    assert.ok(ghosts.entries.has('3'), 'partially visible c should get a ghost');
+});
+
+test('engine deferred unminimize keeps the strip slot and width truth stable', t => {
+    const h = makeHarness({
+        monitors: [{ x: 0, y: 0, width: 1000, height: 1000 }],
+        counts: [4], outerGap: 0,
+    });
+    t.after(() => h.restore());
+    h.focusWindow = h.windows[1];
+    h.hooks.resetLayout(0);
+
+    const target = h.windows[2];
+    const ghosts = h.ghostInstances[0];
+    assert.ok(target.minimized, 'the crossing slot starts engine-minimized');
+    assert.ok(ghosts.entries.has(target.key));
+    const st = monitorsState(h, 0);
+    const beforeSettled = st.settledOrder.slice();
+    st.widths = { [target.key]: 777 };
+    st.autoWidths = [target.key];
+
+    // Model Muffin's unmap->map hop: unminimize() has been requested, but the
+    // window is still minimized when the next engine re-tile arrives.
+    target.unminimize = function () { this.unminimizeCalls++; };
+    ghosts.onActivate(target.key);
+    assert.strictEqual(target.unminimizeCalls, 1);
+    assert.strictEqual(target.minimized, true);
+
+    h.hooks.retileWorkspace(0, true);
+    assert.deepStrictEqual(st.settledOrder, beforeSettled,
+        'a transient minimized restore must not drop or reorder the strip slot');
+    assert.strictEqual(st.widths[target.key], 777,
+        'a restoring frame must not be learned as a live width');
+    assert.strictEqual(target.unminimizeCalls, 1, 'restore must not be re-asserted');
+
+    // The compositor completes the hop; the next apply may finally retire the
+    // restoring membership and place the window on its planned rect.
+    target.minimized = false;
+    h.hooks.retileWorkspace(0, true);
+    assert.strictEqual(target.unminimizeCalls, 1);
+    const r = target.rect;
+    const area = h.usable[0];
+    assert.ok(r.x >= area.x && r.x + r.width <= area.x + area.width,
+        'the completed restore is revealed by the explicit activation target');
+});
+
+test('engine restoring retile bypasses no-focus and identical-plan early returns', t => {
+    const h = makeHarness({
+        monitors: [{ x: 0, y: 0, width: 1000, height: 1000 }],
+        counts: [4], outerGap: 0,
+    });
+    t.after(() => h.restore());
+    h.focusWindow = h.windows[1];
+    h.hooks.resetLayout(0);
+    const target = h.windows[2];
+    const ghosts = h.ghostInstances[0];
+    assert.ok(ghosts.entries.has(target.key));
+
+    target.unminimize = function () { this.unminimizeCalls++; };
+    ghosts.onActivate(target.key);
+    assert.strictEqual(target.minimized, true);
+    const deferredActivations = h.pendingTimerIds().filter(id => {
+        const delay = h.pendingTimerDelay(id);
+        return delay === 150 || delay === 600 || delay === 1200;
+    });
+    assert.strictEqual(deferredActivations.length, 3,
+        'the restore queued its delayed focus and re-assertions');
+
+    // Reset clears the old activation intent but keeps the deferred restore in
+    // the strip. Establish a no-focus plan while that restore is still pending.
+    h.focusWindow = null;
+    h.hooks.resetLayout(0);
+    for (const id of deferredActivations) {
+        assert.ok(!h.pendingTimerIds().includes(id), 'reset cancelled the stale delayed activation');
+    }
+    assert.strictEqual(target.unminimizeCalls, 1, 'reset must not repeat an in-flight unminimize');
+    const snapsBefore = h.snapCalls.filter(call => call.key === target.key).length;
+
+    // Muffin has now mapped the window, but no apply pass has observed it yet.
+    // An ordinary retile must still reconcile it instead of taking either the
+    // no-focus or identical-plan fast path.
+    target.minimized = false;
+    h.hooks.retileWorkspace(0, false);
+    assert.ok(h.snapCalls.filter(call => call.key === target.key).length > snapsBefore,
+        'the pending restore must reach applyRects despite an identical plan');
+    assert.strictEqual(target.unminimizeCalls, 1, 'completion must not repeat unminimize');
+    assert.strictEqual(target.activateCalls, 0, 'reset left no delayed focus callback to run');
+});
+
+test('engine explicit activation target overrides stale non-null focus', t => {
+    const h = makeHarness({
+        monitors: [{ x: 0, y: 0, width: 1000, height: 1000 }],
+        counts: [4], outerGap: 0,
+    });
+    t.after(() => h.restore());
+    h.focusWindow = h.windows[1];
+    h.hooks.resetLayout(0);
+    const target = h.windows[2];
+    const ghosts = h.ghostInstances[0];
+    assert.ok(ghosts.entries.has(target.key));
+
+    ghosts.onActivate(target.key);
+    assert.strictEqual(target.minimized, false);
+    // Muffin still reports the old window as focused during the async hop.
+    h.focusWindow = h.windows[1];
+    h.hooks.retileWorkspace(0, true);
+
+    const r = target.rect;
+    const area = h.usable[0];
+    assert.ok(r.x >= area.x && r.x + r.width <= area.x + area.width,
+        'the clicked target, not stale focus, owns the reveal pan');
+});
+
+test('engine newer activation cancels the previous pointer follow-through', t => {
+    const h = makeHarness({
+        monitors: [{ x: 0, y: 0, width: 1000, height: 1000 }],
+        counts: [4], outerGap: 0, minimizeOffscreenWindows: false,
+    });
+    t.after(() => h.restore());
+    assert.strictEqual(h.runNextTimer(), true, 'startup retile timer');
+    h.focusWindow = h.windows[1];
+
+    assert.strictEqual(h.hooks.focusNeighborPointer(0, 0, 'right'), true);
+    const firstIds = h.pendingTimerIds().filter(id => h.pendingTimerDelay(id) === 350);
+    assert.strictEqual(firstIds.length, 1);
+
+    assert.strictEqual(h.hooks.focusNeighborPointer(0, 0, 'left'), true);
+    const secondIds = h.pendingTimerIds().filter(id => h.pendingTimerDelay(id) === 350);
+    assert.strictEqual(secondIds.length, 1);
+    assert.ok(!h.pendingTimerIds().includes(firstIds[0]), 'old pointer timer was cancelled');
+
+    h.hooks.resetLayout(0);
+    assert.ok(!h.pendingTimerIds().includes(secondIds[0]), 'reset cancels pointer follow-through');
+});
+
+test('engine click pointer follow-through is reset-cancellable', t => {
+    const h = makeHarness({
+        monitors: [{ x: 0, y: 0, width: 1000, height: 1000 }],
+        counts: [4], outerGap: 13, minimizeOffscreenWindows: false,
+    });
+    t.after(() => h.restore());
+    assert.strictEqual(h.runNextTimer(), true, 'startup retile timer');
+
+    h.hooks.onXClick(100, 100, 1, true, 1);
+    h.hooks.onXClick(100, 100, 1, false, 2);
+    const pointerIds = h.pendingTimerIds().filter(id => h.pendingTimerDelay(id) === 350);
+    assert.strictEqual(pointerIds.length, 1, 'click release queued pointer follow-through');
+    h.hooks.resetLayout(0);
+    assert.ok(!h.pendingTimerIds().includes(pointerIds[0]));
+});
+
+test('engine newer activation cancels stale delayed activation', t => {
+    const h = makeHarness({
+        monitors: [{ x: 0, y: 0, width: 1000, height: 1000 }],
+        counts: [4], outerGap: 0,
+    });
+    t.after(() => h.restore());
+    const startup = h.pendingTimerIds().find(id => h.pendingTimerDelay(id) === 150);
+    assert.ok(startup);
+    h.runTimer(startup);
+    h.focusWindow = h.windows[1];
+    h.hooks.resetLayout(0);
+
+    const target = h.windows[2];
+    const ghosts = h.ghostInstances[0];
+    assert.ok(ghosts.entries.has(target.key));
+    target.unminimize = function () { this.unminimizeCalls++; this.minimized = false; };
+    ghosts.onActivate(target.key);
+    const oldActivation = h.pendingTimerIds().find(id => h.pendingTimerDelay(id) === 1200);
+    const oldFirstHop = h.pendingTimerIds().filter(id => h.pendingTimerDelay(id) === 150);
+    assert.ok(oldActivation, 'restore queued its delayed re-assert');
+    assert.ok(oldFirstHop.length > 0, 'restore queued its delayed focus');
+
+    assert.strictEqual(h.hooks.focusNeighborPointer(0, 0, 'left'), true);
+    assert.ok(!h.pendingTimerIds().includes(oldActivation),
+        'a newer activation cancelled the old re-assert timer');
+    for (const id of oldFirstHop) h.runTimer(id);
+    assert.strictEqual(target.activateCalls, 0,
+        'a stale delayed focus must not activate the previous target');
+});
+
+test('engine newer activation cancels minimize recheck probes', t => {
+    const h = makeHarness({
+        monitors: [
+            { x: 0, y: 0, width: 1000, height: 1000 },
+            { x: 3000, y: 0, width: 800, height: 900 },
+        ],
+        counts: [4, 1], outerGap: 0,
+    });
+    t.after(() => h.restore());
+    const startup = h.pendingTimerIds().find(id => h.pendingTimerDelay(id) === 150);
+    assert.ok(startup);
+    h.runTimer(startup);
+    h.focusWindow = h.windows[1];
+    h.hooks.resetLayout(0);
+    const minimized = h.windows.find(w => w.mon === 0 && w.minimized);
+    assert.ok(minimized, 'the reset layout has an engine-minimized slot');
+
+    // A cross-monitor edge activation stamps intentional input without
+    // restoring the minimized slot. The following retile arms its probes.
+    h.focusWindow = h.windows[4];
+    h.hooks.focusEdgeMonitor(0, 'W', 0, 101);
+    h.hooks.retileWorkspace(0, true);
+    const recheckIds = h.pendingTimerIds().filter(id => {
+        const delay = h.pendingTimerDelay(id);
+        return delay === 400 || delay === 700;
+    });
+    assert.ok(recheckIds.length >= 2,
+        `expected minimize recheck probes, got ${JSON.stringify(h.pendingTimerDelays())}`);
+
+    h.hooks.focusEdgeMonitor(0, 'W', 0, 102);
+    for (const id of recheckIds) {
+        assert.ok(!h.pendingTimerIds().includes(id),
+            'a newer activation must cancel an older restore probe');
+    }
+});
