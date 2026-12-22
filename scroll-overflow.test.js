@@ -3496,11 +3496,16 @@ test('band: left strip end has only the opposite right sliver', () => {
     assert.deepStrictEqual(r.bandGhostSides, ['right']);
     assert.deepStrictEqual(Object.keys(r.ghostLaneByKey), ['c']);
     const lane = r.ghostLaneByKey.c;
-    assert.deepStrictEqual(lane, { x: WA.x + WA.width - 18, y: WA.y, width: 18, height: WA.height });
+    // v0.768: the single strip-end sliver absorbs both reserved lanes
+    // (2xghostW = 36px); its footprint equals the two-side reservation, so
+    // the window widths never depend on which strip end the pan sits at.
+    assert.deepStrictEqual(lane, { x: WA.x + WA.width - 36, y: WA.y, width: 36, height: WA.height });
     assert.ok(r.crossingKeys.includes('c'));
     assert.ok(!r.offscreenKeys.includes('c'));
     assertBandSeam(rectOf(r, 'a'), rectOf(r, 'b'), 18);
-    assert.strictEqual(rectOf(r, 'b').x + rectOf(r, 'b').width + 18, lane.x);
+    // The widened lane leaves a 27px wallpaper gap to the neighbour frame:
+    // the remainder of the 54px end straddle after the 36px lane.
+    assert.strictEqual(rectOf(r, 'b').x + rectOf(r, 'b').width + 27, lane.x);
 });
 
 test('band: fresh left-end pan keeps the opposite right sliver', () => {
@@ -3554,9 +3559,43 @@ test('band: right strip end has only the opposite left sliver', () => {
     assert.deepStrictEqual(r.bandGhostSides, ['left']);
     assert.deepStrictEqual(Object.keys(r.ghostLaneByKey), ['a']);
     assert.strictEqual(r.ghostLaneByKey.a.x, WA.x);
-    assert.strictEqual(r.ghostLaneByKey.a.width, 18);
-    assert.strictEqual(rectOf(r, 'b').x - 18, WA.x + 18);
+    // v0.768: the single strip-end sliver absorbs both reserved lanes
+    // (2xghostW = 36px) and leaves a 27px wallpaper gap to the neighbour.
+    assert.strictEqual(r.ghostLaneByKey.a.width, 36);
+    assert.strictEqual(rectOf(r, 'b').x - (WA.x + r.ghostLaneByKey.a.width), 27);
     assert.strictEqual(rectOf(r, 'c').x + rectOf(r, 'c').width, WA.x + WA.width);
+});
+
+test('band: stable budget — focus reveal from a strip end lands on the two-sliver middle (v0.768)', () => {
+    // engine.log 12-22 14:49 mon1: focus jumped to the second window while
+    // the strip sat at the right end. The old one-side budget re-solved the
+    // widths for the end pan and its actualSides filter discarded the anchor
+    // plan, so the reveal collapsed to the far left end. The stable two-side
+    // budget makes the widths pan-independent: the same 933px share at every
+    // pan, the anchor+inset lands on the aligned middle pan, and both edge
+    // slivers appear with exact seams.
+    const base = { winKeys: ['a', 'b', 'c', 'd'] };
+    const widths = [933, 933, 933, 933];
+    const atEnd = bandLayout(Object.assign({}, base, { focusIndex: 2, prevOffset: 1812 }));
+    assert.strictEqual(atEnd.offset, 1812);
+    assert.deepStrictEqual(atEnd.bandWidths, widths);
+    const reveal = bandLayout(Object.assign({}, base, { focusIndex: 1, prevOffset: 1812 }));
+    assert.strictEqual(reveal.offset, 906);
+    assert.deepStrictEqual(reveal.bandWidths, widths);
+    assert.deepStrictEqual(reveal.bandGhostSides, ['left', 'right']);
+    assert.deepStrictEqual(reveal.offscreenKeys, []);
+    assert.deepStrictEqual(reveal.crossingKeys, ['a', 'd']);
+    assert.strictEqual(reveal.ghostLaneByKey.a.width, 18);
+    assert.strictEqual(reveal.ghostLaneByKey.d.width, 18);
+    const b = rectOf(reveal, 'b');
+    const c = rectOf(reveal, 'c');
+    assert.ok(b.x >= WA.x && b.x + b.width <= WA.x + WA.width, 'focus fully visible');
+    assert.strictEqual(b.x - (reveal.ghostLaneByKey.a.x + 18), 18, 'left sliver seam');
+    assert.strictEqual(reveal.ghostLaneByKey.d.x - (c.x + c.width), 18, 'right sliver seam');
+    // The left-end pan uses the very same widths — no budget drift per pan.
+    const atStart = bandLayout(Object.assign({}, base, { focusIndex: 0, prevOffset: 0 }));
+    assert.strictEqual(atStart.offset, 0);
+    assert.deepStrictEqual(atStart.bandWidths, widths);
 });
 
 test('band: default, reset, and soft widths use the same budget', () => {
@@ -3783,15 +3822,15 @@ test('band: clamped far-right jump insets — both edge slivers with exact seams
     assert.strictEqual(d.x, WA.x + WA.width - 18, 'right neighbour starts at the sliver lane');
 });
 
-test('band: clamped far-left jump insets — opposite sliver appears, focus fully visible', () => {
+test('band: clamped far-left jump insets — both slivers appear, focus fully visible', () => {
     const r = bandLayout({ winKeys: ['a', 'b', 'c', 'd'], focusIndex: 2, prevOffset: 0 });
-    // Clamp onto the lo bound (919); inset -> 946. The left neighbour now
-    // sits fully offscreen (no ghost needed), the right neighbour keeps its
-    // sliver; the focus is no longer flush against the right edge.
-    assert.strictEqual(r.offset, 946);
-    assert.deepStrictEqual(r.bandGhostSides, ['right']);
-    assert.deepStrictEqual(r.offscreenKeys, ['a']);
-    assert.deepStrictEqual(r.crossingKeys, ['d']);
+    // v0.768 stable budget: the far jump clamps onto the lo bound (879) and
+    // insets to the aligned middle pan (906). Both neighbours straddle an
+    // edge with exact 18px seams; nothing sits fully offscreen any more.
+    assert.strictEqual(r.offset, 906);
+    assert.deepStrictEqual(r.bandGhostSides, ['left', 'right']);
+    assert.deepStrictEqual(r.offscreenKeys, []);
+    assert.deepStrictEqual(r.crossingKeys, ['a', 'd']);
     const b = rectOf(r, 'b');
     const c = rectOf(r, 'c');
     const d = rectOf(r, 'd');
@@ -3799,15 +3838,17 @@ test('band: clamped far-left jump insets — opposite sliver appears, focus full
         'focus fully visible with margin');
     assertBandSeam(b, c, 18);
     assertBandSeam(c, d, 18);
+    assert.strictEqual(b.x - (r.ghostLaneByKey.a.x + 18), 18, 'left sliver seam');
     assert.strictEqual(d.x, WA.x + WA.width - 18, 'right sliver at the lane');
 });
 
 test('band: far jump onto a pinned strip no longer lands flush (incident shape)', () => {
     // engine.log 12-22: a far jump clamped the focus flush at the work-area
     // edge with the neighbours merely touching — no ghost lane, sliver-less
-    // edges. The planner must now keep the focus fully visible with an
-    // exact-seam sliver on the opposite edge (a strip-end pan here; the
-    // flush hi landing is gone either way).
+    // edges. The planner must now keep the focus fully visible; the stable
+    // budget insets the landing into an interior pan (93 < maxOffset 221),
+    // so the band contract shows BOTH edge slivers with exact seams. The
+    // flush hi landing is gone either way.
     const base = {
         winKeys: ['a', 'b', 'c', 'd'], focusIndex: 1,
         widthOverrides: { a: 120, b: 955, c: 946, d: 120 },
@@ -3819,11 +3860,13 @@ test('band: far jump onto a pinned strip no longer lands flush (incident shape)'
         assert.ok(b.x >= 0 && b.x + b.width <= WA.width, 'focus fully visible');
         assert.ok(b.x > 0, 'focus is not flush against the left edge');
         assert.deepStrictEqual(r.offscreenKeys, ['d']);
-        assert.deepStrictEqual(r.bandGhostSides, ['right']);
+        assert.deepStrictEqual(r.bandGhostSides, ['left', 'right']);
         const a = rectOf(r, 'a');
         const c = rectOf(r, 'c');
         assertBandSeam(a, b, 18);
         assertBandSeam(b, c, 18);
+        assert.ok(a.x < WA.x && a.x + a.width > WA.x,
+            'the left crossing neighbour reaches the left lane');
         assert.ok(c.x < WA.x + WA.width && c.x + c.width > WA.x + WA.width - 18,
             'the crossing neighbour reaches the right lane');
     }

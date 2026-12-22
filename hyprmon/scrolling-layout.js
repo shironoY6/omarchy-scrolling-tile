@@ -400,10 +400,14 @@ function computeBandContractLayout(o) {
 
     // Build complete candidate plans. `reserveSides` is a budget hypothesis,
     // never a prediction of the visible ghosts: the returned sides always come
-    // from the final virtual intersections, and selection prefers a plan whose
-    // actual intersections consume exactly that budget. There is no second
-    // minSlice shrink pass. Offset modes let a consistent existing pan win;
-    // explicit boundaries are only a fallback for a degenerate pan.
+    // from the final virtual intersections. v0.768 STABLE BUDGET: every
+    // overflowing plan shares the single two-side hypothesis (counts=[2]
+    // below), so selection no longer requires the intersections to consume
+    // exactly the reservation — at a strip end the one crossing side widens
+    // its lane to 2xghostW, whose footprint equals the two-side reservation.
+    // There is no second minSlice shrink pass. Offset modes let a consistent
+    // existing pan win; explicit boundaries are only a fallback for a
+    // degenerate pan.
     const makePlan = (reserveSides, order, roundingMode, offsetMode, startIndex) => {
         const visEnd = Math.min(n, startIndex + visible);
         let fixedVisible = 0;
@@ -558,12 +562,28 @@ function computeBandContractLayout(o) {
         const rightMarker = right.find(item => item.key !== focusKey);
         if (leftMarker) ghostSide[leftMarker.key] = 'left';
         if (rightMarker) ghostSide[rightMarker.key] = 'right';
+        // v0.768 STABLE BUDGET lane width: when exactly one band edge carries
+        // a sliver (a strip end under the two-side budget) that lane absorbs
+        // both reserved lanes — 2xghostW wide, clamped to stay inside the
+        // crossing cell's visible slice (minus one gap half) and never below
+        // ghostW. A middle pan keeps two ghostW lanes. The single lane's
+        // footprint equals the two-side reservation, so window widths never
+        // depend on which strip end the pan sits at.
+        const laneWidthBySide = { left: ghostW, right: ghostW };
+        if (Boolean(leftMarker) !== Boolean(rightMarker)) {
+            const side = leftMarker ? 'left' : 'right';
+            const marker = leftMarker || rightMarker;
+            const straddle = side === 'left'
+                ? (marker.cell.x + marker.cell.width) - wa.x
+                : waR - marker.cell.x;
+            laneWidthBySide[side] = Math.max(ghostW, Math.min(ghostW * 2, straddle - gapHalfA));
+        }
         for (const k of Object.keys(ghostSide)) {
             const side = ghostSide[k];
             ghostLane[k] = {
-                x: side === 'left' ? wa.x : waR - ghostW,
+                x: side === 'left' ? wa.x : waR - laneWidthBySide[side],
                 y: wa.y,
-                width: ghostW,
+                width: laneWidthBySide[side],
                 height: wa.height,
             };
         }
@@ -578,12 +598,15 @@ function computeBandContractLayout(o) {
         // Score exact lane-to-frame seams without using them to move the pan.
         // This distinguishes an aligned two-sliver plan from an arbitrary pan
         // with the same ghost topology, while leaving pinned overflow usable.
+        // Seam geometry follows the emitted lane width, so the widened
+        // strip-end lane is scored as the engine will actually paint it.
         const frameRects = cells.map(cell => applyInnerGapsToRect(cell, wa, innerGap));
         const seamScoreBySide = { left: 0, right: 0 };
         for (const side of ['left', 'right']) {
+            const laneW = laneWidthBySide[side];
             const lane = side === 'left'
-                ? { x: wa.x, width: ghostW }
-                : { x: waR - ghostW, width: ghostW };
+                ? { x: wa.x, width: laneW }
+                : { x: waR - laneW, width: laneW };
             let seam = null;
             if (side === 'left') {
                 let nearest = null;
@@ -625,11 +648,14 @@ function computeBandContractLayout(o) {
         return candidate;
     };
 
-    // Try zero, one, and two actual edge lanes. Rounding and offset are
-    // candidate inputs, not post-pass corrections: a requested pan is kept
-    // whenever its final intersections match the reserved budget. Boundary
-    // candidates are considered only when no such pan plan is consistent.
-    const counts = allowGhosts ? [0, 1, 2] : [0];
+    // v0.768 STABLE BUDGET: when the strip overflows, every candidate shares
+    // the single two-side reserve hypothesis, so window widths are identical
+    // at every pan — the pan x-coordinate can never resize a window. A strip
+    // end simply realizes one crossing side and widens that lane to 2xghostW
+    // (lane emission below), whose footprint equals the two-side reservation.
+    // Rounding and offset remain candidate inputs, not post-pass corrections;
+    // boundary candidates are fallbacks, never a different width budget.
+    const counts = allowGhosts ? [2] : [0];
     const roundingModes = allowGhosts
         ? ['middle', 'start', 'end', 'visibleStart', 'visibleEnd', 'visibleMiddle']
         : ['start'];
@@ -675,7 +701,7 @@ function computeBandContractLayout(o) {
         if (a.order !== b.order) return a.order - b.order;
         return a.startIndex - b.startIndex;
     };
-    const budgetConsistent = alignedPlans.filter(p => p.actualSides === p.reserveSides && endOK(p));
+    const budgetConsistent = alignedPlans.filter(p => endOK(p));
     let referencePool = budgetConsistent.filter(p => p.offsetMode === 'requested');
     if (!referencePool.length) referencePool = budgetConsistent.filter(p => p.offsetMode === 'left' || p.offsetMode === 'right');
     if (!referencePool.length) referencePool = budgetConsistent;
@@ -700,18 +726,16 @@ function computeBandContractLayout(o) {
         // it must not re-solve widths or the geometric edge-lane hypothesis.
         const budgetPlans = plans.filter(p => p.startIndex === reference.startIndex
             && p.reserveSides === reference.reserveSides && p.order === reference.order);
-        const focusConsistent = budgetPlans.filter(p => p.focusOK && p.actualSides === p.reserveSides && endOK(p));
+        const focusConsistent = budgetPlans.filter(p => p.focusOK && endOK(p));
         const focusPan = focusConsistent.filter(p => p.offsetMode === 'anchor' || p.offsetMode === 'requested');
         pool = focusPan.length ? focusPan : focusConsistent;
-        if (!pool.length) pool = budgetPlans.filter(p => p.focusOK && p.actualSides === p.reserveSides);
         if (!pool.length) pool = budgetPlans.filter(p => p.focusOK && endOK(p));
         if (!pool.length) pool = budgetPlans.filter(p => p.focusOK);
         if (!pool.length) pool = budgetPlans.slice();
     } else {
-        const consistent = alignedPlans.filter(p => p.focusOK && p.actualSides === p.reserveSides && endOK(p));
+        const consistent = alignedPlans.filter(p => p.focusOK && endOK(p));
         const panPlans = consistent.filter(p => p.offsetMode === 'anchor' || p.offsetMode === 'requested');
         pool = panPlans.length ? panPlans : consistent;
-        if (!pool.length) pool = alignedPlans.filter(p => p.focusOK && p.actualSides === p.reserveSides);
         if (!pool.length) pool = alignedPlans.filter(p => p.focusOK && endOK(p));
         if (!pool.length) pool = alignedPlans.filter(p => p.focusOK);
         if (!pool.length) pool = alignedPlans.slice();

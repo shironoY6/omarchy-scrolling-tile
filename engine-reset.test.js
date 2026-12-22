@@ -646,7 +646,9 @@ test('engine canonical applyRects emits only final-pan ghost lanes', t => {
     const ghosts = h.ghostInstances[0];
     assert.ok(ghosts.entries.size > 0, 'crossing slots should have ghosts');
     for (const [key, entry] of ghosts.entries) {
-        assert.strictEqual(entry.slice.width, 18);
+        // v0.768: this fresh left-end pan realizes a single crossing side,
+        // whose lane absorbs both reserved lanes — 2xghostW = 36px wide.
+        assert.strictEqual(entry.slice.width, 36);
         const w = h.windows.find(candidate => candidate.key === key);
         assert.ok(w, `ghost for unknown window ${key}`);
         assert.ok(!w.minimized || w.rect.width > 0);
