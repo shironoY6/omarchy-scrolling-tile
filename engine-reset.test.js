@@ -173,6 +173,11 @@ function makeHarness(options = {}) {
         isMinimized: w => !!(w && w.minimized),
         canMinimize: () => true,
         getUsableScreenArea: mon => usable[mon] ? Object.assign({}, usable[mon]) : null,
+        applyOuterGapToArea: (area, g) => {
+            if (!area) return null;
+            const gg = Math.max(0, Math.floor(Number(g) || 0));
+            return { x: area.x + gg, y: area.y + gg, width: area.width - 2 * gg, height: area.height - 2 * gg };
+        },
         getTilingWorkArea: (mon, g) => {
             const u = usable[mon];
             if (!u) return null;
@@ -979,14 +984,22 @@ test('engine activation-pan strip with a hard pin and clamped frames fills the c
     h.hooks.onXClick(50, 500, 1, true, 1); // press on the cropped strip -> activation intent
     h.hooks.retileWorkspace(0, true);
 
-    const area = h.tiling[0];
-    assert.strictEqual(w1.rect.x, area.x, 'the pinned window stays flush at the band edge (no left void)');
-    assert.strictEqual(w1.rect.y, area.y);
-    assert.strictEqual(w1.rect.height, area.height);
-    assert.strictEqual(w2.rect.x + w2.rect.width, area.x + area.width,
+    // v0.770: the band is FLUSH horizontally (usable x/width — the window
+    // edges sit on the physical monitor edge, no outerGap void) and INSET
+    // vertically (gap-applied y/height).
+    const band = {
+        x: h.usable[0].x,
+        y: h.tiling[0].y,
+        width: h.usable[0].width,
+        height: h.tiling[0].height,
+    };
+    assert.strictEqual(w1.rect.x, band.x, 'the pinned window stays flush at the band edge (no left void)');
+    assert.strictEqual(w1.rect.y, band.y);
+    assert.strictEqual(w1.rect.height, band.height);
+    assert.strictEqual(w2.rect.x + w2.rect.width, band.x + band.width,
         'the focus window is flush right — the band is FILLED, no edge void');
-    assert.strictEqual(w2.rect.y, area.y);
-    assert.strictEqual(w2.rect.height, area.height);
+    assert.strictEqual(w2.rect.y, band.y);
+    assert.strictEqual(w2.rect.height, band.height);
     assert.strictEqual(w2.rect.x - (w1.rect.x + w1.rect.width), 18, 'inner seam');
     // The explicit pin survives verbatim: width-truth must not touch a USER
     // stamp, and no soft stamp was invented for the re-shared window.
@@ -1417,4 +1430,64 @@ test('engine resize-end logs begin/end frames for forensics (v0.766)', t => {
     const lines = (h.logInstances[0] || { lines: [] }).lines;
     assert.ok(lines.some(l => /^resize-end ws=0 mon=0 key=1\b/.test(l)),
         `resize-end logged: ${JSON.stringify(lines.filter(l => l.startsWith('resize-end')))}`);
+});
+
+test('engine resize-push retile joins the canonical band contract (v0.770)', t => {
+    // Incident shape (engine.log 12-22 16:30 mon1): a 4-window strip with
+    // hard USER pins on the two OUTER windows. Pre-v0.770 the resize-end
+    // push retile opted OUT of the band contract (!pushKey) and ran the
+    // legacy solver: it froze the pins, collapsed the autos to min-lane
+    // frames (111px) and overflowed the band until frame-settle gave up
+    // (DIVERGED, overlapping neighbours). v0.770: the push retile JOINS
+    // the band — the fresh resize width is a hard override kept verbatim,
+    // the remaining auto gets the canonical pan-independent share.
+    const h = makeHarness({
+        monitors: [{ x: 0, y: 0, width: 1900, height: 1000 }],
+        counts: [4], outerGap: 13, minimizeOffscreenWindows: false,
+    });
+    t.after(() => h.restore());
+
+    const st = monitorsState(h, 0);
+    st.widths = { 1: 950, 4: 800 }; // USER pins on the outer windows
+    st.autoWidths = [];
+    const [w1, w2, w3, w4] = h.windows;
+
+    // Warm-up retile: canonical band landing [950, 896, 896, 800] — the
+    // min-base page is [w1,w2]: 1900 - 950 - 54 (two ghost sides) = 896.
+    h.hooks.retileWorkspace(0, true);
+    const warmW3 = w3.rect.width;
+    assert.ok(warmW3 > 120, 'the warm-up strip shares the band, no lane collapse');
+
+    // A real resize on window 2, then the push retile it triggers.
+    h.grabs.onResizeBegin(w2);
+    w2.rect = Object.assign({}, w2.rect, { width: 600 });
+    h.grabs.onResizeEnd(w2);
+
+    // The resize stamps frame+innerGap as a USER-owned width...
+    assert.strictEqual(st.widths['2'], 600 + h.settings.innerGap);
+    // ...and the push retile REALIZED it on the band. The realized frame is
+    // the cell width minus the inner-gap padding of the cell edges that do
+    // NOT touch the band edge, so w2 lands in [600, 618] and w3 — re-shared
+    // to the new canonical budget [950, 618, 1046, 800] (page [w3,w4]:
+    // 1900 - 800 - 54 = 1046) — in [1028, 1046]. The legacy solver froze
+    // the realized width or collapsed the lane instead; either way w3 would
+    // sit far outside this range.
+    assert.ok(w2.rect.width >= 600 && w2.rect.width <= 600 + h.settings.innerGap,
+        `the resize override is kept verbatim (got ${w2.rect.width})`);
+    assert.ok(w3.rect.width >= 1028 && w3.rect.width <= 1046,
+        `w3 re-shared to the canonical budget (got ${w3.rect.width}, warm-up ${warmW3})`);
+    // No lane collapse anywhere — the legacy solver's signature.
+    for (const w of h.windows) {
+        assert.ok(w.rect.width > 120, `no min-lane collapse (key=${w.key}: ${w.rect.width})`);
+    }
+    // The pins survive verbatim (cell widths 950/800; frames pad down to
+    // 932/782 when their inner cell edges take gap padding).
+    assert.ok(w1.rect.width >= 932 && w1.rect.width <= 950, `pin 1 kept (got ${w1.rect.width})`);
+    assert.ok(w4.rect.width >= 782 && w4.rect.width <= 800, `pin 4 kept (got ${w4.rect.width})`);
+    // Strip order holds and neighbours do not overlap.
+    assert.ok(w1.rect.x <= w2.rect.x && w2.rect.x <= w3.rect.x && w3.rect.x <= w4.rect.x,
+        'strip order preserved');
+    assert.ok(w2.rect.x >= w1.rect.x + w1.rect.width, 'w1/w2 do not overlap');
+    assert.ok(w3.rect.x >= w2.rect.x + w2.rect.width, 'w2/w3 do not overlap');
+    assert.ok(w4.rect.x >= w3.rect.x + w3.rect.width, 'w3/w4 do not overlap');
 });

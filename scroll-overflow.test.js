@@ -3727,13 +3727,18 @@ test('band: activation-pan input (hard pin + soft stamps + clamped frames) fills
             `rect ${k} drifted under the symptom-B input`);
     }
     // The band is actually FILLED: the focus window is fully visible (v0.767
-    // insets it off the flush-right landing), its left neighbour crosses the
-    // band edge with a sliver and the right neighbour keeps the opposite
-    // sliver — no edge void on either side.
+    // insets it off the flush-right landing), the strip's left-most window
+    // crosses the band edge with a sliver and the right neighbour keeps the
+    // opposite sliver — no edge void on either side. v0.770: every page
+    // shares the canonical min-base budget, so the anchor landing (offset
+    // 611) puts window a — not b — across the left edge; b is fully visible.
+    const a = symptomB.rectByKey.a;
     const b = symptomB.rectByKey.b;
     const c = symptomB.rectByKey.c;
     const d = symptomB.rectByKey.d;
-    assert.ok(b.x < WA.x, 'the left neighbour reaches past the band edge (no left void)');
+    assert.ok(a.x < WA.x, 'the left-most window reaches past the band edge (no left void)');
+    assert.ok(b.x >= WA.x, 'the inner left neighbour is fully visible');
+    assertBandSeam(a, b, 18);
     assertBandSeam(b, c, 18);
     assert.ok(c.x >= WA.x && c.x + c.width <= WA.x + WA.width,
         'the focus window is fully visible');
@@ -3782,6 +3787,34 @@ test('band: pinned overflow also uses one focus-independent width budget', () =>
     // neighbour keeps its sliver too.
     assert.deepStrictEqual(first.bandGhostSides, ['left', 'right']);
     assert.deepStrictEqual(second.bandGhostSides, ['left', 'right']);
+});
+
+test('band: mixed-pin strip keeps ONE budget across the whole focus cycle (v0.770)', () => {
+    // Incident shape (engine.log 12-22 16:30 mon1): strip [Disks, Skischule,
+    // Downloads, OC] with hard pins on the two OUTER windows (976 / 820).
+    // The old per-page share depended on which page the current pan showed:
+    // the page carrying Disks (976) produced an 882 auto share, the page
+    // carrying Downloads (820) produced 1038, and cycling focus resized the
+    // autos back and forth (882 <-> 1038) — the pan x-coordinate resized
+    // windows. The canonical budget is the min across candidate pages, so
+    // every pan and every focus shares ONE width set.
+    const strip = { winKeys: ['d', 's', 'l', 'o'], widthOverrides: { d: 976, l: 820 } };
+    let ref = null;
+    for (let fi = 0; fi < 4; fi++) {
+        for (const prevOffset of [0, 798, 1658, 1970]) {
+            const r = bandLayout(Object.assign({}, strip, { focusIndex: fi, prevOffset }));
+            if (ref === null) ref = r.bandWidths;
+            assert.deepStrictEqual(r.bandWidths, ref,
+                `focus ${fi} / prevOff ${prevOffset} chose a different budget`);
+        }
+    }
+    // The min-base page is the one carrying the 976 pin: 1920 - 976 - 54
+    // (two ghost sides) = 890 for the single auto slot. Never the 1046 the
+    // Downloads page would have offered.
+    assert.deepStrictEqual(ref, [976, 890, 820, 890]);
+    // The promise the incident broke: the Disks page never overflows —
+    // 976 + 890 = 1866 fits the band with room for the right sliver.
+    assert.ok(976 + 890 <= WA.width);
 });
 
 // ---------------------------------------------------------------------------

@@ -1374,13 +1374,24 @@ class Engine {
     #stripSnapshot(ws, mon) {
         const monSt = this.#monState(ws, mon, false);
         const eg = this.#effectiveGaps(ws);
-        const workArea = wu.getTilingWorkArea(mon, eg.outerGap);
-        // v0.769: the canonical scrolling band honors outerGap like every
-        // other planner path. It used to run on the usable area directly,
-        // which made outerGap dead for normal retiles (vertical and
-        // horizontal). The band keeps its own field for snap-API
-        // compatibility; it is the gap-applied area.
-        const bandWorkArea = workArea;
+        const usableArea = wu.getUsableScreenArea(mon);
+        const workArea = wu.applyOuterGapToArea(usableArea, eg.outerGap);
+        // v0.769: the canonical scrolling band honors outerGap vertically —
+        // it used to run on the usable area directly, which made outerGap
+        // dead for normal retiles. v0.770: horizontally the band is FLUSH
+        // with the monitor (panel-excluded usable x/width, NOT gap-inset):
+        // the outer-edge slivers — and the window edges they mark — sit on
+        // the physical monitor edges (x=0 / monitor seam / x=width) and the
+        // band extends into the outerGap margin. Top/bottom keep the gap
+        // inset (y/height from the gap-applied area). The band keeps its own
+        // field for snap-API compatibility; the legacy planner still runs on
+        // the gap-applied workArea.
+        const bandWorkArea = usableArea ? {
+            x: usableArea.x,
+            y: workArea ? workArea.y : usableArea.y,
+            width: usableArea.width,
+            height: workArea ? workArea.height : usableArea.height,
+        } : workArea;
         if (!workArea || workArea.width < 50 || workArea.height < 50) return null;
 
         // Membership by the landing rule, not by Muffin's stored assignment
@@ -2320,11 +2331,18 @@ class Engine {
             // (unf0 = 0 -> the budget share applied to nobody), so a pan
             // onto a strip whose visible windows all carried a width left
             // the leftover as an edge void (symptom B). The band contract
-            // always fills the band with one canonical width budget. Only
-            // the deliberate opt-outs keep the legacy solver: resize-push,
-            // reveal-hold and coordinate-pin (which run the reposition
-            // planner instead).
-            const bandContract = !pushKey && !(opts && opts.holdAnchor) && !pinActive;
+            // always fills the band with one canonical width budget.
+            // v0.770: resize-push retiles JOIN the band contract. The legacy
+            // solver froze the hard pins (976 + 820 on the incident strip)
+            // and collapsed the autos to min-lane frames (111px), overflowing
+            // the band by 134px until frame-settle gave up (DIVERGED,
+            // overlapping neighbours — engine.log 12-22 16:3x mon1). The
+            // band gives post-resize autos the canonical pan-independent
+            // share; the user's fresh resize width is a hard override the
+            // band keeps exactly. Only the remaining deliberate opt-outs
+            // keep the legacy solver: reveal-hold and coordinate-pin (which
+            // run the reposition planner instead).
+            const bandContract = !(opts && opts.holdAnchor) && !pinActive;
             const plannerWorkArea = bandContract ? (snap.bandWorkArea || snap.workArea) : snap.workArea;
 
             const strip = computeScrollLayout({
@@ -2357,8 +2375,9 @@ class Engine {
                 peekPx: peekSlicePx,
                 minSlicePx: peekSlicePx,
                 // Canonical band plans use final virtual intersections for
-                // slivers and one width budget. Activation snaps, resize push,
-                // reveal holds and coordinate-pin plans keep the legacy solver.
+                // slivers and one width budget. Reveal holds and
+                // coordinate-pin plans keep the legacy solver; activation
+                // snaps (v0.763) and resize pushes (v0.770) run on the band.
                 bandContract,
                 // v0.708: cropped-activation sliver — the activation snap moves
                 // inland by this many px so the cropped-side neighbour keeps a

@@ -398,6 +398,72 @@ function computeBandContractLayout(o) {
     const maxOffIdx = Math.max(0, n - visible);
     const allowGhosts = n > visible;
 
+    // v0.770 CANONICAL PAN-INDEPENDENT BUDGET. The auto share is a property of
+    // the whole strip, not of whichever page the current pan happens to show.
+    // The old per-page share let the reference page flip with prevOffset: a
+    // page whose visible run carried a bigger pin (Disks 976) produced a
+    // smaller auto share than a page with a smaller pin (Downloads 820), so
+    // cycling focus resized the auto windows back and forth (engine.log
+    // 12-22 16:30 mon1: 882 <-> 1038). Compute the LARGEST share that fits
+    // EVERY candidate page instead — the min across pages. A page whose pins
+    // alone overflow the band cannot constrain the share (explicit pins may
+    // overflow, see the pin tests). The rounding remainder is canonicalized
+    // the same way so the leftover pixel never lands on a page-dependent slot.
+    let canonicalBase = null;
+    let canonicalRemainder = 0;
+    {
+        const reserve = allowGhosts ? ghostSideReservePx(2, ghostW, gapHalfA) : 0;
+        for (let s = 0; s <= maxOffIdx; s++) {
+            const end = Math.min(n, s + visible);
+            let fixedVisible = 0;
+            let unfixedVisible = 0;
+            for (let j = s; j < end; j++) {
+                const k = String(keys[j]);
+                if (!soft.has(k) && overrideWidth(j)) fixedVisible += overrideWidth(j);
+                else unfixedVisible++;
+            }
+            if (unfixedVisible === 0) continue;
+            const available = wa.width - fixedVisible - reserve;
+            if (available < unfixedVisible * minW) continue;
+            const base = Math.floor(available / unfixedVisible);
+            if (canonicalBase === null || base < canonicalBase) {
+                canonicalBase = base;
+                canonicalRemainder = available - base * unfixedVisible;
+            }
+        }
+        if (canonicalBase === null) canonicalBase = minW;
+    }
+    const canonicalWidths = new Array(n);
+    for (let j = 0; j < n; j++) {
+        const k = String(keys[j]);
+        canonicalWidths[j] = soft.has(k) ? canonicalBase : (overrideWidth(j) || canonicalBase);
+    }
+    if (canonicalRemainder > 0) {
+        // Distribute the leftover pixels across ALL non-pinned slots — soft
+        // stamps AND plain autos (the old per-page pass rounded the whole
+        // unfixed set) — MIDDLE-OUT: the same order the old 'middle' rounding
+        // mode used and the tie-break winner of candidate selection (order 0).
+        // Center slots absorb the slack; the strip-edge slots keep the base
+        // share that the sliver contract's crossing geometry is measured
+        // against. One fixed rule for every candidate: the remainder can
+        // never move with the pan. A page whose pins leave slack beyond its
+        // own remainder may absorb the extra pixel into the ghost
+        // reservation; the reservation is a hypothesis, not a prediction.
+        const unfixed = [];
+        for (let j = 0; j < n; j++) {
+            const k = String(keys[j]);
+            if (soft.has(k) || !overrideWidth(j)) unfixed.push(j);
+        }
+        unfixed.sort((a, b) => {
+            const da = Math.abs(a - (n - 1) / 2);
+            const db = Math.abs(b - (n - 1) / 2);
+            return da - db || a - b;
+        });
+        for (let i = 0; i < unfixed.length && i < canonicalRemainder; i++) {
+            canonicalWidths[unfixed[i]] += 1;
+        }
+    }
+
     // Build complete candidate plans. `reserveSides` is a budget hypothesis,
     // never a prediction of the visible ghosts: the returned sides always come
     // from the final virtual intersections. v0.768 STABLE BUDGET: every
@@ -409,62 +475,14 @@ function computeBandContractLayout(o) {
     // existing pan win; explicit boundaries are only a fallback for a
     // degenerate pan.
     const makePlan = (reserveSides, order, roundingMode, offsetMode, startIndex) => {
-        const visEnd = Math.min(n, startIndex + visible);
-        let fixedVisible = 0;
-        let unfixedVisible = 0;
-        for (let j = startIndex; j < visEnd; j++) {
-            const k = String(keys[j]);
-            const pinned = !soft.has(k) && overrideWidth(j);
-            if (pinned) fixedVisible += pinned;
-            else unfixedVisible++;
-        }
-        const reserve = allowGhosts ? ghostSideReservePx(reserveSides, ghostW, gapHalfA) : 0;
-        const available = wa.width - fixedVisible - reserve;
-        const base = unfixedVisible > 0
-            ? Math.max(minW, Math.floor(available / unfixedVisible))
-            : Math.max(minW, Math.floor(wa.width / Math.max(1, visible)));
-        const widths = new Array(n);
-        for (let j = 0; j < n; j++) {
-            const k = String(keys[j]);
-            widths[j] = soft.has(k) ? base : (overrideWidth(j) || base);
-        }
-        // Distribute rounding as part of each candidate. Global modes provide
-        // deterministic defaults; visible modes make the two strip-end budgets
-        // exact even when the spare pixel belongs to a different strip slot.
-        // The final pan, not the focus index, selects among these candidates.
-        if (unfixedVisible > 0 && available >= unfixedVisible * minW) {
-            let remainder = available - base * unfixedVisible;
-            const unfixed = [];
-            const visibleUnfixed = [];
-            for (let j = 0; j < n; j++) {
-                const k = String(keys[j]);
-                if (!soft.has(k) && overrideWidth(j)) continue;
-                unfixed.push(j);
-                if (j >= startIndex && j < visEnd) visibleUnfixed.push(j);
-            }
-            const bumped = new Set();
-            const bump = (j) => {
-                if (j === undefined || bumped.has(j) || remainder <= 0) return;
-                widths[j] = base + 1;
-                bumped.add(j);
-                remainder--;
-            };
-            const distribute = (indices, mode) => {
-                let ordered = indices.slice();
-                if (mode === 'end') ordered.reverse();
-                if (mode === 'middle') {
-                    ordered.sort((a, b) => {
-                        const da = Math.abs(a - (n - 1) / 2);
-                        const db = Math.abs(b - (n - 1) / 2);
-                        return da - db || a - b;
-                    });
-                }
-                for (const j of ordered) bump(j);
-            };
-            const visibleMode = roundingMode.indexOf('visible') === 0;
-            const mode = visibleMode ? roundingMode.slice(7).toLowerCase() : roundingMode;
-            distribute(visibleMode ? visibleUnfixed : unfixed, mode || 'start');
-        }
+        // v0.770: every candidate carries the SAME canonical pan-independent
+        // width budget (computed once above from the whole strip). The
+        // per-page share and its rounding used to live here; they are exactly
+        // what let the pan x-coordinate resize a window — the reference page's
+        // pin composition flipped the share with prevOffset. startIndex still
+        // anchors the candidate's page hypothesis for selection, but it can no
+        // longer change a width.
+        const widths = canonicalWidths.slice();
 
         const cum = new Array(n + 1).fill(0);
         for (let j = 0; j < n; j++) cum[j + 1] = cum[j] + widths[j];
