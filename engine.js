@@ -109,6 +109,14 @@ class Engine {
     #timers = new Set();                   // every Mainloop timeout owned by this engine
     #timerGroups = new Map();              // group -> Mainloop source ids
     #restoringEngineMinimizedKeys = new Set(); // async unminimize; keep strip membership
+    // v0.762 (D2): keys whose OUR-OWN async minimize hop is still in flight.
+    // w.minimize() is asynchronous in Muffin: between the call and the window
+    // actually reporting minimized, isMinimized() reads false. Without this
+    // set the retile-end reconcile mistook that gap for an EXTERNAL restore,
+    // cleared the membership flag, and the next pass re-minimized — the
+    // observed "minimize key=N engineMin=false" oscillation (and the failed
+    // recoveries that leave a bare gap when Super+Left/Right pans past a slot).
+    #minimizingEngineMinimizedKeys = new Set();
     #destroyed = false;
     #activationSequence = 0;               // invalidates delayed restore intent
     #connected = [];                       // [target, handlerId] pairs to disconnect
@@ -182,6 +190,12 @@ class Engine {
     // window. Each probe completes the restore and force-retiles once the
     // window maps (bounded with backoff while it does not).
     #restoreFollowupTimers = Object.create(null);
+    // v0.762 (D2): pending async-MINIMIZE follow-up probes (key -> Mainloop
+    // source id). Mirrors the restore probe: completes the membership once
+    // w.minimize() lands, prunes it if the window closes mid-hop, and drops
+    // the pending flag if the WM never honors the minimize so the reconcile
+    // can treat the window as live instead of holding a lie forever.
+    #minimizeFollowupTimers = Object.create(null);
     // v0.730: pending click-activation (press -> release). Pressing a strip
     // window that hangs past the work-area edge activates it even though
     // focus-follows-mouse already focused it (no focus notify follows the
@@ -631,7 +645,9 @@ class Engine {
         for (const id of Array.from(this.#timers)) this.#cancelTimer(id);
         this.#timerGroups.clear();
         this.#restoringEngineMinimizedKeys.clear();
+        this.#minimizingEngineMinimizedKeys.clear();
         this.#restoreFollowupTimers = Object.create(null);
+        this.#minimizeFollowupTimers = Object.create(null);
         this.#schedTimers = Object.create(null);
         this.#retileRevisions = Object.create(null);
         if (this.#ghosts) { this.#ghosts.destroyAll(); this.#ghosts = null; }
@@ -1415,6 +1431,11 @@ class Engine {
         this.#restoreFollowupTimers = Object.create(null);
     }
 
+    #cancelMinimizeFollowups() {
+        for (const id of Object.values(this.#minimizeFollowupTimers)) this.#cancelTimer(id);
+        this.#minimizeFollowupTimers = Object.create(null);
+    }
+
     // v0.761 (D1): BOUNDED RESTORE FOLLOW-UP. #restoreEngineMinimized issues
     // an asynchronous unminimize(); the retile that initiated it skips the
     // still-minimized key, and the hop's geometry signals land inside the
@@ -1456,6 +1477,58 @@ class Engine {
                 }
                 if (tries < 8) attempt(Math.min(delay * 2, 1600), tries + 1);
             }, 'restore');
+        };
+        attempt(400, 1);
+    }
+
+    // v0.762 (D2): BOUNDED MINIMIZE FOLLOW-UP. #minimizeEngineWindow issues
+    // an asynchronous minimize(); until it lands the window still reads
+    // NOT-minimized, and a retile inside that gap must not mistake the gap
+    // for an external restore (the v0.761 oscillation: reconcile cleared the
+    // membership flag, the next pass re-minimized with engineMin=false, and
+    // a slot panned past by Super+Left/Right could strand as a bare gap).
+    // The probe resolves the hop: once the window reports minimized the
+    // pending flag lifts (membership stays — it is honest now); a window
+    // that closes mid-hop is pruned; and a minimize the WM never honors
+    // drops the flag after the bound so the reconcile can treat the window
+    // as live instead of holding the lie forever. Like the restore probe the
+    // guard is the membership itself, so duplicate probes are inert.
+    #armMinimizeFollowup(key) {
+        const k = String(key);
+        if (this.#minimizeFollowupTimers[k]) return;
+        const attempt = (delay, tries) => {
+            this.#minimizeFollowupTimers[k] = this.#later(delay, () => {
+                delete this.#minimizeFollowupTimers[k];
+                if (this.#destroyed) return;
+                if (!this.#engineMinimizedKeys.has(k)) {
+                    this.#minimizingEngineMinimizedKeys.delete(k);
+                    return;
+                }
+                let w = null;
+                try {
+                    for (const cand of wu.listAllMetaWindows() || []) {
+                        if (String(this.#windowKey(cand)) === k) { w = cand; break; }
+                    }
+                } catch (e) {}
+                if (!w) {
+                    // The window closed mid-hop: prune the membership now.
+                    this.#engineMinimizedKeys.delete(k);
+                    this.#minimizingEngineMinimizedKeys.delete(k);
+                    if (this.#ghosts) this.#ghosts.destroy(k);
+                    return;
+                }
+                if (wu.isMinimized(w)) {
+                    // The hop landed — the membership is honest now.
+                    this.#minimizingEngineMinimizedKeys.delete(k);
+                    return;
+                }
+                if (tries < 8) attempt(Math.min(delay * 2, 1600), tries + 1);
+                else {
+                    // The WM never honored the minimize: drop the pending flag
+                    // so the retile-end reconcile treats the window as live.
+                    this.#minimizingEngineMinimizedKeys.delete(k);
+                }
+            }, 'minimize');
         };
         attempt(400, 1);
     }
@@ -2160,11 +2233,16 @@ class Engine {
                 if (wu.isMinimized(w)) continue;
                 this.#restoreEngineMinimized(k, w);
                 engineMin = this.#engineMinimizedKeys.has(k);
-            } else if (engineMin && !wu.isMinimized(w)) {
+            } else if (engineMin && !wu.isMinimized(w)
+                && !this.#minimizingEngineMinimizedKeys.has(k)) {
                 // v0.761 (D2): STALE FLAG. The window was restored externally
                 // (taskbar, wmctrl, a panel action) while the membership flag
                 // lingered — the retile-end reconcile never caught it because
                 // no retile ran inside the minimize's suppression window.
+                // v0.762: NOT when our own minimize hop is still in flight —
+                // isMinimized() reads false until Muffin lands it, and that
+                // gap is not an external restore (completing it here would
+                // clear the flag mid-hop and strand the window).
                 // Complete it HERE so the placement/minimize below treats the
                 // window as live instead of painting a ghost over a visible
                 // window and skipping its apply. The frame it came back on is
@@ -2494,9 +2572,14 @@ class Engine {
         try {
             // Meta.Window.minimize() takes no timestamp arg (Cinnamon 6.6).
             w.minimize();
+            // v0.762 (D2): the hop is asynchronous — mark it pending so the
+            // retile-end reconcile and the apply pass do NOT read the still-
+            // false isMinimized() as an external restore and clear the flag.
+            this.#minimizingEngineMinimizedKeys.add(key);
         } catch (e) {
             // Minimization refused after all: fall back to the old behavior.
             this.#engineMinimizedKeys.delete(key);
+            this.#minimizingEngineMinimizedKeys.delete(key);
             this.#ghosts.destroy(key);
         }
     }
@@ -2575,6 +2658,7 @@ class Engine {
         if (!w) {
             this.#engineMinimizedKeys.delete(key);
             this.#restoringEngineMinimizedKeys.delete(key);
+            this.#minimizingEngineMinimizedKeys.delete(key);
             if (this.#ghosts) this.#ghosts.destroy(key);
             return;
         }
@@ -2590,6 +2674,12 @@ class Engine {
                 this.#restoringEngineMinimizedKeys.add(key);
                 if (this.#ghosts) this.#ghosts.destroy(key);
                 this.#suppressGeomUntilByKey[key] = Date.now() + SUPPRESS_MS * 3;
+                // v0.762 (D2): a restore supersedes any pending minimize hop
+                // for this key (e.g. Super+Left/Right fired while the hop was
+                // still in flight). Drop the flag so the reconcile does not
+                // keep holding the window as engine-minimized once the
+                // unminimize lands.
+                this.#minimizingEngineMinimizedKeys.delete(key);
                 try { w.unminimize(); } catch (e) {}
                 // Capture the frame after the actual unmap->map hop. A WM
                 // restore can otherwise bring back a stale park width.
@@ -2613,9 +2703,11 @@ class Engine {
             return;
         }
         // The compositor has completed the restore. Only now may the key
-        // leave the engine-minimized/restoring sets.
+        // leave the engine-minimized/restoring sets. (v0.762: also drop any
+        // stale pending-minimize flag — the window is demonstrably live.)
         this.#engineMinimizedKeys.delete(key);
         this.#restoringEngineMinimizedKeys.delete(key);
+        this.#minimizingEngineMinimizedKeys.delete(key);
         if (this.#ghosts) this.#ghosts.destroy(key);
     }
 
@@ -2873,6 +2965,20 @@ class Engine {
                 if (!wu.isMinimized(w)) this.#restoreEngineMinimized(k, w);
                 continue;
             }
+            if (w && this.#minimizingEngineMinimizedKeys.has(k)) {
+                // v0.762 (D2): OUR OWN async minimize hop. While it is in
+                // flight isMinimized() reads false — that is NOT an external
+                // restore: keep the membership (and the ghost) so the window
+                // is not misclassified as user-minimized (which would strand
+                // its slot as a bare gap), and make sure the bounded probe is
+                // armed to resolve the hop. Once the hop lands (the window
+                // reports minimized) the membership is honest — drop the
+                // pending flag now instead of arming a pointless probe. A
+                // window that closed mid-hop (!w) falls through to cleanup.
+                if (wu.isMinimized(w)) this.#minimizingEngineMinimizedKeys.delete(k);
+                else this.#armMinimizeFollowup(k);
+                continue;
+            }
             if (!w || !wu.isMinimized(w)) {
                 this.#engineMinimizedKeys.delete(k);
                 this.#restoringEngineMinimizedKeys.delete(k);
@@ -2934,6 +3040,11 @@ class Engine {
             const wf = this.#state.windowFlags[key];
             if (wf) delete this.#state.windowFlags[key];
             this.#engineMinimizedKeys.delete(key);
+            // v0.762 (D2): a closed window also retires any in-flight restore
+            // or minimize hop — the probes would prune on their next tick, but
+            // the authoritative handler must not leave stale membership.
+            this.#restoringEngineMinimizedKeys.delete(key);
+            this.#minimizingEngineMinimizedKeys.delete(key);
             if (this.#ghosts) this.#ghosts.destroy(key);
             // v0.719: Muffin clears the workspace of a window DURING destroy,
             // so #wsIndex(w) frequently reads null here (observed: ws=null,
@@ -3797,6 +3908,7 @@ class Engine {
         this.#pendingClickActivation = null;
         this.#cancelEngineMinRechecks();
         this.#cancelRestoreFollowups();
+        this.#cancelMinimizeFollowups();
         for (const group of ['activation', 'recheck', 'pointer', 'startup', 'reset'])
             this.#cancelTimerGroup(group);
         this.#cancelScheduledRetile(ws);

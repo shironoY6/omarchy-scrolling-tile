@@ -853,3 +853,60 @@ test('engine newer activation cancels minimize recheck probes', t => {
             'a newer activation must cancel an older restore probe');
     }
 });
+
+test('engine pending async minimize hop keeps the strip slot (D2)', t => {
+    const h = makeHarness({
+        monitors: [{ x: 0, y: 0, width: 1000, height: 1000 }],
+        counts: [4], outerGap: 0,
+        setup(harness) {
+            const st = monitorsState(harness, 0);
+            st.order = harness.windows.map(w => w.key);
+            st.orderIdent = harness.windows.map(w => `${1000 + Number(w.key)}:fake-${w.key}`);
+            // Model Muffin's ASYNC minimize hop: the call is recorded, but the
+            // window stays mapped (minimized=false) until the test lands it.
+            for (const w of harness.windows) {
+                w.minimizeCalls = 0;
+                w.minimize = function () { this.minimizeCalls++; };
+            }
+        },
+    });
+    t.after(() => h.restore());
+    h.focusWindow = h.windows[1];
+    h.hooks.resetLayout(0);
+
+    // The off-view slots park; their minimize hops are still in flight.
+    const parked = h.windows.filter(w => w.minimizeCalls > 0);
+    assert.ok(parked.length > 0, 'the reset layout minimizes the off-view slots');
+    for (const w of parked) {
+        assert.strictEqual(w.minimizeCalls, 1,
+            `key=${w.key}: the hop must be issued exactly once — the retile-end ` +
+            'reconcile must not mistake the pending hop for an external restore ' +
+            'and clear the membership (the v0.761 oscillation)');
+        assert.strictEqual(w.minimized, false, 'the fake compositor hop is still pending');
+    }
+
+    // The retile-end reconcile must NOT classify a pending hop as an external
+    // restore: it keeps membership and arms the bounded follow-up instead of
+    // scheduling a competing retile. Run every pending retile/probe timer and
+    // confirm no window is re-minimized behind the pending hop.
+    const before = parked.map(w => w.minimizeCalls);
+    for (let guard = 0; guard < 24 && h.runNextTimer(); guard++) { /* drain */ }
+    parked.forEach((w, i) => {
+        assert.strictEqual(w.minimizeCalls, before[i],
+            `key=${w.key}: draining pending timers must not re-minimize a pending hop`);
+    });
+
+    // The follow-up probe resolved the hop once the window maps: a landed hop
+    // leaves the window honestly engine-minimized, still in the strip.
+    for (const w of parked) w.minimized = true;
+    h.hooks.retileWorkspace(0, true);
+    for (const w of parked) {
+        assert.strictEqual(w.minimized, true, 'the landed hop keeps the window minimized');
+        assert.strictEqual(w.minimizeCalls, 1, 'a settled engine-minimized slot is not re-minimized');
+    }
+    const st = monitorsState(h, 0);
+    for (const w of parked) {
+        assert.ok(!st.settledOrder || st.settledOrder.includes(w.key),
+            `key=${w.key}: a pending/landed minimize hop must not drop the strip slot`);
+    }
+});
