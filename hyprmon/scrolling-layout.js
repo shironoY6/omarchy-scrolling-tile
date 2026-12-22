@@ -476,7 +476,28 @@ function computeBandContractLayout(o) {
         } else if (focusFits && widths[fi] <= wa.width) {
             const lo = cum[fi + 1] - wa.width;
             const hi = cum[fi];
-            offset = _clamp(_clamp(prevOff, lo, hi), 0, maxOffset);
+            let off = _clamp(prevOff, lo, hi);
+            // v0.767: a clamped landing sits EXACTLY flush and the strip
+            // neighbour on that side only TOUCHES the work-area edge —
+            // touching is not crossing (:505), so no ghost lane appears and
+            // the middle pan loses its edge sliver (engine.log 12-22 11:18:
+            // the jump-to-Nemo clamped flush at cum[focus] and Disks ended
+            // exactly at the left edge, ghost-less, while the band contract
+            // promises a middle pan shows its edge slivers). Inset by one
+            // ghost-side reservation (ghostW + gapHalf, the same term as
+            // ghostSideReservePx) so the neighbour crosses and its lane
+            // appears with an exact innerGap seam to the focused frame.
+            // Only a TRUE middle pan (flush bound strictly inside
+            // 0/maxOffset) with a slot on that side; strip ends keep the
+            // opposite-sliver-only contract and interior pans (no clamping)
+            // are never moved.
+            const inset = ghostW + gapHalfA;
+            if (off === hi && hi > 0 && hi < maxOffset && fi > 0 && off - inset >= lo) {
+                off = hi - inset;
+            } else if (off === lo && lo > 0 && lo < maxOffset && fi < n - 1 && off + inset <= hi) {
+                off = lo + inset;
+            }
+            offset = _clamp(off, 0, maxOffset);
         } else if (focusFits) {
             offset = _clamp(cum[fi], 0, maxOffset);
         } else {

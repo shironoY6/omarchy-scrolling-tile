@@ -3645,7 +3645,9 @@ test('band: focus reveals from one fixed requested-pan width budget', () => {
         'changing focus must not choose a different rounding or edge-lane budget');
     // The requested pan and the two focus-reveal pans are different. Their
     // widths are shared, but the final intersections determine the slivers.
-    assert.deepStrictEqual(first.bandGhostSides, ['right']);
+    // v0.767: the focus-2 reveal no longer clamps flush — the inset keeps
+    // the left neighbour crossing, so both edge slivers appear.
+    assert.deepStrictEqual(first.bandGhostSides, ['left', 'right']);
     assert.deepStrictEqual(second.bandGhostSides, ['left', 'right']);
 
     assert.strictEqual(first.bandCellRectByKey.c.x >= 0
@@ -3685,13 +3687,20 @@ test('band: activation-pan input (hard pin + soft stamps + clamped frames) fills
         assert.deepStrictEqual(symptomB.rectByKey[k], ref.rectByKey[k],
             `rect ${k} drifted under the symptom-B input`);
     }
-    // The band is actually FILLED: the focus window sits flush at the right
-    // edge and its left neighbour crosses the band edge — no edge void.
+    // The band is actually FILLED: the focus window is fully visible (v0.767
+    // insets it off the flush-right landing), its left neighbour crosses the
+    // band edge with a sliver and the right neighbour keeps the opposite
+    // sliver — no edge void on either side.
     const b = symptomB.rectByKey.b;
     const c = symptomB.rectByKey.c;
+    const d = symptomB.rectByKey.d;
     assert.ok(b.x < WA.x, 'the left neighbour reaches past the band edge (no left void)');
     assertBandSeam(b, c, 18);
-    assert.strictEqual(c.x + c.width, WA.x + WA.width, 'the focus window is flush right');
+    assert.ok(c.x >= WA.x && c.x + c.width <= WA.x + WA.width,
+        'the focus window is fully visible');
+    assertBandSeam(c, d, 18);
+    assert.ok(d.x >= WA.x + WA.width - 18,
+        'the right neighbour keeps an 18px sliver (no right void)');
 
     // Contrast: the legacy snap planner on the SAME input retains the
     // clamped frames and leaves an edge void — this is the bug the band
@@ -3730,6 +3739,115 @@ test('band: pinned overflow also uses one focus-independent width budget', () =>
     assert.deepStrictEqual(second.bandWidths, first.bandWidths);
     // Focus may reveal a different final pan; sliver topology follows that
     // pan rather than being required to be identical across the two runs.
+    // v0.767: the focus-2 reveal insets off the flush lo clamp, so the right
+    // neighbour keeps its sliver too.
     assert.deepStrictEqual(first.bandGhostSides, ['left', 'right']);
-    assert.deepStrictEqual(second.bandGhostSides, ['left']);
+    assert.deepStrictEqual(second.bandGhostSides, ['left', 'right']);
+});
+
+// ---------------------------------------------------------------------------
+// v0.767: the anchor pan's clamp insets off a flush landing. A far jump can
+// clamp the requested offset onto the flush bound (the focus lands exactly
+// at the work-area edge); the neighbour on that side then only TOUCHES the
+// edge — touching is not crossing — so no ghost lane appears and the middle
+// pan loses its edge sliver. The clamp now insets by one ghost-side
+// reservation (ghostW + innerGap/2) when the landing is a true middle pan
+// (flush bound strictly inside 0/maxOffset) with a slot on that side, so the
+// neighbour crosses and its lane appears with an exact innerGap seam. The
+// guard blocks the inset when it would push an oversized focus off the work
+// area. Strip ends and interior pans are untouched.
+// ---------------------------------------------------------------------------
+
+test('band: clamped far-right jump insets — both edge slivers with exact seams', () => {
+    const r = bandLayout({ winKeys: ['a', 'b', 'c', 'd'], focusIndex: 1, prevOffset: 950 });
+    // The requested pan clamps onto the hi bound (933: focus flush left);
+    // v0.767 insets by 18 + 9 -> 906.
+    assert.strictEqual(r.offset, 906);
+    assert.deepStrictEqual(r.bandGhostSides, ['left', 'right']);
+    assert.deepStrictEqual(r.offscreenKeys, []);
+    assert.deepStrictEqual(r.crossingKeys, ['a', 'd']);
+    const a = rectOf(r, 'a');
+    const b = rectOf(r, 'b');
+    const c = rectOf(r, 'c');
+    const d = rectOf(r, 'd');
+    // Focus fully visible, inset from both edges.
+    assert.ok(b.x >= WA.x + 18 && b.x + b.width <= WA.x + WA.width - 18,
+        'focus fully visible');
+    // Left sliver: a's frame ends exactly at the lane; exact 18px seams all
+    // the way across the band.
+    assert.strictEqual(a.x + a.width, WA.x + 18, 'left neighbour ends at the sliver lane');
+    assertBandSeam(a, b, 18);
+    assertBandSeam(b, c, 18);
+    assertBandSeam(c, d, 18);
+    // Right sliver: d's frame starts exactly at the lane.
+    assert.strictEqual(d.x, WA.x + WA.width - 18, 'right neighbour starts at the sliver lane');
+});
+
+test('band: clamped far-left jump insets — opposite sliver appears, focus fully visible', () => {
+    const r = bandLayout({ winKeys: ['a', 'b', 'c', 'd'], focusIndex: 2, prevOffset: 0 });
+    // Clamp onto the lo bound (919); inset -> 946. The left neighbour now
+    // sits fully offscreen (no ghost needed), the right neighbour keeps its
+    // sliver; the focus is no longer flush against the right edge.
+    assert.strictEqual(r.offset, 946);
+    assert.deepStrictEqual(r.bandGhostSides, ['right']);
+    assert.deepStrictEqual(r.offscreenKeys, ['a']);
+    assert.deepStrictEqual(r.crossingKeys, ['d']);
+    const b = rectOf(r, 'b');
+    const c = rectOf(r, 'c');
+    const d = rectOf(r, 'd');
+    assert.ok(c.x >= WA.x && c.x + c.width <= WA.x + WA.width - 18,
+        'focus fully visible with margin');
+    assertBandSeam(b, c, 18);
+    assertBandSeam(c, d, 18);
+    assert.strictEqual(d.x, WA.x + WA.width - 18, 'right sliver at the lane');
+});
+
+test('band: far jump onto a pinned strip no longer lands flush (incident shape)', () => {
+    // engine.log 12-22: a far jump clamped the focus flush at the work-area
+    // edge with the neighbours merely touching — no ghost lane, sliver-less
+    // edges. The planner must now keep the focus fully visible with an
+    // exact-seam sliver on the opposite edge (a strip-end pan here; the
+    // flush hi landing is gone either way).
+    const base = {
+        winKeys: ['a', 'b', 'c', 'd'], focusIndex: 1,
+        widthOverrides: { a: 120, b: 955, c: 946, d: 120 },
+    };
+    for (const prevOffset of [221, 946]) {
+        const r = bandLayout(Object.assign({}, base, { prevOffset }));
+        assert.notStrictEqual(r.offset, 120, 'no flush landing at the hi bound');
+        const b = rectOf(r, 'b');
+        assert.ok(b.x >= 0 && b.x + b.width <= WA.width, 'focus fully visible');
+        assert.ok(b.x > 0, 'focus is not flush against the left edge');
+        assert.deepStrictEqual(r.offscreenKeys, ['d']);
+        assert.deepStrictEqual(r.bandGhostSides, ['right']);
+        const a = rectOf(r, 'a');
+        const c = rectOf(r, 'c');
+        assertBandSeam(a, b, 18);
+        assertBandSeam(b, c, 18);
+        assert.ok(c.x < WA.x + WA.width && c.x + c.width > WA.x + WA.width - 18,
+            'the crossing neighbour reaches the right lane');
+    }
+});
+
+test('band: oversized focus clamps flush — the inset guard keeps it fully visible', () => {
+    // widths[focus] = 1900 > wa.width - 27: insetting would push the focus
+    // off the work area, so the guard blocks and the flush hi landing stays.
+    const r = bandLayout({
+        winKeys: ['a', 'b', 'c', 'd'], focusIndex: 1, prevOffset: 99999,
+        widthOverrides: { a: 120, b: 1900, c: 120, d: 120 },
+    });
+    const bCell = r.bandCellRectByKey.b;
+    assert.strictEqual(bCell.x, 0, 'flush hi landing preserved');
+    assert.ok(bCell.x >= 0 && bCell.x + bCell.width <= WA.width, 'focus fully on screen');
+});
+
+test('band: strip-end pans keep the flush contract — no inset', () => {
+    // Focus a at the strip start: the bound is 0, not interior -> no inset.
+    const left = bandLayout({ winKeys: ['a', 'b', 'c', 'd'], focusIndex: 0, prevOffset: 0 });
+    assert.strictEqual(left.offset, 0);
+    assert.strictEqual(rectOf(left, 'a').x, WA.x, 'focus flush at the strip start');
+    // Focus d at the strip end: the bound equals maxOffset -> no inset.
+    const right = bandLayout({ winKeys: ['a', 'b', 'c', 'd'], focusIndex: 3, prevOffset: 99999 });
+    const dCell = right.bandCellRectByKey.d;
+    assert.strictEqual(dCell.x + dCell.width, WA.x + WA.width, 'focus flush at the strip end');
 });
