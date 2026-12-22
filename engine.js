@@ -244,6 +244,13 @@ class Engine {
                         if (!monSt || typeof monSt !== 'object') continue;
                         monSt.order = null;
                         monSt.widths = Object.create(null);
+                        // v0.763: provenance must be wiped WITH the table it
+                        // describes. Surviving soft-key entries pointed at
+                        // keys whose widths were just cleared (inert but
+                        // stale), and a fresh stamp for the same key would
+                        // carry a double provenance. Session-scoped, like
+                        // order/widths.
+                        if (Array.isArray(monSt.autoWidths)) monSt.autoWidths = [];
                         // v0.727: the manual-coords table is window-keyed
                         // (stable sequence) like order/widths — session-scoped.
                         monSt.coords = Object.create(null);
@@ -1268,10 +1275,40 @@ class Engine {
             const ordered = monSt.settledOrder.filter(k => have.has(k));
             const rest = winKeys.filter(k => ordered.indexOf(k) < 0);
             if (ordered.length) stripKeys = mergeReturning(ordered, rest);
+        } else if (monSt && Array.isArray(monSt.orderIdent) && monSt.orderIdent.length) {
+            // v0.763: IDENTITY-ORDER FALLBACK (D5). Reset clears settledOrder
+            // but preserves orderIdent; without this tier the strip fell
+            // through to the live x-sort, which reads the frames still on
+            // screen at reset time — and those are PARKED frames: a pan
+            // leaves them anywhere, so the x-sort read a lie, flipped the
+            // strip, and the flip then overwrote orderIdent itself (the
+            // persist block below only guards pure SHRINKS). Rank the
+            // current windows by the persisted identity order instead — it
+            // survives resets and restarts and never lies about position.
+            // Brand-new windows (no identity in orderIdent yet) merge in by
+            // x-rank via mergeReturning.
+            const queues = Object.create(null);
+            for (const w of wins) { // wins are x-sorted just above
+                const idt = this.#windowIdent(w);
+                if (!idt) continue;
+                const k = String(this.#windowKey(w));
+                if (!queues[idt]) queues[idt] = [];
+                queues[idt].push(k);
+            }
+            const ordered = [];
+            for (const idt of monSt.orderIdent) {
+                const q = queues[idt];
+                if (!q) continue;
+                while (q.length) ordered.push(q.shift());
+            }
+            const rest = winKeys.filter(k => ordered.indexOf(k) < 0);
+            if (ordered.length) stripKeys = mergeReturning(ordered, rest);
         }
-        // No explicit order and no usable settled order -> live x-sort (the
-        // default stripKeys above), matching what reset-layout (Shift+Super+R)
-        // produces when it clears order, orderIdent and lastLayout.
+        // No explicit order, no usable settled order and no identity order ->
+        // live x-sort (the default stripKeys above). Only a genuinely fresh
+        // strip (no orderIdent yet) reaches here; reset-layout preserves
+        // orderIdent, so a reset re-derives by identity rank, never by
+        // parked-frame x pixels.
 
         // v0.713: persist the (final) strip order under pid+WM_CLASS identity
         // so it resumes across WM restarts; save only when it changed. A pure
@@ -1779,11 +1816,13 @@ class Engine {
             // to whatever pin was newest). By here the mirror already names
             // the winner and the initialization above reads it.
             const pinActive = Object.keys(pinsByKey).length > 0 && !pushKey;
-            // Once a canonical band has been established, an ordinary retile
-            // must keep using that contract. In particular, a cropped frame
-            // left by an async restore is not a reason to silently switch to
-            // the legacy outer-gap snap planner. Explicit activation, resize,
-            // reveal-hold and coordinate-pin paths remain the legacy opt-outs.
+            // v0.763: the canonical band is now the DEFAULT for ordinary
+            // retiles (see the bandContract computation below), so this
+            // flag only feeds the zero-motion gate further up: a retile
+            // whose PREVIOUS plan was canonical does not need the legacy
+            // gate's realized-in-order blessing. Explicit activation,
+            // resize, reveal-hold and coordinate-pin paths remain the
+            // legacy opt-outs.
             const activationIntent = !!(this.#activeTargetKey() || this.#pendingClickActivation
                 || (opts && opts.activation));
             const preserveCanonicalBand = !!(prevLayout && prevLayout.bandContract && !activationIntent
@@ -2034,8 +2073,18 @@ class Engine {
             // snap planner (and its inset work area) after the state clear.
             const untrustedPrevOffset = !!(opts && opts.untrustedPrevOffset);
             if (untrustedPrevOffset || preserveCanonicalBand) snapSide = null;
-            const bandContract = preserveCanonicalBand
-                || (!snapSide && !pushKey && !(opts && opts.holdAnchor) && !pinActive);
+            // v0.763: the canonical band is the DEFAULT contract for every
+            // ordinary retile — including activation pans (focus-neighbor,
+            // ghost click, taskbar activation). The legacy snap planner
+            // retained realized/override widths without redistribution
+            // (unf0 = 0 -> the budget share applied to nobody), so a pan
+            // onto a strip whose visible windows all carried a width left
+            // the leftover as an edge void (symptom B). The band contract
+            // always fills the band with one canonical width budget. Only
+            // the deliberate opt-outs keep the legacy solver: resize-push,
+            // reveal-hold and coordinate-pin (which run the reposition
+            // planner instead).
+            const bandContract = !pushKey && !(opts && opts.holdAnchor) && !pinActive;
             const plannerWorkArea = bandContract ? (snap.bandWorkArea || snap.workArea) : snap.workArea;
 
             const strip = computeScrollLayout({
@@ -4056,11 +4105,18 @@ class Engine {
     // v0.752: WIDTH TRUTH PASS. An AUTO-stamped cell width must describe the
     // window's real frame; when it does not, the frame wins. Guards against
     // re-learning LIES: engine-minimized windows (park lie), untrusted
-    // frames, and ECHO frames — a frame equal to the rect the engine itself
-    // snapped last time is not independent evidence, re-stamping it would
-    // lock in every clamped plan output (the ratchet). USER widths (from a
-    // resize grab) are authoritative and never re-derived here — a user
-    // resize already re-stamps them at grab end.
+    // frames, and ECHO frames — a frame whose width equals the rect the
+    // engine itself snapped last time is not independent evidence, re-stamping
+    // it would lock in every clamped plan output (the ratchet). v0.763: the
+    // echo guard is WIDTH-only — a pan moves the window (x changes) without
+    // telling us anything new about its width, so requiring the x to match
+    // too let every panned echo through as "independent evidence". And a
+    // window inside the async minimize hop (#minimizingEngineMinimizedKeys,
+    // the D2 pending set) carries a transitional frame — the park snap or a
+    // Muffin clamp of our own plan — which is never evidence either; reading
+    // it is what ping-ponged the table 310<->933 within 36ms (engine.log
+    // 12-21 10:09). USER widths (from a resize grab) are authoritative and
+    // never re-derived here — a user resize already re-stamps them at grab end.
     #reconcileAutoWidths(ws, mon, snap) {
         const st = snap.monSt;
         if (!st || !st.widths) return false;
@@ -4071,7 +4127,8 @@ class Engine {
             const cur = st.widths[k];
             if (cur === undefined || !Number.isFinite(Number(cur))) continue;
             if (auto.indexOf(k) < 0) continue; // USER stamp — authoritative
-            if (this.#engineMinimizedKeys.has(k) || this.#restoringEngineMinimizedKeys.has(k)) continue;
+            if (this.#engineMinimizedKeys.has(k) || this.#restoringEngineMinimizedKeys.has(k)
+                || this.#minimizingEngineMinimizedKeys.has(k)) continue;
             if (this.#untrustedFrameKeys && this.#untrustedFrameKeys.has(k)) continue;
             const w = snap.winByKey[k];
             if (!w || wu.isMinimized(w)) continue;
@@ -4079,9 +4136,7 @@ class Engine {
             try { fr = w.get_frame_rect(); } catch (e) {}
             if (!fr || !Number.isFinite(fr.width) || fr.width <= 0) continue;
             const applied = this.#lastAppliedByKey[k];
-            if (applied
-                && Math.abs(fr.width - applied.width) <= 4
-                && Math.abs(fr.x - applied.x) <= 4) continue; // engine echo
+            if (applied && Math.abs(fr.width - applied.width) <= 4) continue; // engine echo
             const honest = Math.floor(fr.width) + gap;
             if (Math.abs(honest - Number(cur)) <= 24) continue; // tolerance
             st.widths[k] = honest;

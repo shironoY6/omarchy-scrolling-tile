@@ -3656,6 +3656,63 @@ test('band: focus reveals from one fixed requested-pan width budget', () => {
     'focus 3 is revealed without changing widths');
 });
 
+test('band: activation-pan input (hard pin + soft stamps + clamped frames) fills the band', () => {
+    // Symptom B (live geometry, 2026-12-22): an activation pan landed on a
+    // strip whose visible windows all carried widths — a hard user pin plus
+    // engine-soft stamps — while their realized frames were clamped narrow
+    // (Muffin did not honour the previous plan). The legacy snap planner
+    // retained those widths (unf0 = 0 -> the budget share applied to nobody)
+    // and left the leftover as an edge void. The canonical band must fill
+    // instead: soft stamps and clamped frames are planner-inert, the hard
+    // pin stays exact, and the visible run tiles the band edge to edge.
+    const base = { winKeys: ['a', 'b', 'c', 'd'], focusIndex: 2, prevOffset: 0 };
+    // Reference: the same strip with ONLY the hard pin — no stale soft
+    // stamps, no clamped frames.
+    const ref = bandLayout(Object.assign({}, base, { widthOverrides: { a: 638 } }));
+    // The symptom-B input on top of it.
+    const symptomB = bandLayout(Object.assign({}, base, {
+        widthOverrides: { a: 638, b: 969, c: 951, d: 969 },
+        softWidthKeys: ['b', 'c', 'd'],
+        realizedByKey: {
+            a: { x: 0, width: 620 }, b: { x: 638, width: 933 },
+            c: { x: 1589, width: 933 }, d: { x: 2540, width: 933 },
+        },
+        focusRealized: { x: 1589, width: 200 },
+    }));
+    assert.deepStrictEqual(symptomB.bandWidths, ref.bandWidths,
+        'soft stamps and clamped frames must be planner-inert');
+    for (const k of ref.keysInOrder) {
+        assert.deepStrictEqual(symptomB.rectByKey[k], ref.rectByKey[k],
+            `rect ${k} drifted under the symptom-B input`);
+    }
+    // The band is actually FILLED: the focus window sits flush at the right
+    // edge and its left neighbour crosses the band edge — no edge void.
+    const b = symptomB.rectByKey.b;
+    const c = symptomB.rectByKey.c;
+    assert.ok(b.x < WA.x, 'the left neighbour reaches past the band edge (no left void)');
+    assertBandSeam(b, c, 18);
+    assert.strictEqual(c.x + c.width, WA.x + WA.width, 'the focus window is flush right');
+
+    // Contrast: the legacy snap planner on the SAME input retains the
+    // clamped frames and leaves an edge void — this is the bug the band
+    // dispatch (v0.763) removes.
+    const legacy = computeScrollLayout(Object.assign({
+        workArea: WA, columns: 2, minWidth: 120, innerGap: 18,
+        ghostSliverPx: 18, minSlicePx: 192, mode: 'snap', snapSide: 'right',
+    }, base, {
+        widthOverrides: { a: 638, b: 969, c: 951, d: 969 },
+        softWidthKeys: ['b', 'c', 'd'],
+        realizedByKey: {
+            a: { x: 0, width: 620 }, b: { x: 638, width: 933 },
+            c: { x: 1589, width: 933 }, d: { x: 2540, width: 933 },
+        },
+        focusRealized: { x: 1589, width: 200 },
+    }));
+    const leftMost = Math.min(...Object.values(legacy.rectByKey).map(r => r.x));
+    assert.ok(leftMost > WA.x,
+        `legacy snap retains the clamped widths and leaves an edge void (leftMost=${leftMost})`);
+});
+
 test('band: pinned overflow also uses one focus-independent width budget', () => {
     const base = {
         winKeys: ['a', 'b', 'c', 'd'],

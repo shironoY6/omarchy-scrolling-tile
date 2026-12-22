@@ -910,3 +910,211 @@ test('engine pending async minimize hop keeps the strip slot (D2)', t => {
             `key=${w.key}: a pending/landed minimize hop must not drop the strip slot`);
     }
 });
+
+test('engine activation-pan strip with a hard pin and clamped frames fills the canonical band (symptom B)', t => {
+    const h = makeHarness({
+        monitors: [{ x: 0, y: 0, width: 1000, height: 1000 }],
+        counts: [2], outerGap: 13, minimizeOffscreenWindows: false,
+    });
+    t.after(() => h.restore());
+
+    const st = monitorsState(h, 0);
+    st.widths = { 1: 300 }; // USER pin — authoritative, not in autoWidths
+    st.autoWidths = [];
+    const w1 = h.windows[0], w2 = h.windows[1];
+    h.focusWindow = w2;
+
+    // Warm-up retile: consumes the startup-rebuild flag (untrustedPrevOffset)
+    // and records the remembered band layout, like a strip that has been on
+    // screen before the pan.
+    h.hooks.retileWorkspace(0, true);
+
+    // Symptom-B inputs (live geometry, 2026-12-22): a USER-pinned width on the
+    // first slot plus realized frames Muffin clamped narrow on both windows,
+    // and the focus left CROPPED at the left edge. A click on the cropped
+    // strip sets the activation intent; the retile that follows is the
+    // activation pan. Pre-v0.763 that shape routed to the legacy snap
+    // planner (activation intent broke preserveCanonicalBand, the cropped
+    // focus set snapSide), which retained the realized/override widths
+    // without redistribution (unf0 = 0 -> the budget share applied to
+    // nobody) and left the leftover as an edge void. The canonical band —
+    // now the DEFAULT for ordinary retiles — keeps the explicit pin and
+    // re-shares the rest, filling the band edge to edge.
+    w1.rect = { x: 0, y: 30, width: 300, height: 970 };
+    w2.rect = { x: -150, y: 30, width: 300, height: 970 }; // cropped focus
+    h.hooks.onXClick(50, 500, 1, true, 1); // press on the cropped strip -> activation intent
+    h.hooks.retileWorkspace(0, true);
+
+    const area = h.usable[0];
+    assert.strictEqual(w1.rect.x, area.x, 'the pinned window stays flush at the band edge (no left void)');
+    assert.strictEqual(w1.rect.y, area.y);
+    assert.strictEqual(w1.rect.height, area.height);
+    assert.strictEqual(w2.rect.x + w2.rect.width, area.x + area.width,
+        'the focus window is flush right — the band is FILLED, no edge void');
+    assert.strictEqual(w2.rect.y, area.y);
+    assert.strictEqual(w2.rect.height, area.height);
+    assert.strictEqual(w2.rect.x - (w1.rect.x + w1.rect.width), 18, 'inner seam');
+    // The explicit pin survives verbatim: width-truth must not touch a USER
+    // stamp, and no soft stamp was invented for the re-shared window.
+    assert.deepStrictEqual(clone(st.widths), { 1: 300 });
+    assert.deepStrictEqual(st.autoWidths, []);
+});
+
+test('engine width-truth skips a width-only echo when a pan moves the frame (D4)', t => {
+    const h = makeHarness({
+        monitors: [{ x: 0, y: 0, width: 1000, height: 1000 }],
+        counts: [4], outerGap: 0, minimizeOffscreenWindows: false,
+    });
+    t.after(() => h.restore());
+
+    const startup = h.pendingTimerIds().find(id => h.pendingTimerDelay(id) === 150);
+    assert.ok(startup, 'startup retile timer was scheduled');
+    h.runTimer(startup);
+
+    // The applied plan widths — the same numbers the engine recorded for the
+    // echo guard. A stale soft table sits 60px above the honest value (frame
+    // + innerGap): past the 24px tolerance, so a pass without the echo guard
+    // would re-stamp the table to frame+gap.
+    const st = monitorsState(h, 0);
+    const appliedWidth = {};
+    for (const w of h.windows) appliedWidth[w.key] = Math.floor(w.rect.width);
+    for (const w of h.windows) st.widths[w.key] = appliedWidth[w.key] + 60;
+    st.autoWidths = h.windows.map(w => w.key);
+
+    // A PAN moves every frame's x WITHOUT changing any width: the frame is
+    // still the engine's own snap echoed back. The width-only echo guard must
+    // skip it — the old x-AND-width guard read the pan as independent evidence
+    // and re-stamped the table (the D4 width ratchet).
+    for (const w of h.windows) w.rect.x += 60;
+    h.hooks.retileWorkspace(0, false);
+
+    for (const w of h.windows) {
+        assert.strictEqual(st.widths[w.key], appliedWidth[w.key] + 60,
+            `key=${w.key}: a panned echo frame must not re-stamp the soft width`);
+    }
+    assert.deepStrictEqual(st.autoWidths, h.windows.map(w => w.key));
+});
+
+test('engine startup wipe clears session-scoped arrangement but keeps identity order', t => {
+    const h = makeHarness({
+        monitors: [{ x: 0, y: 0, width: 1000, height: 1000 }],
+        counts: [2],
+        setup(harness) {
+            const st = monitorsState(harness, 0);
+            st.widths = { 1: 999, 2: 888 };
+            st.autoWidths = ['1', '2'];
+            st.order = ['1', '2'];
+            st.orderIdent = ['1001:fake-1', '1002:fake-2'];
+            st.settledOrder = ['1', '2'];
+            st.coords = { 1: { x: 1, y: 2, width: 300, height: 400 } };
+            st.pin = { key: '2', rect: { x: 5, y: 6, width: 70, height: 80 } };
+        },
+    });
+    t.after(() => h.restore());
+
+    // The constructor's session wipe runs on the loaded state: window-keyed
+    // arrangement (order, widths, coords, pin) is cleared...
+    const st = monitorsState(h, 0);
+    assert.strictEqual(st.order, null, 'startup wipe clears the session-scoped order');
+    assert.deepStrictEqual(clone(st.widths), {}, 'startup wipe clears the width table');
+    // ...and the soft-width PROVENANCE is wiped WITH the table it describes
+    // (v0.763): surviving auto-key entries pointed at cleared widths.
+    assert.deepStrictEqual(st.autoWidths, [], 'startup wipe clears the soft-width provenance');
+    assert.deepStrictEqual(clone(st.coords), {}, 'startup wipe clears the manual coords');
+    assert.strictEqual(st.pin, null, 'startup wipe drops the retired pin');
+    // Identity order is NOT session-scoped — it resumes across restarts by
+    // design (v0.713), and the wipe must leave it alone.
+    assert.deepStrictEqual(st.orderIdent, ['1001:fake-1', '1002:fake-2']);
+    assert.deepStrictEqual(st.settledOrder, ['1', '2']);
+});
+
+test('engine reset re-derives the strip order from identity rank, not parked frames (D5)', t => {
+    const h = makeHarness({
+        monitors: [{ x: 0, y: 0, width: 1000, height: 1000 }],
+        counts: [4], outerGap: 0, minimizeOffscreenWindows: false,
+    });
+    t.after(() => h.restore());
+
+    const startup = h.pendingTimerIds().find(id => h.pendingTimerDelay(id) === 150);
+    assert.ok(startup, 'startup retile timer was scheduled');
+    h.runTimer(startup);
+
+    const st = monitorsState(h, 0);
+    assert.deepStrictEqual(st.settledOrder, ['1', '2', '3', '4'],
+        'the startup retile settled the identity/x order');
+    // On a fresh state the first retile creates the monitor entry only via
+    // the settled-order persist (the ident block above it still saw null);
+    // the NEXT reflow persists the identity order. Same as a fresh install:
+    // orderIdent lands on the second reflow.
+    assert.strictEqual(st.orderIdent, null,
+        'the first retile on a fresh state has no identity order yet');
+    h.hooks.retileWorkspace(0, true);
+    const identBefore = st.orderIdent;
+    assert.ok(Array.isArray(identBefore) && identBefore.length === 4,
+        'the second retile persisted the identity order');
+    assert.deepStrictEqual(identBefore, ['1001:fake-1', '1002:fake-2', '1003:fake-3', '1004:fake-4']);
+
+    // A pan parks the frames anywhere: reorder the live x order to [4,2,3,1].
+    // Reset clears settledOrder but preserves orderIdent; without the
+    // identity-rank tier the derivation read those PARKED frames as the new
+    // order, flipped the strip, and overwrote orderIdent with the lie.
+    const park = { 4: 0, 2: 250, 3: 500, 1: 750 };
+    for (const w of h.windows) {
+        w.rect = { x: park[w.key], y: h.usable[0].y, width: 200, height: h.usable[0].height };
+    }
+
+    h.hooks.resetLayout(0);
+
+    assert.deepStrictEqual(st.settledOrder, ['1', '2', '3', '4'],
+        'post-reset order comes from the identity rank, never the parked x pixels');
+    assert.deepStrictEqual(st.orderIdent, identBefore,
+        'the identity order survives the reset unchanged');
+    // The strip relaid in identity order (focus '2' between '1' and '3').
+    const xOrder = h.windows.slice().sort((a, b) => a.rect.x - b.rect.x).map(w => w.key);
+    assert.deepStrictEqual(xOrder, ['1', '2', '3', '4'], 'the x order follows the identity order');
+});
+
+test('engine pending minimize hop never re-stamps soft widths (D4+D2)', t => {
+    const h = makeHarness({
+        monitors: [{ x: 0, y: 0, width: 1000, height: 1000 }],
+        counts: [4], outerGap: 0,
+        setup(harness) {
+            const st = monitorsState(harness, 0);
+            st.order = harness.windows.map(w => w.key);
+            st.orderIdent = harness.windows.map(w => `${1000 + Number(w.key)}:fake-${w.key}`);
+            // Model Muffin's ASYNC minimize hop: the call is recorded, but the
+            // window stays mapped (minimized=false) until the test lands it.
+            for (const w of harness.windows) {
+                w.minimizeCalls = 0;
+                w.minimize = function () { this.minimizeCalls++; };
+            }
+        },
+    });
+    t.after(() => h.restore());
+    h.focusWindow = h.windows[1];
+    h.hooks.resetLayout(0);
+
+    const parked = h.windows.filter(w => w.minimizeCalls > 0);
+    assert.ok(parked.length > 0, 'the reset layout minimizes the off-view slots');
+
+    // A stale soft width far from any honest value, plus a TRANSITIONAL frame
+    // (a Muffin clamp of our own plan) that differs from the park snap the
+    // engine recorded: neither is evidence. Width-truth must skip the pending
+    // hop — reading it is what ping-ponged the width table 310<->933 within
+    // 36ms (engine.log 2026-12-21 10:09).
+    const st = monitorsState(h, 0);
+    for (const w of parked) {
+        st.widths[w.key] = 999;
+        w.rect = { x: w.rect.x, y: h.usable[0].y, width: 200, height: h.usable[0].height };
+    }
+    st.autoWidths = parked.map(w => w.key);
+
+    h.hooks.retileWorkspace(0, true);
+
+    for (const w of parked) {
+        assert.strictEqual(st.widths[w.key], 999,
+            `key=${w.key}: a mid-hop transitional frame must not re-stamp the soft width`);
+        assert.strictEqual(w.minimizeCalls, 1, 'the pending hop is not re-issued');
+        assert.strictEqual(w.minimized, false, 'the fake compositor hop is still pending');
+    }
+});
