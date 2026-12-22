@@ -99,7 +99,7 @@ function makeHarness(options = {}) {
     };
     const harness = {
         monitors, usable, tiling, windows, state, settings,
-        saves: [], ghostInstances: [], hooks: null, snapCalls: [],
+        saves: [], ghostInstances: [], hooks: null, snapCalls: [], logInstances: [],
         focusWindow: windows.find(w => w.mon === 0 && w.key === '2') || windows[0] || null,
     };
 
@@ -211,7 +211,8 @@ function makeHarness(options = {}) {
         debugDump() { return []; }
     }
     class Log {
-        line() {}
+        constructor() { harness.logInstances.push(this); this.lines = []; }
+        line(msg) { this.lines.push(String(msg)); }
         close() {}
     }
     class Hotkeys {
@@ -222,7 +223,7 @@ function makeHarness(options = {}) {
     const stubs = {
         './hyprmon/window-utils': wu,
         './hyprmon/tiling-state-io': { TilingStateIO: StateIO },
-        './hyprmon/window-grabs': { connectWindowGrabs() {} },
+        './hyprmon/window-grabs': { connectWindowGrabs(sm, handlers) { harness.grabs = handlers; } },
         './hyprmon/forced-float-rules': { compileForcedFloatRules: () => [] },
         './external-hooks': { ExternalHooks: Hooks },
         './hotkeys': { Hotkeys },
@@ -1345,4 +1346,59 @@ test('recreated window carries width when unmanage ran detached (ws=null)', t =>
     const other = h.windows.find(w => w.key === '2');
     assert.ok(reborn.rect.x < other.rect.x, 'reborn reclaims the departed slot');
     assert.strictEqual(reborn.rect.width, 585 - 9, 'the carried width is honored by the planner');
+});
+
+// ---------------------------------------------------------------------------
+// v0.766: resize travel guard — a plain click on a resize border starts AND
+// ends a RESIZING grab with zero travel. Before the guard that click stamped
+// frame+innerGap as a USER width and the push retile realized it one
+// seam-half wider: the +9px-per-click ratchet (engine.log 12-22 11:18,
+// Nemo 955 -> 1009 over seven clicks on mon1's left edge).
+// ---------------------------------------------------------------------------
+
+function grabHarnessWithStrip(t) {
+    const h = makeHarness();
+    t.after(() => h.restore());
+    const st = monitorsState(h, 0);
+    h.hooks.retileWorkspace(0, true);
+    const w = h.windows.find(x => x.mon === 0 && x.key === '1');
+    assert.ok(w, 'harness has a mon0 window');
+    assert.ok(h.grabs && typeof h.grabs.onResizeBegin === 'function', 'grab handlers captured');
+    return { h, st, w };
+}
+
+test('engine zero-travel resize-end stamps no USER width (v0.766)', t => {
+    const { h, st, w } = grabHarnessWithStrip(t);
+    st.widths['1'] = 500; // sentinel: a stamp would replace it with frame+innerGap
+    h.grabs.onResizeBegin(w);
+    h.grabs.onResizeEnd(w); // pure click: identical frame at begin and end
+    assert.strictEqual(st.widths['1'], 500, 'zero-travel border click must not re-stamp');
+});
+
+test('engine sub-4px resize travel is treated as a stray click (v0.766)', t => {
+    const { h, st, w } = grabHarnessWithStrip(t);
+    st.widths['1'] = 500;
+    h.grabs.onResizeBegin(w);
+    w.rect = Object.assign({}, w.rect, { width: w.rect.width + 2 });
+    h.grabs.onResizeEnd(w);
+    assert.strictEqual(st.widths['1'], 500, '2px of travel is within the stray-click tolerance');
+});
+
+test('engine genuine resize-end stamps frame+innerGap and leaves autoWidths (v0.766)', t => {
+    const { h, st, w } = grabHarnessWithStrip(t);
+    h.grabs.onResizeBegin(w);
+    w.rect = Object.assign({}, w.rect, { width: w.rect.width + 30 });
+    const expect = w.rect.width + h.settings.innerGap;
+    h.grabs.onResizeEnd(w);
+    assert.strictEqual(st.widths['1'], expect, 'a real resize stamps frame+innerGap as a USER width');
+    assert.ok(!(st.autoWidths || []).includes('1'), 'the resized width takes ownership, leaving autoWidths');
+});
+
+test('engine resize-end logs begin/end frames for forensics (v0.766)', t => {
+    const { h, w } = grabHarnessWithStrip(t);
+    h.grabs.onResizeBegin(w);
+    h.grabs.onResizeEnd(w);
+    const lines = (h.logInstances[0] || { lines: [] }).lines;
+    assert.ok(lines.some(l => /^resize-end ws=0 mon=0 key=1\b/.test(l)),
+        `resize-end logged: ${JSON.stringify(lines.filter(l => l.startsWith('resize-end')))}`);
 });

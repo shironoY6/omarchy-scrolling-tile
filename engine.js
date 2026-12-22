@@ -100,6 +100,7 @@ class Engine {
     #movingWindowKeys = new Set();
     #moveBeginRects = new Map();          // key -> frame rect at move-grab begin (drag-distance check)
     #resizingWindowKeys = new Set();
+    #resizeBeginRects = new Map();        // key -> frame rect at resize-grab begin (travel check; v0.766)
     #suppressGeomUntilByKey = Object.create(null);
     #forcedFloatRules = null;
     #winIdByMeta = new WeakMap();
@@ -466,13 +467,47 @@ class Engine {
             connect: (target, name, cb) => this.#connect(target, name, cb),
         };
         connectWindowGrabs(grabSignalManager, {
-            onResizeBegin: (w) => { this.#resizingWindowKeys.add(String(this.#windowKey(w))); },
+            onResizeBegin: (w) => {
+                const k = String(this.#windowKey(w));
+                this.#resizingWindowKeys.add(k);
+                // v0.766: remember the frame at grab begin so a zero-travel
+                // release (a plain click on the resize border) is recognisable.
+                try {
+                    const fr = w.get_frame_rect();
+                    if (fr) this.#resizeBeginRects.set(k, { x: fr.x, y: fr.y, width: fr.width, height: fr.height });
+                } catch (e) {}
+            },
             onResizeEnd: (w) => {
                 const k = String(this.#windowKey(w));
                 this.#resizingWindowKeys.delete(k);
+                const begin = this.#resizeBeginRects.get(k);
+                this.#resizeBeginRects.delete(k);
                 const ws = this.#wsIndex(w);
                 const mon = this.#monIndex(w);
+                let frDbg = null;
+                try { frDbg = w.get_frame_rect(); } catch (e) {}
+                // v0.766: forensic log — the move path has always logged its
+                // grab end; the resize path stayed silent while a width ratchet
+                // hid in it (engine.log 12-22 11:18).
+                this.#logEv(`resize-end ws=${ws} mon=${mon} key=${k}` +
+                    ` begin=${begin ? `${Math.round(begin.x)},${Math.round(begin.y)} ${Math.round(begin.width)}x${Math.round(begin.height)}` : 'null'}` +
+                    ` end=${frDbg ? `${Math.round(frDbg.x)},${Math.round(frDbg.y)} ${Math.round(frDbg.width)}x${Math.round(frDbg.height)}` : 'null'}`);
                 if (ws === null || mon === null || !this.#isTilingEnabled(ws) || !this.#isScrolling(ws, mon)) return;
+                // v0.766: travel guard — the mirror of the move path's
+                // "title-bar clicks with no travel pin nothing" rule. A plain
+                // click on a window's resize border starts AND ends a RESIZING
+                // grab with zero movement; Muffin emits grab-op-end either way.
+                // Without this guard the click stamped frame+innerGap as a USER
+                // width and the push retile realized it one seam-half wider —
+                // a +9px ratchet per click (Nemo 955 -> 1009 in engine.log
+                // 12-22 11:18, seven clicks). A vertical-only resize still
+                // stamps: the width is unchanged but the gesture was real.
+                if (begin && frDbg &&
+                    Math.abs(frDbg.width - begin.width) < 4 && Math.abs(frDbg.height - begin.height) < 4) {
+                    if (this.#sdBool('debugRetileLog', false))
+                        global.log(`tile-DBG resize-end: travel < 4px, no stamp (key=${k})`);
+                    return;
+                }
                 this.#recordWidthOverride(ws, mon, k, w);
                 // v0.755: memory mode is drag-only — resize no longer records
                 // a manual coord (the v0.727 resize-pin is removed). The push
