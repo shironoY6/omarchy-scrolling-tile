@@ -33,10 +33,6 @@ msgstr ""
 msgid "New monitors start in scrolling-strip mode (per-monitor toggles persist in tiling-state.json)"
 msgstr ""
 
-#. settings-schema.json->favPositionsEnabled->description
-msgid "Memory mode: remember where manually dragged windows are placed and return them there when activated. OFF: drags never record positions and the strip is always re-derived evenly"
-msgstr ""
-
 #. settings-schema.json->scrollingVisibleColumns->description
 msgid "Scrolling mode: visible columns"
 msgstr ""

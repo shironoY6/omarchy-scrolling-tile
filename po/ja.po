@@ -46,18 +46,8 @@ msgid ""
 "New monitors start in scrolling-strip mode (per-monitor toggles persist in "
 "tiling-state.json)"
 msgstr ""
-"新しいモニターでスクロールスモードを有効にする(モニター別の設定は tiling-"
+"新しいモニターでスクロールモードを有効にする(モニター別の設定は tiling-"
 "state.json に保存)"
-
-#. settings-schema.json->favPositionsEnabled->description
-msgid ""
-"Memory mode: remember where manually dragged windows are placed and return "
-"them there when activated. OFF: drags never record positions and the strip "
-"is always re-derived evenly"
-msgstr ""
-"メモリーモード: 手動でドラッグしたウィンドウの配置位置を記憶し、再アクティ"
-"ベーション時にその位置へ戻します。OFF: ドラッグしても位置は記録されず、スト"
-"リップは常に均等にルールに従い再構築されます"
 
 # settings-schema.json->scrollingVisibleColumns->description
 #. settings-schema.json->scrollingVisibleColumns->description
@@ -71,7 +61,7 @@ msgstr "スクロールモードで画面に一度に表示されるウィンド
 # settings-schema.json->revealEdgeMaxShrinkPx->description
 #. settings-schema.json->revealEdgeMaxShrinkPx->description
 msgid "Scrolling strip: reveal-edge shrink limit (px)"
-msgstr "スクロールストリップ:画面外のウィンドウの端を見せるための縮小上限(px)"
+msgstr "スクロールストリップ:ウィンドウを縮めて端にゴーストを出すための縮小下限(px)"
 
 #. settings-schema.json->revealEdgeMaxShrinkPx->tooltip
 msgid ""

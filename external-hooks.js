@@ -396,11 +396,6 @@ class ExternalHooks {
                 if (this.#ctx.resetLayout) this.#ctx.resetLayout(wsIndex);
                 return;
             }
-            if (action === 'pin-focused') {
-                // v0.738 debug: pin the focused window at its current rect.
-                if (this.#ctx.pinFocusedRect) this.#ctx.pinFocusedRect();
-                return;
-            }
             if (action === 'toggle-float') {
                 if (this.#ctx.toggleFloatFocused) this.#ctx.toggleFloatFocused();
                 return;

@@ -95,7 +95,6 @@ function makeHarness(options = {}) {
     };
     const settings = {
         enableHotkeys: false,
-        favPositionsEnabled: false,
         tilingDefaultEnabled: true,
         scrollingDefaultEnabled: true,
         scrollingVisibleColumns: 2,
@@ -320,8 +319,6 @@ function monitorsState(harness, mon) {
             order: null,
             orderIdent: null,
             settledOrder: null,
-            coords: {},
-            pin: null,
         };
     }
     return monitors[key];
@@ -336,14 +333,11 @@ function seedArrangementMemory(harness, mon) {
     const window = harness.windows.find(w => w.mon === mon);
     const key = window ? window.key : `saved-${mon}`;
     const identity = window ? `${key}:fake-${key}` : `saved:${mon}`;
-    const rect = { x: 1, y: 2, width: 300, height: 400 };
     st.widths = { [key]: 999 };
     st.autoWidths = [key];
     st.order = [key];
     st.orderIdent = [identity];
     st.settledOrder = [key];
-    st.coords = { [key]: rect };
-    st.pin = { key, rect };
 }
 
 test('engine scoped reset clears only the focused monitor and uses the outer-gap band area', t => {
@@ -355,7 +349,6 @@ test('engine scoped reset clears only the focused monitor and uses the outer-gap
     const expectedOrder = { 0: ['1'], 1: ['5'], 4: ['saved-4'] };
     const expectedIdent = { 0: ['1:fake-1'], 1: ['5:fake-5'], 4: ['saved:4'] };
     const seededWidths = { 0: { 1: 999 }, 1: { 5: 999 }, 4: { 'saved-4': 999 } };
-    const seededRect = { x: 1, y: 2, width: 300, height: 400 };
     h.state.workspaces[0].sides[1] = {
         monitors: { 7: clone(monitorsState(h, 4)) },
     };
@@ -378,8 +371,6 @@ test('engine scoped reset clears only the focused monitor and uses the outer-gap
         assert.deepStrictEqual(st.order, expectedOrder[0]);
         assert.deepStrictEqual(st.orderIdent, expectedIdent[0]);
         assert.strictEqual(st.settledOrder, null);
-        assert.deepStrictEqual(clone(st.coords), {});
-        assert.strictEqual(st.pin, null);
     }
     for (const mon of [1, 4]) {
         const st = cleared[String(mon)];
@@ -389,8 +380,6 @@ test('engine scoped reset clears only the focused monitor and uses the outer-gap
         assert.deepStrictEqual(st.autoWidths, [mon === 1 ? '5' : 'saved-4']);
         assert.deepStrictEqual(st.settledOrder, [mon === 1 ? '5' : 'saved-4'],
             `untouched monitor ${mon} keeps its settled order`);
-        assert.deepStrictEqual(clone(st.coords), { [mon === 1 ? '5' : 'saved-4']: seededRect });
-        assert.deepStrictEqual(clone(st.pin), { key: mon === 1 ? '5' : 'saved-4', rect: seededRect });
         assert.deepStrictEqual(st.order, expectedOrder[mon]);
         assert.deepStrictEqual(st.orderIdent, expectedIdent[mon]);
     }
@@ -405,8 +394,6 @@ test('engine scoped reset clears only the focused monitor and uses the outer-gap
     assert.deepStrictEqual(clone(savedSide.widths), seededWidths[4]);
     assert.deepStrictEqual(savedSide.autoWidths, ['saved-4']);
     assert.notStrictEqual(savedSide.settledOrder, null);
-    assert.deepStrictEqual(clone(savedSide.coords), { 'saved-4': seededRect });
-    assert.deepStrictEqual(clone(savedSide.pin), { key: 'saved-4', rect: seededRect });
     assert.strictEqual(savedSide.scrolling, false);
 
     // Second reset with focus on a mon1 window: mon1 gets cleared now, and
@@ -430,8 +417,6 @@ test('engine scoped reset clears only the focused monitor and uses the outer-gap
     const m2 = secondSave.workspaces[0].sides[0].monitors;
     assert.deepStrictEqual(clone(m2['1'].widths), {});
     assert.deepStrictEqual(m2['1'].autoWidths, []);
-    assert.deepStrictEqual(m2['1'].coords, {});
-    assert.strictEqual(m2['1'].pin, null);
     assert.deepStrictEqual(m2['1'].order, mon1BeforeSecond.order);
     assert.deepStrictEqual(m2['1'].orderIdent, mon1BeforeSecond.orderIdent);
     assert.notStrictEqual(m2['0'].settledOrder, null, 'the untouched monitor keeps its settled order');
@@ -470,13 +455,10 @@ test('engine reset without attributable focus falls back to the all-monitors swe
         assert.deepStrictEqual(clone(st.widths), {});
         assert.deepStrictEqual(st.autoWidths, []);
         assert.strictEqual(st.settledOrder, null);
-        assert.deepStrictEqual(clone(st.coords), {});
-        assert.strictEqual(st.pin, null);
     }
     const savedSide = resetSave.workspaces[0].sides[1].monitors[7];
     assert.deepStrictEqual(clone(savedSide.widths), {});
     assert.strictEqual(savedSide.settledOrder, null);
-    assert.strictEqual(savedSide.pin, null);
 });
 
 test('engine reset attributes an unfocused reset to the pending activation target', t => {
@@ -498,7 +480,6 @@ test('engine reset attributes an unfocused reset to the pending activation targe
     assert.ok(resetSave, 'the target monitor got cleared');
     const cleared = resetSave.workspaces[0].sides[0].monitors;
     assert.deepStrictEqual(clone(cleared['1'].widths), {});
-    assert.strictEqual(cleared['1'].pin, null);
     assert.notStrictEqual(cleared['0'].settledOrder, null,
         'the non-target monitor keeps its arrangement');
     assert.notDeepStrictEqual(clone(cleared['0'].widths), {});
@@ -630,8 +611,6 @@ test('engine repeated reset is deterministic and soft widths stay soft', t => {
         assert.deepStrictEqual(st.autoWidths, []);
         assert.deepStrictEqual(st.order, preservedSecondOrder[0]);
         assert.deepStrictEqual(st.orderIdent, preservedSecondIdent[0]);
-        assert.deepStrictEqual(clone(st.coords), {});
-        assert.strictEqual(st.pin, null);
     }
     {
         const st = secondMonitors['1'];
@@ -640,8 +619,6 @@ test('engine repeated reset is deterministic and soft widths stay soft', t => {
         assert.deepStrictEqual(st.autoWidths, untouchedSecondState[1].autoWidths);
         assert.deepStrictEqual(st.order, preservedSecondOrder[1]);
         assert.deepStrictEqual(st.orderIdent, preservedSecondIdent[1]);
-        assert.deepStrictEqual(clone(st.coords), untouchedSecondState[1].coords);
-        assert.deepStrictEqual(clone(st.pin), untouchedSecondState[1].pin);
         assert.deepStrictEqual(st.settledOrder, untouchedSecondState[1].settledOrder);
     }
     assert.deepStrictEqual(geometry(h), firstGeometry, 'second reset changed final geometry');
@@ -1073,22 +1050,18 @@ test('engine startup wipe clears session-scoped arrangement but keeps identity o
             st.order = ['1', '2'];
             st.orderIdent = ['1001:fake-1', '1002:fake-2'];
             st.settledOrder = ['1', '2'];
-            st.coords = { 1: { x: 1, y: 2, width: 300, height: 400 } };
-            st.pin = { key: '2', rect: { x: 5, y: 6, width: 70, height: 80 } };
         },
     });
     t.after(() => h.restore());
 
     // The constructor's session wipe runs on the loaded state: window-keyed
-    // arrangement (order, widths, coords, pin) is cleared...
+    // arrangement (order, widths) is cleared...
     const st = monitorsState(h, 0);
     assert.strictEqual(st.order, null, 'startup wipe clears the session-scoped order');
     assert.deepStrictEqual(clone(st.widths), {}, 'startup wipe clears the width table');
     // ...and the soft-width PROVENANCE is wiped WITH the table it describes
     // (v0.763): surviving auto-key entries pointed at cleared widths.
     assert.deepStrictEqual(st.autoWidths, [], 'startup wipe clears the soft-width provenance');
-    assert.deepStrictEqual(clone(st.coords), {}, 'startup wipe clears the manual coords');
-    assert.strictEqual(st.pin, null, 'startup wipe drops the retired pin');
     // Identity order is NOT session-scoped — it resumes across restarts by
     // design (v0.713), and the wipe must leave it alone.
     assert.deepStrictEqual(st.orderIdent, ['1001:fake-1', '1002:fake-2']);
