@@ -173,7 +173,12 @@ function makeHarness(options = {}) {
         isMinimized: w => !!(w && w.minimized),
         canMinimize: () => true,
         getUsableScreenArea: mon => usable[mon] ? Object.assign({}, usable[mon]) : null,
-        getTilingWorkArea: mon => tiling[mon] ? Object.assign({}, tiling[mon]) : null,
+        getTilingWorkArea: (mon, g) => {
+            const u = usable[mon];
+            if (!u) return null;
+            const gg = Math.max(0, Math.floor(Number(g) || 0));
+            return { x: u.x + gg, y: u.y + gg, width: u.width - 2 * gg, height: u.height - 2 * gg };
+        },
         snapToRect(w, rect) {
             harness.snapCalls.push({ key: String(w.key), rect: Object.assign({}, rect) });
             w.rect = Object.assign({}, rect);
@@ -319,7 +324,7 @@ function seedArrangementMemory(harness, mon) {
     st.pin = { key, rect };
 }
 
-test('engine scoped reset clears only the focused monitor and uses the usable band area', t => {
+test('engine scoped reset clears only the focused monitor and uses the outer-gap band area', t => {
     const h = makeHarness();
     t.after(() => h.restore());
     for (const mon of [0, 1, 4]) seedArrangementMemory(h, mon);
@@ -411,10 +416,10 @@ test('engine scoped reset clears only the focused monitor and uses the usable ba
     assert.deepStrictEqual(clone(m2['0'].widths), clone(mon0StateAfterFirst.widths),
         'the untouched monitor keeps its widths');
 
-    // outerGap=13 deliberately makes the legacy area different. Canonical
-    // reset plans must use the usable area, not that inset area.
+    // outerGap=13 insets the tiling area and the canonical band honors it
+    // (v0.769): reset plans land on the inset area, not the usable area.
     for (const w of h.windows) {
-        const area = h.usable[w.mon];
+        const area = h.tiling[w.mon];
         assert.strictEqual(w.rect.y, area.y);
         assert.strictEqual(w.rect.height, area.height);
     }
@@ -492,9 +497,9 @@ test('engine startup rebuild uses the canonical band despite a cropped focus', t
 
     assert.strictEqual(h.runNextTimer(), true, 'startup retile timer was scheduled');
     for (const w of h.windows) {
-        assert.strictEqual(w.rect.y, h.usable[0].y,
-            'a cropped startup focus must not select the legacy outer-gap planner');
-        assert.strictEqual(w.rect.height, h.usable[0].height);
+        assert.strictEqual(w.rect.y, h.tiling[0].y,
+            'a cropped startup focus must not drop the canonical band; the band honors outerGap');
+        assert.strictEqual(w.rect.height, h.tiling[0].height);
     }
 });
 
@@ -549,8 +554,8 @@ test('engine ordinary retile preserves the canonical band with a cropped async f
     h.hooks.retileWorkspace(0, false);
 
     for (const w of h.windows) {
-        assert.strictEqual(w.rect.y, h.usable[0].y);
-        assert.strictEqual(w.rect.height, h.usable[0].height);
+        assert.strictEqual(w.rect.y, h.tiling[0].y);
+        assert.strictEqual(w.rect.height, h.tiling[0].height);
     }
 });
 
@@ -800,6 +805,15 @@ test('engine click pointer follow-through is reset-cancellable', t => {
     t.after(() => h.restore());
     assert.strictEqual(h.runNextTimer(), true, 'startup retile timer');
 
+    // v0.769: the band now honors outerGap, so a fully-tiled window sits
+    // flush inside the work area and clicks on it are skipped by design
+    // (click-activation only disturbs the layout for NOT fully visible
+    // windows). Crop the pressed window into the outer-gap margin so the
+    // press targets a partially-outside window, as before.
+    const pressed = h.windows[0];
+    pressed.rect.y = h.usable[0].y;
+    pressed.rect.height += 13;
+
     h.hooks.onXClick(100, 100, 1, true, 1);
     h.hooks.onXClick(100, 100, 1, false, 2);
     const pointerIds = h.pendingTimerIds().filter(id => h.pendingTimerDelay(id) === 350);
@@ -965,7 +979,7 @@ test('engine activation-pan strip with a hard pin and clamped frames fills the c
     h.hooks.onXClick(50, 500, 1, true, 1); // press on the cropped strip -> activation intent
     h.hooks.retileWorkspace(0, true);
 
-    const area = h.usable[0];
+    const area = h.tiling[0];
     assert.strictEqual(w1.rect.x, area.x, 'the pinned window stays flush at the band edge (no left void)');
     assert.strictEqual(w1.rect.y, area.y);
     assert.strictEqual(w1.rect.height, area.height);

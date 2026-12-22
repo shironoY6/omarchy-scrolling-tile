@@ -1375,11 +1375,13 @@ class Engine {
         const monSt = this.#monState(ws, mon, false);
         const eg = this.#effectiveGaps(ws);
         const workArea = wu.getTilingWorkArea(mon, eg.outerGap);
-        // Canonical scrolling bands use the usable work area directly. The
-        // legacy activation/resize/pin planners retain the outer-gap area.
-        const bandWorkArea = wu.getUsableScreenArea(mon) || workArea;
-        if ((!workArea || workArea.width < 50 || workArea.height < 50)
-            && (!bandWorkArea || bandWorkArea.width < 50 || bandWorkArea.height < 50)) return null;
+        // v0.769: the canonical scrolling band honors outerGap like every
+        // other planner path. It used to run on the usable area directly,
+        // which made outerGap dead for normal retiles (vertical and
+        // horizontal). The band keeps its own field for snap-API
+        // compatibility; it is the gap-applied area.
+        const bandWorkArea = workArea;
+        if (!workArea || workArea.width < 50 || workArea.height < 50) return null;
 
         // Membership by the landing rule, not by Muffin's stored assignment
         // (which is stale until done_move runs after the release). Engine-
