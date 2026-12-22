@@ -319,3 +319,22 @@ test('command file: activate-window is consumed once and deleted', t => {
     h.poll();
     assert.strictEqual(ctx.calls.length, 1, 'consume-once held');
 });
+
+// ------------------------------------------------------ toggle-fullscreen action
+
+test('toggle-fullscreen: dispatches to ctx.toggleFullscreenFocused (in-process and file IPC)', t => {
+    const ctx = makeCtx(snapshotFixture());
+    let fsCalls = 0;
+    ctx.toggleFullscreenFocused = () => { fsCalls++; };
+    const h = makeHooksHarness(ctx);
+    t.after(() => { try { h.hooks.destroy(); } catch (e) {} });
+
+    h.hooks.execute({ action: 'toggle-fullscreen' });
+    assert.strictEqual(fsCalls, 1, 'the in-process action reaches the engine ctx');
+
+    // The file-IPC route (tile-hookctl.sh / external tools) dispatches the same.
+    h.writeCommand({ action: 'toggle-fullscreen' });
+    h.poll();
+    assert.strictEqual(fsCalls, 2, 'command.json dispatches the same action');
+    assert.strictEqual(h.commandFileExists(), false, 'consume-once held');
+});

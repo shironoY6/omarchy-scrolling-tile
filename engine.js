@@ -86,6 +86,7 @@ const HOTKEY_SETTING_KEYS = [
     'tilingToggleHotkey', 'gapsToggleHotkey',
     'retileHotkey', 'resetHotkey',
     'floatToggleHotkey', 'defloatAllHotkey',
+    'fullscreenToggleHotkey',
     'showStatusHotkey',
 ];
 
@@ -623,6 +624,8 @@ class Engine {
             openTerminal: () => this.#openTerminal(),
             toggleFloatFocused: () => this.#toggleFloatFocused(),
             defloatAllWindows: () => this.#defloatAllWindows(),
+            // v0.773: Super+F — Muffin fullscreen toggle on the focused window.
+            toggleFullscreenFocused: () => this.#toggleFullscreenFocused(),
             resetLayout: (ws) => this.#resetLayout(ws),
             // v0.764 (Phase 2): strip-window-list applet — content-gated
             // tile-order mirror + activation by strip key.
@@ -4271,6 +4274,45 @@ class Engine {
         this.#state.windowFlags = Object.create(null);
         this.#save('defloat-all');
         this.#scheduleRetile(this.#activeWsIndex(), 'defloat-all');
+        return true;
+    }
+
+    // v0.773: Super+F fullscreen toggle — Muffin's native state, never a fake
+    // resize. Muffin applies the state change synchronously, so the debounced
+    // retile below sees the final membership: the window drops out of the
+    // strip while fullscreen (the tileable gate skips fullscreen windows; the
+    // pure-shrink guard keeps orderIdent intact) and the other tiles pack
+    // around it. Coming back, the returning window re-merges by its persisted
+    // identity rank — it lands back in its old slot at its learned width, so
+    // "normal size" is the strip tile it had before.
+    #toggleFullscreenFocused() {
+        const w = this.#focusWindow();
+        if (!w) return false;
+        const wasFullscreen = wu.isFullscreen(w);
+        // Muffin 6.6 REMOVED MetaWindow.toggle_fullscreen() (verified against
+        // the 6.6.3 Meta-0 typelib: only make_fullscreen / unmake_fullscreen /
+        // is_fullscreen remain — the typelib string hits are the keybinding
+        // action enum). Branch on the current state; older builds that still
+        // expose toggle_fullscreen keep working via the fallback.
+        let fn = null;
+        if (wasFullscreen) {
+            if (typeof w.unmake_fullscreen === 'function') fn = 'unmake_fullscreen';
+            else if (typeof w.toggle_fullscreen === 'function') fn = 'toggle_fullscreen';
+        } else {
+            if (typeof w.make_fullscreen === 'function') fn = 'make_fullscreen';
+            else if (typeof w.toggle_fullscreen === 'function') fn = 'toggle_fullscreen';
+        }
+        if (!fn) return false;
+        try {
+            w[fn]();
+        } catch (e) {
+            global.logError(`tile: toggle-fullscreen failed: ${e}`);
+            return false;
+        }
+        const key = String(this.#windowKey(w));
+        const ws = this.#wsIndex(w);
+        this.#logEv(`toggle-fullscreen key=${key} was=${wasFullscreen ? 'on' : 'off'} ws=${ws}`);
+        if (ws !== null) this.#scheduleRetile(ws, 'fullscreen-toggle');
         return true;
     }
 

@@ -211,6 +211,11 @@
     "default": "<Super><Shift>v",
     "description": "Drop all engine-floating windows back into the strip"
   },
+  "fullscreenToggleHotkey": {
+    "type": "keybinding",
+    "default": "<Super>f",
+    "description": "Toggle fullscreen for the focused window (press again to return it to its strip slot)"
+  },
   "showStatusHotkey": {
     "type": "keybinding",
     "default": "<Super><Shift>s",

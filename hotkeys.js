@@ -50,6 +50,8 @@ class Hotkeys {
         ['tile-toggle-float', 'floatToggleHotkey', 'toggle-float', null],
         ['tile-defloat-all', 'defloatAllHotkey', 'defloat-all', null],
 
+        ['tile-toggle-fullscreen', 'fullscreenToggleHotkey', 'toggle-fullscreen', null],
+
         ['tile-show-status', 'showStatusHotkey', 'show-status', null],
     ];
 

@@ -250,6 +250,21 @@ function _workspaceIndexOfWindow(w) {
     return null;
 }
 
+// Fullscreen state. Muffin exposes it as the `fullscreen` GObject property
+// AND as an is_fullscreen() method (windowMenu.js reads both), so check both.
+// The strip treats a fullscreen window as OUT of the tileable set: while it
+// is fullscreen the strip re-flows without it (the pure-shrink guard keeps
+// orderIdent intact), and the returning window re-merges by identity rank
+// into its old slot — that is the Super+F toggle's "back to normal size".
+function isFullscreen(metaWindow) {
+    if (!metaWindow) return false;
+    try {
+        if (_safeBool(metaWindow.fullscreen, false)) return true;
+        if (typeof metaWindow.is_fullscreen === 'function' && metaWindow.is_fullscreen()) return true;
+    } catch (e) {}
+    return false;
+}
+
 // All tileability gates EXCEPT the minimized one. The scrolling engine needs
 // this: a window the engine minimized itself (it hangs off the work area) must
 // keep its slot in the strip order, so it is a strip candidate even while
@@ -262,8 +277,7 @@ function isWindowTileableExcludingMinimized(metaWindow) {
         if (metaWindow.window_type !== Meta.WindowType.NORMAL) return false;
 
         // skip fullscreen
-        if (_safeBool(metaWindow.fullscreen, false)) return false;
-        if (typeof metaWindow.is_fullscreen === 'function' && metaWindow.is_fullscreen()) return false;
+        if (isFullscreen(metaWindow)) return false;
 
         // skip taskbar-less / special windows
         if (_safeBool(metaWindow.skip_taskbar, false)) return false;
@@ -600,6 +614,7 @@ module.exports = {
     listAllMetaWindows,
     isWindowTileable,
     isWindowTileableExcludingMinimized,
+    isFullscreen,
     isMinimized,
     canMinimize,
     listTilingCandidates,

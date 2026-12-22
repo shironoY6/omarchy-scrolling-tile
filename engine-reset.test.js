@@ -28,6 +28,7 @@ class FakeWindow {
         this.activateCalls = 0;
         this.focusCalls = 0;
         this.window_type = 0;
+        this.fullscreen = false;
     }
     get_stable_sequence() { return Number(this.key); }
     get_workspace() { return { index: () => this.ws }; }
@@ -50,6 +51,15 @@ class FakeWindow {
     lower() {}
     activate() { this.activateCalls++; }
     focus() { this.focusCalls++; }
+    // Muffin 6.6.3 API surface (verified against Meta-0.typelib): the
+    // fullscreen state flips via make_fullscreen / unmake_fullscreen —
+    // toggle_fullscreen was REMOVED in 6.6 (the dead-Super+F live bug: the
+    // engine called a method that no longer exists). Do NOT re-add it here;
+    // the fake must mirror the real API or the test stops being
+    // discriminative.
+    make_fullscreen() { this.fullscreen = true; }
+    unmake_fullscreen() { this.fullscreen = false; }
+    is_fullscreen() { return !!this.fullscreen; }
 }
 
 function clone(value) {
@@ -168,8 +178,15 @@ function makeHarness(options = {}) {
     const wu = {
         listAllMetaWindows: () => windows,
         listTilingCandidates: () => windows,
-        isWindowTileableExcludingMinimized: () => true,
+        // Mirror the real gate + isFullscreen() (window-utils.js:259): a
+        // fullscreen window is OUT of the tileable set (it covers the work
+        // area; the strip re-flows without it). The real isFullscreen checks
+        // the .fullscreen property FIRST, then the is_fullscreen() method —
+        // the stub mirrors both so the legacy-toggle fallback test below can
+        // exercise a window that only has the old-style property/method set.
+        isWindowTileableExcludingMinimized: w => !!(w && !(w.fullscreen || (typeof w.is_fullscreen === 'function' && w.is_fullscreen()))),
         isWindowTileable: () => true,
+        isFullscreen: w => !!(w && (w.fullscreen || (typeof w.is_fullscreen === 'function' && w.is_fullscreen()))),
         isMinimized: w => !!(w && w.minimized),
         canMinimize: () => true,
         getUsableScreenArea: mon => usable[mon] ? Object.assign({}, usable[mon]) : null,
@@ -1378,6 +1395,94 @@ test('recreated window carries width when unmanage ran detached (ws=null)', t =>
     const other = h.windows.find(w => w.key === '2');
     assert.ok(reborn.rect.x < other.rect.x, 'reborn reclaims the departed slot');
     assert.strictEqual(reborn.rect.width, 585 - 9, 'the carried width is honored by the planner');
+});
+
+// ---------------------------------------------------------------------------
+// v0.773: Super+F fullscreen toggle. A fullscreen window is OUT of the
+// tileable set (window-utils gate), so the strip re-flows around it and the
+// pure-shrink guard keeps orderIdent intact. Toggling back re-merges the
+// window by its identity rank: same slot, learned width.
+// ---------------------------------------------------------------------------
+
+test('Super+F fullscreen toggle: leaves the strip, returns to its slot (v0.773)', t => {
+    const h = makeHarness({ counts: [3, 0] });
+    t.after(() => h.restore());
+    // Pass 1 settles the strip (writes settledOrder); pass 2 persists the
+    // identity order (the first snapshot runs with monSt still null, so
+    // orderIdent lands one retile later — same as production startup).
+    h.hooks.retileWorkspace(0, true);
+    h.hooks.retileWorkspace(0, true);
+    const st = monitorsState(h, 0);
+    const win1 = h.windows.find(w => w.key === '1');
+    assert.ok(st.orderIdent && st.orderIdent.length === 3, 'startup settled a 3-window strip');
+    const identBefore = clone(st.orderIdent);
+    const widthBefore = win1.rect.width;
+    let guard = 0;
+
+    // Focus win1 (the harness default focus is win2) and toggle it fullscreen.
+    h.focusWindow = win1;
+    let snapsBeforeFs = h.snapCalls.length;
+    assert.strictEqual(h.hooks.toggleFullscreenFocused(), true);
+    assert.strictEqual(win1.fullscreen, true);
+
+    // Run the debounced 'fullscreen-toggle' retile: the planner must skip the
+    // fullscreen window entirely (no snap for its key) while the survivors
+    // keep their identity order.
+    guard = 0;
+    while (h.runNextTimer() && guard++ < 100) {}
+    assert.deepStrictEqual(
+        h.snapCalls.slice(snapsBeforeFs).filter(c => c.key === '1'), [],
+        'the fullscreen window is not re-planned');
+    assert.deepStrictEqual(clone(st.orderIdent), identBefore,
+        'fullscreen departure keeps the identity order intact (pure-shrink guard)');
+
+    // Toggle back: the window re-merges by identity rank into its old slot.
+    snapsBeforeFs = h.snapCalls.length;
+    assert.strictEqual(h.hooks.toggleFullscreenFocused(), true);
+    assert.strictEqual(win1.fullscreen, false);
+    guard = 0;
+    while (h.runNextTimer() && guard++ < 100) {}
+    assert.ok(h.snapCalls.slice(snapsBeforeFs).filter(c => c.key === '1').length > 0,
+        'the returning window is re-planned into the strip');
+    assert.strictEqual(win1.rect.width, widthBefore,
+        'the returning window lands back at its pre-fullscreen width');
+    assert.deepStrictEqual(clone(st.orderIdent), identBefore,
+        'identity order unchanged across the whole cycle');
+});
+
+test('Super+F fallback: legacy Muffin builds without make/unmake_fullscreen still toggle (v0.773)', t => {
+    const h = makeHarness({ counts: [3, 0] });
+    t.after(() => h.restore());
+    h.hooks.retileWorkspace(0, true);
+    h.hooks.retileWorkspace(0, true);
+    const win1 = h.windows.find(w => w.key === '1');
+    assert.ok(win1, 'harness has a mon0 window');
+
+    // Simulate an older Muffin build: no make_fullscreen / unmake_fullscreen /
+    // is_fullscreen at all — only the legacy toggle_fullscreen(). Shadow the
+    // 6.6 methods with undefined so the engine's typeof checks fall through
+    // to the legacy branch.
+    win1.make_fullscreen = undefined;
+    win1.unmake_fullscreen = undefined;
+    win1.is_fullscreen = undefined;
+    win1.toggle_fullscreen = function () { this.fullscreen = !this.fullscreen; };
+
+    h.focusWindow = win1;
+    assert.strictEqual(h.hooks.toggleFullscreenFocused(), true);
+    assert.strictEqual(win1.fullscreen, true, 'legacy toggle_fullscreen() entered fullscreen');
+    assert.strictEqual(h.hooks.toggleFullscreenFocused(), true);
+    assert.strictEqual(win1.fullscreen, false, 'legacy toggle_fullscreen() exited fullscreen');
+
+    // And a window with NO fullscreen API at all must return false silently
+    // (the pre-v0.773 live bug shape — now unreachable on 6.6, kept as a pin).
+    const win2 = h.windows.find(w => w.key === '2');
+    win2.make_fullscreen = undefined;
+    win2.unmake_fullscreen = undefined;
+    win2.is_fullscreen = undefined;
+    win2.toggle_fullscreen = undefined;
+    h.focusWindow = win2;
+    assert.strictEqual(h.hooks.toggleFullscreenFocused(), false,
+        'no fullscreen API → silent false, no throw');
 });
 
 // ---------------------------------------------------------------------------

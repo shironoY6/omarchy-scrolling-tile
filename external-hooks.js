@@ -5,7 +5,7 @@
 // once per poll (100 ms), status.json is rewritten on dirty or every 1 s.
 // Four additions over the original:
 //   - the new strip actions (focus-neighbor, swap-neighbor, resize-step,
-//     open-terminal, toggle-float, reset-layout);
+//     open-terminal, toggle-float, defloat-all, toggle-fullscreen, reset-layout);
 //   - the edge-click gate for the hyprmon-edge C helper: hooks/edge-state
 //     (enabled/gap, rewritten with the status) plus the focus-edge action;
 //   - a stale guard applied to EVERY file-IPC command: external writers may
@@ -407,6 +407,12 @@ class ExternalHooks {
             }
             if (action === 'defloat-all') {
                 if (this.#ctx.defloatAllWindows) this.#ctx.defloatAllWindows();
+                return;
+            }
+            if (action === 'toggle-fullscreen') {
+                // v0.773: Muffin fullscreen toggle on the focused window; the
+                // engine re-flows the strip around it (and back into its slot).
+                if (this.#ctx.toggleFullscreenFocused) this.#ctx.toggleFullscreenFocused();
                 return;
             }
             if (action === 'dump-geometry' || action === 'geom-dump') {
