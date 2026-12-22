@@ -12,6 +12,7 @@ set -euo pipefail
 #   ./install.sh --symlink        # dev mode: symlink repo into extensions dir
 #   ./install.sh --no-hotkeys     # seed enableHotkeys=false (keyless engine)
 #   ./install.sh --no-edge        # skip the hyprmon-edge C helper (edge-click strips)
+#   ./install.sh --no-panel       # skip the strip-window-list panel applet
 #   ./install.sh --remove         # uninstall: remove folder + gsettings entry
 #   ./install.sh --help
 #
@@ -30,6 +31,7 @@ cd "$SCRIPT_DIR"
 MODE="copy"
 NO_HOTKEYS="0"
 NO_EDGE="0"
+NO_PANEL="0"
 REMOVE="0"
 
 for arg in "$@"; do
@@ -38,9 +40,10 @@ for arg in "$@"; do
     --symlink|--link|--dev) MODE="symlink" ;;
     --no-hotkeys|--keyless) NO_HOTKEYS="1" ;;
     --no-edge) NO_EDGE="1" ;;
+    --no-panel) NO_PANEL="1" ;;
     --remove|--uninstall) REMOVE="1" ;;
     -h|--help)
-      sed -n '1,25p' "$0"
+      sed -n '1,26p' "$0"
       exit 0
       ;;
     *)
@@ -74,6 +77,11 @@ DEST_BASE="$DATA_HOME/cinnamon/extensions"
 DEST="$DEST_BASE/$UUID"
 SPICE_DIR="$HOME/.config/cinnamon/spices/$UUID"
 SPICE_FILE="$SPICE_DIR/$UUID.json"
+
+# ---- panel applet (companion widget, panel/ subdir) ----
+PANEL_UUID="strip-window-list@shirono"
+PANEL_SRC="$SCRIPT_DIR/panel"
+PANEL_DEST="$DATA_HOME/cinnamon/applets/$PANEL_UUID"
 
 # ---- gsettings helpers (enabled-extensions list) ----
 gsettings_add_uuid() {
@@ -224,6 +232,39 @@ EOF
   fi
 }
 
+# ---- panel applet (companion widget, panel/ subdir) ----
+# strip-window-list@shirono: per-panel mirror of this monitor's strip (icons
+# in strip order, left-click activates, middle-click minimizes). Installed as
+# its own applet uuid: Cinnamon resolves applets against the applets/ folder +
+# applet.js, so a widget cannot share the extension's uuid — but it ships in
+# this repo and talks to the engine over file IPC only (tile-order.json /
+# command.json). It hides itself until the engine writes the order mirror.
+# Panel placement is manual (right-click panel -> Add applets to the panel);
+# existing panel entries keep working across reinstalls (stable uuid).
+install_panel_applet() {
+  if [[ "$NO_PANEL" == "1" ]]; then
+    echo "NOTE: --no-panel: skipping the strip-window-list applet."
+    return 0
+  fi
+  if [[ ! -f "$PANEL_SRC/applet.js" ]]; then
+    echo "NOTE: panel/applet.js not found; skipping the panel applet."
+    return 0
+  fi
+  mkdir -p "$(dirname "$PANEL_DEST")"
+  if [[ "$MODE" == "symlink" ]]; then
+    rm -rf "$PANEL_DEST"
+    ln -s "$PANEL_SRC" "$PANEL_DEST"
+    echo "Panel applet symlinked: $PANEL_DEST -> $PANEL_SRC"
+  else
+    mkdir -p "$PANEL_DEST"
+    rsync -a --delete "$PANEL_SRC/" "$PANEL_DEST/"
+    echo "Panel applet copied to: $PANEL_DEST"
+  fi
+  echo "NOTE: add it to a panel: right-click panel -> 'Add applets to the"
+  echo "      panel' -> search 'strip-window-list' (one instance per monitor)."
+  echo "      It stays hidden until the engine writes tile-order.json."
+}
+
 # ---- uninstall ----
 if [[ "$REMOVE" == "1" ]]; then
   if [[ -e "$DEST" || -L "$DEST" ]]; then
@@ -235,6 +276,12 @@ if [[ "$REMOVE" == "1" ]]; then
   fi
   remove_translations
   gsettings_remove_uuid
+  if [[ -e "$PANEL_DEST" || -L "$PANEL_DEST" ]]; then
+    echo "Removing panel applet: $PANEL_DEST"
+    rm -rf "$PANEL_DEST"
+    echo "  (panel entries for it disable themselves on the next restart;"
+    echo "   remove them from the panel if you want them gone)"
+  fi
   if [[ -x "$HOME/.local/bin/hyprmon-edge" ]]; then
     echo "NOTE: ~/.local/bin/hyprmon-edge is left in place; with the extension"
     echo "      gone its gate file goes stale and the edge strips unmap by themselves."
@@ -265,6 +312,7 @@ else
     --exclude '*~' \
     --exclude '__pycache__/' \
     --exclude 'hyprmon-edge.c' \
+    --exclude 'panel/' \
     "$SCRIPT_DIR/" "$DEST/"
   echo "Files copied."
 fi
@@ -343,6 +391,7 @@ fi
 gsettings_add_uuid
 install_translations
 install_edge_helper
+install_panel_applet
 
 cat <<EOF
 
@@ -354,8 +403,13 @@ Next steps:
    System Settings -> Extensions -> "omarchy-scrolling-tile" -> Configure
    (hotkeys: enableHotkeys checkbox + per-action keybindings)
 
+3) Optional panel widget: right-click a panel -> "Add applets to the panel"
+   -> "strip-window-list" (one instance per monitor; it mirrors this
+   engine's strip and hides itself until the engine runs)
+
 Installed to:
   $DEST
+  $PANEL_DEST (panel applet, if installed)
 
 EOF
 
