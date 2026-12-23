@@ -126,6 +126,10 @@ sync_ext() {
     # so drop the language-switcher line (the source repo keeps it; ja lives
     # on GitHub via the metadata url)
     sed -i -e '/^\*\*English\*\* |/d' "$dest/README.md"
+    # the OST_*.png screenshots are not shipped in the spice tree either;
+    # point the README's image links at the source repo's raw files instead
+    # (absolute URLs render on both the GitHub branch view and the spices site)
+    sed -i -E 's#\]\(OST_([A-Za-z_]+)\.png\)#](https://raw.githubusercontent.com/shironoY6/omarchy-scrolling-tile/main/OST_\1.png)#g' "$dest/README.md"
     write_info "$dest/info.json"
     sanitize_metadata "$dest/files/$EXT_UUID/metadata.json"
     place_icon "$dest/files/$EXT_UUID" "icon.png"
