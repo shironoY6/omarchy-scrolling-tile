@@ -1,4 +1,4 @@
-# scrolling-tile
+# 📜 scrolling-tile 📜
 
 **English** | [日本語](README.ja.md)
 

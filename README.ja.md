@@ -1,4 +1,4 @@
-# omarchy-scrolling-tile
+# 📜 scrolling-tile 📜
 
 [English](README.md) | **日本語**
 
@@ -42,7 +42,7 @@ gcc と X11 ヘッダーがあればオプションの `hyprmon-edge` ヘルパ�
 - `--remove` — アンインストール
 
 
-手動でのインストール：このレポジトリーフォルダを `~/.local/share/cinnamon/extensions/omarchy-scrolling-tile@shirono` としてシンボリックリンクし、拡張機能の設定で有効にしてください。
+手動でのインストール：このレポジトリーフォルダを `~/.local/share/cinnamon/extensions/scrolling-tile@shirono` としてシンボリックリンクし、拡張機能の設定で有効にしてください。
 
 CLIツール：
 
@@ -108,7 +108,7 @@ mac-keysなしでも、このエクステンションの設定ダイアログで
 
 ## 外部ツールと IPC
 
-`~/.config/omarchy-scrolling-tile@shirono/hooks/` — `command.json`（100 ms ごとに消費）、`status.json`、`tile-order.json`（エンジンのストリップ順序ミラー。順序が変わったときだけ書き換えられ、付帯アプレットが読む）、そして端ストリップが参照するエッジ状態ゲート。アクション：`focus-neighbor`、`focus-neighbor-pointer`、`focus-edge`、`swap-neighbor`、`resize-step`、`toggle-scrolling`、`reveal-edge`、`open-terminal`、`toggle-tiling`、`toggle-gaps`、`retile`、`reset-layout`、`activate-window`、`toggle-float`、`defloat-all`、`show-status`、`notify`、`dump-geometry`、`dump-stats`、`dump-ghosts`、`perf-reset`、`perf-ab`。
+`~/.config/scrolling-tile@shirono/hooks/` — `command.json`（100 ms ごとに消費）、`status.json`、`tile-order.json`（エンジンのストリップ順序ミラー。順序が変わったときだけ書き換えられ、付帯アプレットが読む）、そして端ストリップが参照するエッジ状態ゲート。アクション：`focus-neighbor`、`focus-neighbor-pointer`、`focus-edge`、`swap-neighbor`、`resize-step`、`toggle-scrolling`、`reveal-edge`、`open-terminal`、`toggle-tiling`、`toggle-gaps`、`retile`、`reset-layout`、`activate-window`、`toggle-float`、`defloat-all`、`show-status`、`notify`、`dump-geometry`、`dump-stats`、`dump-ghosts`、`perf-reset`、`perf-ab`。
 
 オプションの `hyprmon-edge` C ヘルパー（`install.sh` がビルドして自動起動に登録）は、全モニターの左右のちょうど端に、不可視の 2px クリック領域を置きます：クリックするとストリップはその端へ進み、他のモニター上の端クリックは、そこに最も近いウィンドウをアクティベーションします。初期設定のように常にゴーストがあればあまり必要はありません。
 
@@ -130,7 +130,7 @@ mac-keysなしでも、このエクステンションの設定ダイアログで
 
 設定ダイアログ（Cinnamon → 設定 → 拡張機能 → 設定）：
 
-![omarchy-scrolling-tile 設定](OST_extension_settings.png)
+![scrolling-tile 設定](OST_extension_settings.png)
 
 初期設定では２つのウインドウが同時に表示されます。Steamはタイルマネージャーの例外に設定。ウインドウ周りのスペーサーのピクセル数やウィンドウ間のピクセル数、そしてゴーストの幅も設定可能です。
 
