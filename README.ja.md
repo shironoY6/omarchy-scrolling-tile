@@ -102,7 +102,7 @@ Cinnamonとの競合は補助プロジェクト [mac-keys](https://github.com/sh
 
 ![strip-window-list on the panel: window icons in strip order](OST_applet.png)
 
-アクティブなウィンドウの周りのタイルの状態を順番どおりに表示するアプレットで、クリックでのゴーストより遠くにあるウィンドウ切り替えに便利です。
+アクティブなウィンドウの周りのタイルの状態を順番どおりに表示するアプレットで、ゴーストより遠くにあるウィンドウへの切り替えに便利です。
 
 `panel/` サブディレクトリに strip-window-list アプレットが同梱されています。インストールスクリプト`install.sh` が `~/.local/share/cinnamon/applets/` へと追加しますが、自動ではパネルへ追加されませんので、ユーザーが必要なモニターごとに追加してください（パネル中央が見やすいです）。
 
