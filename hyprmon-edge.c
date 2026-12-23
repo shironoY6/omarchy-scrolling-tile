@@ -1,5 +1,5 @@
 /* hyprmon-edge.c — Omarchy-style screen-edge click zones for the
- * omarchy-scrolling-tile engine.
+ * scrolling-tile engine.
  *
  * Creates thin override-redirect InputOnly windows as 2px columns at the
  * exact left/right edges of every monitor, full screen height (y=0..bottom:
@@ -21,7 +21,7 @@
  * Usage: hyprmon-edge [--width N] [--top N] [--cmd PATH] [--state PATH] [--verbose]
  *   --width N       edge strip width in px            (default 2, min 2)
  *   --top N         top reserve in px                 (default 0: full height)
- *   --cmd PATH      command.json path                 (default: $XDG_CONFIG_HOME/omarchy-scrolling-tile@shirono/hooks/command.json)
+ *   --cmd PATH      command.json path                 (default: $XDG_CONFIG_HOME/scrolling-tile@shirono/hooks/command.json)
  *   --state PATH    gate file                         (default: sibling of --cmd, named "edge-state")
  *   --verbose       log every command to stderr
  *
@@ -397,7 +397,7 @@ int main(int argc, char **argv)
     static char cmdpath_buf[4224]; /* cfg (<=4096) + suffix + slack */
     if (!cmdpath) {
         snprintf(cmdpath_buf, sizeof(cmdpath_buf),
-                 "%s/omarchy-scrolling-tile@shirono/hooks/command.json", cfg);
+                 "%s/scrolling-tile@shirono/hooks/command.json", cfg);
         cmdpath = cmdpath_buf;
     }
 

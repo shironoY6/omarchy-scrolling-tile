@@ -43,7 +43,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-EXT_UUID="omarchy-scrolling-tile@shirono"
+EXT_UUID="scrolling-tile@shirono"
 APP_UUID="strip-window-list@shirono"
 INFO_AUTHOR="shironoY6"
 INFO_LICENSE="GPL-3.0"
@@ -129,7 +129,7 @@ sync_ext() {
     # the OST_*.png screenshots are not shipped in the spice tree either;
     # point the README's image links at the source repo's raw files instead
     # (absolute URLs render on both the GitHub branch view and the spices site)
-    sed -i -E 's#\]\(OST_([A-Za-z_]+)\.png\)#](https://raw.githubusercontent.com/shironoY6/omarchy-scrolling-tile/main/OST_\1.png)#g' "$dest/README.md"
+    sed -i -E 's#\]\(OST_([A-Za-z_]+)\.png\)#](https://raw.githubusercontent.com/shironoY6/scrolling-tile/main/OST_\1.png)#g' "$dest/README.md"
     write_info "$dest/info.json"
     sanitize_metadata "$dest/files/$EXT_UUID/metadata.json"
     place_icon "$dest/files/$EXT_UUID" "icon.png"

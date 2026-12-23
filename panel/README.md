@@ -1,14 +1,14 @@
 # strip-window-list
 
 A panel applet that mirrors the scrolling strip of
-[omarchy-scrolling-tile](https://github.com/shironoY6/omarchy-scrolling-tile):
+[scrolling-tile](https://github.com/shironoY6/scrolling-tile):
 window icons for the current monitor, in strip order, right on your panel.
 
 ![strip-window-list on the panel](screenshot.png)
 
 ## Dependency
 
-This applet **requires** the omarchy-scrolling-tile extension. It reads the
+This applet **requires** the scrolling-tile extension. It reads the
 engine's strip-order mirror (`tile-order.json`) and sends activate commands
 back through the engine's hook directory — it is a view onto the engine's
 state, not an independent window list. Install and configure the extension

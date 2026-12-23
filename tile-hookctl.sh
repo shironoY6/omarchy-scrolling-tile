@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# tile-hookctl — CLI companion for the omarchy-scrolling-tile engine.
+# tile-hookctl — CLI companion for the scrolling-tile engine.
 # Writes command.json to the engine's hooks dir (consumed by its 100 ms poll,
 # consume-once, stale-guarded at 10 s) and reads status.json for status output.
 #
@@ -14,7 +14,7 @@
 #   tile-hookctl send retile arg=force
 #   tile-hookctl send open-terminal
 
-UUID="${TILE_UUID:-omarchy-scrolling-tile@shirono}"
+UUID="${TILE_UUID:-scrolling-tile@shirono}"
 BASE_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/${UUID}/hooks"
 STATUS_PATH="${BASE_DIR}/status.json"
 COMMAND_PATH="${BASE_DIR}/command.json"

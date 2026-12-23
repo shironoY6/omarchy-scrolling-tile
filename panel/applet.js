@@ -1,10 +1,10 @@
 /* applet.js — strip-window-list@shirono
  *
- * Panel widget mirroring the omarchy-scrolling-tile scrolling strip.
+ * Panel widget mirroring the scrolling-tile scrolling strip.
  * Lives in the engine repo (panel/ subdir) and installs into Cinnamon's
  * applets dir as its own uuid — one project, two runtime failure domains.
  *
- * IPC contract (both files live in ~/.config/omarchy-scrolling-tile@shirono/hooks/):
+ * IPC contract (both files live in ~/.config/scrolling-tile@shirono/hooks/):
  *   - IN:  tile-order.json — the engine's content-gated strip-order mirror:
  *          {ts, workspace (1-based), monitors:[{monitor (0-based),
  *          windows:[{key, xid, title, wmClass, parked}]}]}, windows in strip
@@ -45,7 +45,7 @@ const Cinnamon = imports.gi.Cinnamon;
 const Applet = imports.ui.applet;
 const Mainloop = imports.mainloop;
 
-const ENGINE_UUID = 'omarchy-scrolling-tile@shirono';
+const ENGINE_UUID = 'scrolling-tile@shirono';
 const ORDER_FILE = 'tile-order.json';
 const COMMAND_FILE = 'command.json';
 

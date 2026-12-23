@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# omarchy-scrolling-tile installer (Cinnamon extension)
+# scrolling-tile installer (Cinnamon extension)
 # File: install.sh
 # Brief: Installs the scrolling-strip tiling engine (with optional
 #        macOS-style hotkeys). Copies (or symlinks) this folder into Cinnamon's extensions
@@ -56,7 +56,7 @@ done
 
 if [[ ! -f "$SCRIPT_DIR/metadata.json" ]]; then
   echo "ERROR: metadata.json not found in: $SCRIPT_DIR"
-  echo "Run this from the omarchy-scrolling-tile folder."
+  echo "Run this from the scrolling-tile folder."
   exit 1
 fi
 
@@ -219,7 +219,7 @@ install_edge_helper() {
   cat > "$HOME/.config/autostart/hyprmon-edge.desktop" <<EOF
 [Desktop Entry]
 Type=Application
-Name=omarchy-scrolling-tile edge focus
+Name=scrolling-tile edge focus
 Comment=Screen-edge click focus zones
 Exec=$BIN_DIR/hyprmon-edge --cmd $CFG_HOME/$UUID/hooks/command.json
 Terminal=false
@@ -400,7 +400,7 @@ Next steps:
    (or toggle the extension in System Settings -> Extensions)
 
 2) Configure:
-   System Settings -> Extensions -> "omarchy-scrolling-tile" -> Configure
+   System Settings -> Extensions -> "scrolling-tile" -> Configure
    (hotkeys: enableHotkeys checkbox + per-action keybindings)
 
 3) Optional panel widget: right-click a panel -> "Add applets to the panel"
@@ -427,9 +427,9 @@ if [[ -t 0 ]]; then
     ans="${ans:-N}"
     if [[ "$ans" =~ ^[Yy]$ ]]; then
       echo "Restarting Cinnamon (X11) ..."
-      nohup cinnamon --replace >/tmp/omarchy-scrolling-tile-cinnamon-replace.log 2>&1 &
+      nohup cinnamon --replace >/tmp/scrolling-tile-cinnamon-replace.log 2>&1 &
       disown || true
-      echo "Requested Cinnamon restart. Log: /tmp/omarchy-scrolling-tile-cinnamon-replace.log"
+      echo "Requested Cinnamon restart. Log: /tmp/scrolling-tile-cinnamon-replace.log"
     else
       echo "Skipped. If needed: cinnamon --replace"
     fi
