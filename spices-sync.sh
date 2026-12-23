@@ -122,6 +122,10 @@ sync_ext() {
     cp -a "${EXT_DIRS[@]/#/$SCRIPT_DIR/}" "$dest/files/$EXT_UUID"/
     cp -a "$SCRIPT_DIR/OST_demo.png" "$dest/screenshot.png"
     cp -a "$SCRIPT_DIR/README.md" "$dest/README.md"
+    # the spices site renders README.md only and README.ja.md is not shipped,
+    # so drop the language-switcher line (the source repo keeps it; ja lives
+    # on GitHub via the metadata url)
+    sed -i -e '/^\*\*English\*\* |/d' "$dest/README.md"
     write_info "$dest/info.json"
     sanitize_metadata "$dest/files/$EXT_UUID/metadata.json"
     place_icon "$dest/files/$EXT_UUID" "icon.png"
