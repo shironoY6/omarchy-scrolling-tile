@@ -146,6 +146,8 @@ setup, it is not really needed.
 
 ## strip-window-list applet
 
+![strip-window-list on the panel: window icons in strip order](OST_applet.png)
+
 The strip-window-list applet shows the tiles around the focused window in
 strip order, and is handy for switching to windows farther away than a
 ghost click can reach.
