@@ -91,7 +91,7 @@
     "type": "entry",
     "description": "Force floating windows (optional rules)",
     "tooltip": "Comma/newline-separated regex rules. If a rule matches a window's WM_CLASS or title, the engine will IGNORE it for tiling (it remains floating). Prefixes: class:<regex> or title:<regex>. Without prefix, matches both. Lines starting with # are comments.",
-    "default": ""
+    "default": "class:^steam$"
   },
   "minimizeOffscreenWindows": {
     "type": "checkbox",
