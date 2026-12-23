@@ -6,7 +6,7 @@
     ],
     "uuid": "strip-window-list@shirono",
     "name": "strip-window-list",
-    "description": "Panel widget mirroring the omarchy-scrolling-tile strip: window icons in strip order for this monitor, scoped to ±3 windows around the focused one. Focused highlighted, engine-parked slots dimmed in place. Left-click activates (restore + pan-in via the engine), middle-click minimizes (parked slots restore).",
+    "description": "Panel widget mirroring the omarchy-scrolling-tile strip: window icons in strip order for this monitor, scoped to +/-3 windows around the focused one. Focused highlighted, engine-parked slots dimmed in place. Left-click activates (restore + pan-in via the engine), middle-click minimizes (parked slots restore).",
     "version": "0.2.0",
     "multiversion": false,
     "url": "https://github.com/shironoY6/omarchy-scrolling-tile",
