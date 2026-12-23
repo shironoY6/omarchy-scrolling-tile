@@ -16,8 +16,8 @@
 #                        only field the validator mandates, and it must be a
 #                        github username without whitespace)
 #     screenshot.png     copied from OST_demo.png (ext) / OST_applet.png (app)
-#     README.md          copied from the repo README (the spices website
-#                        renders it; both trees get the same file)
+#     README.md          ext: repo README; applet: panel/README.md (the
+#                        spices website renders it; each spice gets its own)
 #     files/<uuid>/      the runtime payload — exactly what Cinnamon installs
 #
 # validate-spice (run by the repos' GitHub Actions on every PR) additionally
@@ -135,7 +135,7 @@ sync_app() {
     mkdir -p "$dest/files/$APP_UUID"
     cp -a "${APP_FILES[@]/#/$SCRIPT_DIR/panel/}" "$dest/files/$APP_UUID"/
     cp -a "$SCRIPT_DIR/OST_applet.png" "$dest/screenshot.png"
-    cp -a "$SCRIPT_DIR/README.md" "$dest/README.md"
+    cp -a "$SCRIPT_DIR/panel/README.md" "$dest/README.md"
     write_info "$dest/info.json"
     sanitize_metadata "$dest/files/$APP_UUID/metadata.json"
     place_icon "$dest/files/$APP_UUID" "applet-icon.png"
