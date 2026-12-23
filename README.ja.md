@@ -75,7 +75,21 @@ CLIツール：
 
 ## 補助エクステンション — mac-keys
 
-Cinnamonとの競合は補助プロジェクト [mac-keys](https://github.com/shironoY6/mac-keys) を入れることでも解消します。mac-keys はLinuxでもcmdキーでコピペや全選択などできるようにするエクステンションです。
+Cinnamonとの競合は補助プロジェクト [mac-keys](https://github.com/shironoY6/mac-keys) を入れることでも解消します。mac-keys はLinuxでもcmdキーでコピペや全選択などmacでよく使うショートカットが使えるようにするエクステンションです。
+
+mac-keysはcinnamon-spicesには含まれていません。GitHubのリポジトリからインストールしてください。
+
+上の表にあるショートカットキーは、このエクステンション（`enableHotkeys`、既定でオン）に組み込まれているため、mac-keysは必ずしも必要ありません。macレイアウトなキーボードを使っている場合、合わせて使うといいかもしれません。
+
+mac-keysは基本的にこのエクステンションと同じキーボードショートカットを登録しますが、Cinnamonとの競合を防ぐため、フォーカスと順序入れ替えは
+
+Shift+Super+Left/Right = フォーカス移動、Alt+Super+Left/Right = タイル内順序の入れ替え
+
+となります。
+
+mac-keysなしでも、このエクステンションの設定ダイアログで`focusLeft/RightHotkey`および`swapLeft/RightHotkey`を再割り当てすることも可能です。
+
+いづれにしてもCinnamon側との競合を調整してください。
 
 ## ウィンドウの遷移の挙動、Omarchyとの違い
 
