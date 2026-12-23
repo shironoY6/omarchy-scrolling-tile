@@ -109,7 +109,7 @@
     "type": "checkbox",
     "default": true,
     "description": "Register the strip hotkeys (macOS-style Super keys)",
-    "tooltip": "On: the engine registers the hotkeys below and dispatches presses straight into its command dispatcher. Off: keyless engine — the file IPC (~/.config/<uuid>/hooks/command.json) keeps working for external tools either way."
+    "tooltip": "On: the engine registers the hotkeys below and dispatches presses straight into its command dispatcher. Off: keyless engine — the file IPC (~/.config/<uuid>/hooks/command.json) keeps working for external tools either way. The mac-keys companion registers the same combos — keep only one of the two enabled (Cinnamon drops duplicate owners silently)."
   },
   "focusLeftHotkey": {
     "type": "keybinding",

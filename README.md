@@ -96,6 +96,16 @@ The conflict with Cinnamon can also be resolved by installing the companion
 project [mac-keys](https://github.com/shironoY6/mac-keys). mac-keys is an
 extension that lets you copy/paste/select-all with the cmd key even on Linux.
 
+The strip hotkeys above are built into this extension (`enableHotkeys`, on by
+default), so mac-keys is optional. It registers the same strip combos as the
+built-ins, with focus and swap on the classic map (Shift+Super = focus,
+Alt+Super = swap). Cinnamon gives one owner per combo and drops the loser
+silently, so keep exactly one of the two enabled: mac-keys' installer offers
+to turn `enableHotkeys` off for you — or rebind `focusLeft/RightHotkey` and
+`swapLeft/RightHotkey` in this extension's Configure dialog and skip
+mac-keys entirely. mac-keys is not on cinnamon-spices; install it from its
+GitHub repo.
+
 ## How window transitions behave — differences from Omarchy
 
 - It was impossible to fully recreate Omarchy's scrolling tiles, so it has
