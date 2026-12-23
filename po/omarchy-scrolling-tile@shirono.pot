@@ -70,7 +70,7 @@ msgid "Outer gap (px) — distance from screen edge"
 msgstr ""
 
 #. settings-schema.json->outerGap->tooltip
-msgid "Applied between the usable work area (panels excluded) and the tiled window region."
+msgid "Applied between the usable work area (panels excluded) and the tiled window region. The band contract uses no outer gap by default."
 msgstr ""
 
 #. settings-schema.json->innerGap->description
@@ -205,6 +205,10 @@ msgstr ""
 
 #. settings-schema.json->defloatAllHotkey->description
 msgid "Drop all engine-floating windows back into the strip"
+msgstr ""
+
+#. settings-schema.json->fullscreenToggleHotkey->description
+msgid "Toggle fullscreen for the focused window (press again to return it to its strip slot)"
 msgstr ""
 
 #. settings-schema.json->showStatusHotkey->description

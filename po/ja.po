@@ -69,7 +69,7 @@ msgid ""
 "that exposes the off-view window's edge band. A change larger than this "
 "limit is reported, not applied. Never a grow."
 msgstr ""
-"reveal-edgeアクションは、ウィンドウを最小限縮めることで端にはみ出ているウイン"
+"reveal-edgeアクションは、ウィンドウを最小限で縮めることで端にはみ出ているウイン"
 "ドウの端がちょうど見える程度まで調整しようと試みます。ある制限を超える変更は"
 "ログに記録されるだけで適用されません。"
 
@@ -86,11 +86,10 @@ msgid ""
 "Falls back to the flush snap when there is no neighbour on that side or the "
 "focus is too wide. 0 restores the flush behavior."
 msgstr ""
-"ゴーストがアクティブになると、ゴーストがこのピクセル数だけ内側に移動します。"
-"これにより、画面外の次のウィンドウのゴースト片を配置可能になります（フォーカ"
-"スは完全に表示されたままになります）。そのようなウィンドウがない場合は、端に"
-"ぴったり吸着する動作に戻ります。0を指定すると、常にぴったり吸着する動作になり"
-"ます。"
+"ゴーストがアクティブになった時、画面外の次のウィンドウのゴーストを配置可能に"
+"するため、このピクセル分余計に移動します。アクティブなウィンドウのフォーカ"
+"スは維持）。そのようなウィンドウがない場合は、端にぴったり吸着する動作に"
+"戻ります。0を指定すると、常にぴったり吸着する動作になります。"
 
 #. settings-schema.json->ghostSliverPx->description
 msgid "Parked-window ghost sliver (px)"
@@ -105,9 +104,9 @@ msgid ""
 "seams. A remembered or user width that leaves no room drops the ghost (the "
 "user's choice). 0 or a bad value falls back to 18."
 msgstr ""
-"最小化ウィンドウされたゴーストがストリップ末端に保持するゴースト片の幅"
-"（クリックしてフォーカスを戻すためのターゲットであり、UIは無効）。既定のウィ"
-"ンドウ幅はゴーストの分を予約するため、デフォルトのストリップ（表示2列 + 両"
+"最小化ウィンドウされたゴーストがストリップ末端に保持するゴースト片"
+"（クリックしてフォーカスを戻すためのターゲットであり、UIは無効）の幅。既定のウィ"
+"ンドウ幅はゴーストの幅分を予約するため、デフォルトのストリップ（表示2列 + 両"
 "端のゴースト）がワークエリアを正確に埋めます。記憶またはユーザーの幅で余裕"
 "がない場合はゴーストは消えます（ユーザーの選択）。0または無効な値の場合は"
 "18になります。"
@@ -115,14 +114,16 @@ msgstr ""
 # settings-schema.json->outerGap->description
 #. settings-schema.json->outerGap->description
 msgid "Outer gap (px) — distance from screen edge"
-msgstr "外側ギャップ(px) — 画面端からの距離"
+msgstr "外側ギャップ(px) — ウィンドウ周りに置くスペーサー"
 
 #. settings-schema.json->outerGap->tooltip
 msgid ""
 "Applied between the usable work area (panels excluded) and the tiled window "
-"region."
+"region. The band contract uses no outer gap by default."
 msgstr ""
-"ワークエリア（パネルを除く）とタイル状のウィンドウ領域の間に適用されます。"
+"ウィンドウの四方を囲むスペーサーの幅。しかし、各ウインドウ間の距離は別に設定される。"
+"画面端までのスペース、ウィンドウ上下のパネルや画面端までの距離のこと。"
+"バンド契約では既定で外側ギャップは使用されません。"
 
 # settings-schema.json->innerGap->description
 #. settings-schema.json->innerGap->description
@@ -160,20 +161,20 @@ msgid ""
 "never push a strip window below this."
 msgstr ""
 "タイルリセット時の縮小限界を決めるウィンドウの最低保証値: キーボードショート"
-"カットのresize-stepおよびreveal-edgeの縮小によって、タイル上にあるウィンドウ"
-"はこの値を下回ることはありません。"
+"カットのresize-stepおよびreveal-edgeの縮小は、この値を下回ってリサイズで"
+"きません。"
 
 # settings-schema.json->terminalCommand->description
 #. settings-schema.json->terminalCommand->description
 msgid "Command launched by the open-terminal action"
-msgstr "open-terminal アクションで起動するコマンド"
+msgstr "ターミナルを開くショートカットキーで起動するシェル"
 
 #. settings-schema.json->terminalCommand->tooltip
 msgid ""
 "Any command line; e.g. \"gnome-terminal\", \"xterm\", \"alacritty\". The new "
 "window is tiled by the engine like any other."
 msgstr ""
-"任意のコマンドライン; 例: \"gnome-terminal\", \"xterm\", \"alacritty\"。新し"
+"任意のシェルを指定; 例: \"gnome-terminal\", \"xterm\", \"alacritty\"。新し"
 "いウィンドウは他のウィンドウと同様にエンジンによってタイル状に配置されます。"
 
 # settings-schema.json->forceFloatingRules->description
@@ -345,6 +346,11 @@ msgstr "フォーカス中のウィンドウのフローティングを切り替
 #. settings-schema.json->defloatAllHotkey->description
 msgid "Drop all engine-floating windows back into the strip"
 msgstr "フローティング中のすべてのウィンドウをストリップに戻す"
+
+# settings-schema.json->fullscreenToggleHotkey->description
+#. settings-schema.json->fullscreenToggleHotkey->description
+msgid "Toggle fullscreen for the focused window (press again to return it to its strip slot)"
+msgstr "フォーカス中のウィンドウのフルスクリーンを切り替え(もう一度押すとストリップの位置に戻る)"
 
 # settings-schema.json->showStatusHotkey->description
 #. settings-schema.json->showStatusHotkey->description
